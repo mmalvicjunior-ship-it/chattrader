@@ -6,8 +6,34 @@ export const backendBaseUrl =
 
 export const API_TIMEOUT_MS = 8000;
 
+function normalizeHeaders(headers) {
+  if (!headers) return {};
+  if (typeof headers.entries === "function") {
+    return Object.fromEntries(headers.entries());
+  }
+  return headers;
+}
+
+function readableDetail(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(readableDetail).filter(Boolean).join("; ");
+  if (value && typeof value === "object") {
+    return Object.entries(value)
+      .map(([key, item]) => `${key}: ${readableDetail(item)}`)
+      .filter(Boolean)
+      .join("; ");
+  }
+  return value === null || value === undefined ? "" : String(value);
+}
+
 async function requestJson(path, options = {}) {
-  const { body, timeoutMs = API_TIMEOUT_MS, signal, ...rest } = options;
+  const {
+    body,
+    timeoutMs = API_TIMEOUT_MS,
+    signal,
+    headers: callerHeaders,
+    ...rest
+  } = options;
   const controller = new AbortController();
   const limit = Math.max(1, Number(timeoutMs) || API_TIMEOUT_MS);
   let timedOut = false;
@@ -31,6 +57,7 @@ async function requestJson(path, options = {}) {
       signal: controller.signal,
       headers: {
         Accept: "application/json",
+        ...normalizeHeaders(callerHeaders),
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -60,7 +87,9 @@ async function requestJson(path, options = {}) {
     payload = { detail: text };
   }
   if (!response.ok) {
-    throw new Error(payload.detail || `API error ${response.status}`);
+    throw new Error(
+      readableDetail(payload.detail) || payload.message || `API error ${response.status}`
+    );
   }
   return payload;
 }

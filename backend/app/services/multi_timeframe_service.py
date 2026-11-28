@@ -55,7 +55,8 @@ def resample_to_four_hours(
     Buckets are aligned to 00:00/04:00/08:00/12:00/16:00/20:00 UTC. With
     ``completed_only=True``, the final bucket is retained only when it contains
     four distinct hourly observations, so a partial bucket is never presented
-    as a confirmed 4h candle.
+    as a confirmed 4h candle. Duplicate hourly timestamps are dropped entirely
+    before counting so repeated rows cannot make a partial bucket look complete.
     """
     required = {"open", "high", "low", "close", "volume"}
     if not required.issubset(getattr(frame, "columns", [])):
@@ -64,6 +65,12 @@ def resample_to_four_hours(
         return frame.copy(deep=True)
 
     ordered = frame.sort_index()
+    if ordered.index.has_duplicates:
+        ordered = ordered[~ordered.index.duplicated(keep=False)]
+        if ordered.empty:
+            empty = frame.iloc[0:0].copy(deep=True)
+            empty.index.name = "time"
+            return empty
     counts = ordered.resample("4h").size()
     resampled = ordered.resample("4h").agg(
         {

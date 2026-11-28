@@ -72,6 +72,17 @@ def test_partial_four_hour_bucket_is_excluded_for_completed_only():
     assert {timestamp.hour for timestamp in utc_completed.index} <= {0, 4, 8, 12, 16, 20}
 
 
+def test_duplicate_hourly_rows_cannot_make_a_partial_bucket_complete():
+    frame = make_hourly_frame().iloc[:3]  # three distinct hours, not four
+    frame = pd.concat([frame, frame.iloc[[1]].copy(deep=True)])
+    assert frame.index.has_duplicates
+
+    assert len(resample_to_four_hours(frame)) == 1
+    completed = resample_to_four_hours(frame, completed_only=True)
+    assert completed.empty
+    assert completed.index.name == "time"
+
+
 def test_complete_four_hour_buckets_are_retained():
     frame = make_hourly_frame().iloc[:8]  # exactly two complete UTC buckets
     all_buckets = resample_to_four_hours(frame)

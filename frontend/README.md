@@ -39,28 +39,39 @@ selected in the controls. A failed load keeps charts clear, shows the error, and
 
 ## Phase 4 educational chat panel
 
-The chat panel sits on the existing dashboard and sends the current symbol, interval, and range as
-context with each question. It supports trend/market-condition questions, indicator and candlestick
+The chat panel sits on the existing dashboard. It sends the current symbol, interval, and range as
+a **fallback** with each question, but a symbol, interval, or range typed into the question itself
+takes priority. It supports trend/market-condition questions, indicator and candlestick
 explanations, clarification prompts, out-of-scope refusals, and multi-timeframe comparisons.
 Suggested buttons populate the input, and the form can also accept free-form questions.
 
 Assistant messages show:
 
 - the grounded `answer` plus explicit `demo data`, `live public data`, or `no market data` labels;
-- single-timeframe metadata (`symbol · interval · range`, uncertainty, data quality) or
-  multi-timeframe metadata (symbol, `1h, 4h, 1d, 1wk`, range, agreement);
+- a `Context: symbol · interval · range` line built from the backend's resolved context, marked
+  `(inferred)` when the assistant reused a previous selection;
+- single-timeframe metadata (uncertainty, data quality) or multi-timeframe metadata (intervals,
+  range, agreement);
 - up to six evidence items using the backend's `bullish`, `bearish`, `neutral`, `conflicting`, and
   `informational` categories;
-- follow-up questions and the shared educational disclaimer.
+- clickable follow-up question buttons and the shared educational disclaimer.
 
-`appendChatMessage()` in `src/components/ui.js` builds every node with `document.createElement()`
-and assigns content only with `textContent`. User text, backend answers, evidence, metadata, and
-errors are never parsed as HTML, so injected markup is displayed literally. The browser keeps only
-the returned conversation ID in memory; full history is capped and retained only by the Python
-process while it runs. Nothing is persisted by the frontend.
+A pending assistant message appears immediately after the user sends a question and is replaced in
+place when the answer arrives. Suggested and follow-up buttons are disabled while a request is in
+flight, so a double-click cannot submit twice. Follow-ups are handled by a delegated click listener,
+so buttons created with an answer work without re-binding.
+
+`appendChatMessage()` and `updateChatMessage()` in `src/components/ui.js` build every node with
+`document.createElement()` and assign content only with `textContent`. User text, backend answers,
+evidence, metadata, and errors are never parsed as HTML, so injected markup is displayed literally.
+The browser keeps only the returned conversation ID in memory and caps the visible message list at
+40 entries; full history is capped and retained only by the Python process while it runs. Nothing
+is persisted by the frontend.
 
 The panel is styled for dark/light themes and narrow screens. The input row stacks on mobile, the
-message log scrolls independently, and the chat section introduces no horizontal overflow.
+message log scrolls independently, and the chat section introduces no horizontal overflow. The
+theme choice is stored in `localStorage` when available and applied before the first chart render;
+chart indicator colours follow the selected theme.
 
 ## Automated paper-trading panel
 
@@ -83,12 +94,14 @@ summary cards and controls on narrow screens.
 
 ## Frontend checks
 
-The frontend has no build step. Syntax can be checked with `node --check` on each module in `src/`.
-HTML element IDs referenced by `getElementById()` can be verified against `index.html` with a small
-read-only script; every referenced ID must exist exactly once. A browser-level check can drive the
-chat form and bot controls over the local static server and the FastAPI backend, confirm safe
-`textContent` rendering, inspect request URLs for unexpected paper-trading, broker, or order
-calls, and capture desktop/mobile screenshots without installing automation libraries.
+The frontend has no build step. Run `npm test` for the built-in Node test suite (chat payload
+context, safe pending/follow-up rendering, message capping, API headers/errors, source badges, bot
+controls, and DOM id consistency). Syntax can be checked with `node --check` on each module in
+`src/`. HTML element IDs referenced by `getElementById()` can be verified against `index.html`
+with a small read-only script; every referenced ID must exist exactly once. A browser-level check
+can drive the chat form and bot controls over the local static server and the FastAPI backend,
+confirm safe `textContent` rendering, inspect request URLs for unexpected paper-trading, broker, or
+order calls, and capture desktop/mobile screenshots without installing automation libraries.
 
 ## Setup
 

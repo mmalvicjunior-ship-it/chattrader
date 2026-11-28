@@ -6,6 +6,7 @@ never read, written, or reset. No broker, real order, or live account is used.
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1008,3 +1009,131 @@ def test_live_to_demo_transition_pauses_and_requires_manual_restart(service, mon
     restarted = service.start(symbol="AAPL", interval="1d", range_="6mo")
     assert restarted.status in ("Starting", "Running")
     assert wait_until(lambda: service.status().status == "Running")
+
+
+def test_newest_first_pattern_list_blocks_on_recent_bearish_candle():
+    frame = demo_frame()
+    analysis = bullish_analysis(frame)
+    bullish = analysis["patterns"]["patterns"][0]
+    bearish = {
+        "name": "Bearish engulfing",
+        "time": "newest",
+        "direction": "bearish",
+        "explanation": "Past candle shape only.",
+        "strength": "moderate",
+        "rule": "test rule",
+    }
+    analysis["patterns"]["patterns"] = [bearish, bullish, bullish, bullish, bullish]
+
+    decision = evaluate_signal(
+        analysis, bullish_evidence(), float(frame["close"].iloc[-1])
+    )
+    assert decision.action == "hold"
+    assert any("Bearish engulfing" in reason for reason in decision.blockers)
+
+
+def test_partial_settings_update_preserves_omitted_value(service):
+    first = client.post(
+        "/api/bot/settings",
+        json={"max_session_loss": 1.0, "stop_policy": "keep_positions"},
+    )
+    assert first.status_code == 200
+
+    second = client.post("/api/bot/settings", json={"max_session_loss": 1.25})
+    assert second.status_code == 200
+    assert second.json()["settings"] == {
+        "max_session_loss": 1.25,
+        "stop_policy": "keep_positions",
+    }
+
+    third = client.post("/api/bot/settings", json={"stop_policy": "close_positions"})
+    assert third.status_code == 200
+    assert third.json()["settings"] == {
+        "max_session_loss": 1.25,
+        "stop_policy": "close_positions",
+    }
+
+
+def test_buy_validation_failure_is_logged_without_pausing(service, monkeypatch):
+    install_market(monkeypatch)
+    install_bullish(monkeypatch)
+
+    def reject_buy(*_args, **_kwargs):
+        raise bot_service.PaperTradingError("virtual buy validation failed")
+
+    monkeypatch.setattr(service.account, "buy", reject_buy)
+    service.start(symbol="AAPL", interval="1d", range_="6mo")
+
+    assert wait_until(
+        lambda: any(
+            "simulated buy was rejected" in item.message.lower()
+            for item in service.status().activity
+        )
+    )
+    status = service.status()
+    assert status.status in ("Starting", "Running")
+    assert status.session.entries == 0
+    assert service.account.snapshot()["positions"] == []
+
+
+def test_failed_entry_bookkeeping_reconciles_and_keeps_ownership(service, monkeypatch):
+    install_market(monkeypatch)
+    install_bullish(monkeypatch)
+
+    def broken_capture(*_args, **_kwargs):
+        raise sqlite3.OperationalError("trade capture unavailable")
+
+    monkeypatch.setattr(service, "_capture_new_trades_locked", broken_capture)
+    service.start(symbol="AAPL", interval="1d", range_="6mo")
+
+    assert wait_until(lambda: service.status().session.entries == 1)
+    status = service.status()
+    assert status.status in ("Starting", "Running")
+    assert any(
+        "verified from the persisted account" in item.message.lower()
+        for item in status.activity
+    )
+    assert service._session is not None
+    assert service._session.owned.get("AAPL", 0) > 0
+    assert any(
+        item["symbol"] == "AAPL" and item["side"] == "buy"
+        for item in service.account.snapshot()["trades"]
+    )
+
+
+def test_reset_detection_uses_account_epoch_even_with_live_source(service, monkeypatch):
+    start_and_trade(service, monkeypatch)
+    service.stop()  # Remove worker races; this test inspects fingerprint state directly.
+    epoch_before = service.account.snapshot()["account_epoch"]
+    service.account.reset()
+    assert service.account.snapshot()["account_epoch"] > epoch_before
+    with sqlite3.connect(service.account.db_path) as connection:
+        connection.execute(
+            "UPDATE account_state SET last_price_source = 'live' WHERE id = 1"
+        )
+        connection.commit()
+
+    with service._lock:
+        info = service._sync_metrics_locked()
+    assert info is not None
+    assert info["reset_detected"] is True
+
+
+def test_archived_risk_stop_has_final_marked_metrics(service, monkeypatch):
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+    service.start(
+        symbol="AAPL",
+        interval="1d",
+        range_="6mo",
+        max_session_loss=1.0,
+    )
+    assert wait_until(lambda: service.status().session.entries == 1)
+    holder["frame"] = lower_close(holder["frame"], 0.02)
+    assert wait_until(lambda: service.status().status == "Risk Limit Reached")
+
+    archived = client.get("/api/bot/history").json()["sessions"][0]
+    assert archived["status"] == "Risk Limit Reached"
+    assert abs(archived["unrealized_pnl"] or 0.0) < 1e-6
+    assert (archived["realized_pnl"] or 0.0) < 0
+    assert abs((archived["session_pnl"] or 0.0) - archived["realized_pnl"]) < 1e-6

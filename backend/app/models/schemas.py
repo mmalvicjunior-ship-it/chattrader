@@ -202,6 +202,10 @@ class ChatResponse(BaseModel):
     follow_up_questions: list[str] = Field(default_factory=list)
     report: StructuredAnalysisReport | None = None
     multi_timeframe: MultiTimeframeReport | None = None
+    resolved_symbol: str | None = None
+    resolved_interval: str | None = None
+    resolved_range: str | None = None
+    context_inferred: bool = False
     disclaimer: str = Field(default=EDUCATIONAL_DISCLAIMER)
 
 
@@ -266,8 +270,9 @@ class BotSettings(BaseModel):
 
 
 class BotSettingsRequest(BaseModel):
-    max_session_loss: BotLossLimit = 1.5
-    stop_policy: BotStopPolicy = "close_positions"
+    # Optional fields allow partial updates; omitted settings keep their saved values.
+    max_session_loss: BotLossLimit | None = None
+    stop_policy: BotStopPolicy | None = None
 
 
 class BotStartRequest(BaseModel):

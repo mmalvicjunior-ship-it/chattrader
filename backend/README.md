@@ -66,7 +66,7 @@ if a chat turn calls buy, sell, reset, or snapshot.
 | POST | `/api/bot/stop` | Stop the bot manually |
 | GET | `/api/bot/session` | Current or most recent session |
 | GET | `/api/bot/history` | Completed in-memory sessions and activity |
-| POST | `/api/bot/settings` | Change loss limit/stop policy while stopped |
+| POST | `/api/bot/settings` | Change loss limit and/or stop policy; omitted fields keep their saved values |
 
 Query parameters and response shapes are documented interactively at <http://127.0.0.1:8000/docs>.
 
@@ -74,10 +74,19 @@ Query parameters and response shapes are documented interactively at <http://127
 
 `POST /api/chat` accepts a natural-language `message` with optional `symbol`, `interval`, `range`,
 and `conversation_id` context. The parser extracts symbols, intervals, and ranges where possible,
-asks a follow-up when a symbol is missing, and refuses out-of-scope requests such as trade
-placement, broker access, live accounts, guaranteed predictions, and price targets. Definitions of
-RSI, MACD, moving averages, candlestick patterns, volume, volatility, trend, and support/resistance
-are answered without requiring market data.
+disambiguates a timeframe from a history range, asks a follow-up when a symbol is missing, and
+refuses out-of-scope requests such as trade placement, broker access, live accounts, guaranteed
+predictions, and price targets. Definitions of RSI, MACD, moving averages, candlestick patterns,
+volume, volatility, trend, and support/resistance are answered without requiring market data; a
+phrase like "What is a trend?" asks for a definition, while "What is the trend?" asks about the
+selected chart.
+
+Follow-up questions reuse the most recent chart context for the same `conversation_id`, while a
+symbol, interval, or range typed into the current question (or supplied as explicit API context)
+always wins. Responses include `resolved_symbol`, `resolved_interval`, `resolved_range`, and
+`context_inferred` so the UI can show exactly which context was used, plus `follow_up_questions`
+for natural next questions. Analysis failures return a grounded clarification instead of an
+internal error or stack trace.
 
 Grounded answers reuse `build_analysis()` and add a structured report containing:
 
@@ -207,4 +216,4 @@ account login, trading API key, deposit, withdrawal, leverage, or real order pat
 
 ## Paper-trading storage
 
-Paper-trading state is stored in SQLite at `backend/data/paper_trading.sqlite3` by default (schema version 1). Set `PAPER_TRADING_DB_PATH` to relocate it; relative paths are resolved from the backend directory, independent of the current working directory. Schema upgrades are additive and preserve existing rows. Trades and resets run in single transactions with rollback on failure, and database errors are reported generically to the browser. All price fills are simulated. No credentials or API keys are read by the backend.
+Paper-trading state is stored in SQLite at `backend/data/paper_trading.sqlite3` by default (schema version 2, which adds an account epoch used to detect resets while a bot session is active). Set `PAPER_TRADING_DB_PATH` to relocate it; relative paths are resolved from the backend directory, independent of the current working directory. Schema upgrades are additive and preserve existing rows. Trades and resets run in single transactions with rollback on failure, and database errors are reported generically to the browser. All price fills are simulated. No credentials or API keys are read by the backend.

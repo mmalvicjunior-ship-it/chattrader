@@ -33,6 +33,15 @@ function chartTheme() {
         volumeFill: "rgba(33, 101, 196, 0.35)",
         up: "#1c8c53",
         down: "#c53c3c",
+        ma1: "#b26a00",
+        ma2: "#2165c4",
+        ma3: "#7a4fb3",
+        rsi: "#b26a00",
+        rsiHigh: "#c04b2c",
+        rsiLow: "#2165c4",
+        macdHistogram: "#2165c4",
+        macd: "#b26a00",
+        macdSignal: "#7a4fb3",
       }
     : {
         background: "#182031",
@@ -43,6 +52,15 @@ function chartTheme() {
         volumeFill: "rgba(79, 156, 249, 0.45)",
         up: "#3fbf7f",
         down: "#f27171",
+        ma1: "#f7b955",
+        ma2: "#4f9cf9",
+        ma3: "#b47cf7",
+        rsi: "#f7b955",
+        rsiHigh: "#c9773c",
+        rsiLow: "#4f9cf9",
+        macdHistogram: "#4f9cf9",
+        macd: "#f7b955",
+        macdSignal: "#b47cf7",
       };
 }
 
@@ -155,18 +173,18 @@ export function createCharts({
     wickDownColor: theme.down,
   });
   const maSeries = [
-    price.addLineSeries({ color: "#f7b955", lineWidth: 2, title: "MA 1" }),
-    price.addLineSeries({ color: "#4f9cf9", lineWidth: 2, title: "MA 2" }),
-    price.addLineSeries({ color: "#b47cf7", lineWidth: 2, title: "MA 3" }),
+    price.addLineSeries({ color: theme.ma1, lineWidth: 2, title: "MA 1" }),
+    price.addLineSeries({ color: theme.ma2, lineWidth: 2, title: "MA 2" }),
+    price.addLineSeries({ color: theme.ma3, lineWidth: 2, title: "MA 3" }),
   ];
 
   const rsi = LightweightCharts.createChart(rsiElement, chartOptions(theme));
-  const rsiLine = rsi.addLineSeries({ color: "#f7b955", lineWidth: 2, title: "RSI" });
+  const rsiLine = rsi.addLineSeries({ color: theme.rsi, lineWidth: 2, title: "RSI" });
   const dashed = LightweightCharts.LineStyle.Dashed;
   const rsiLines = [
     rsiLine.createPriceLine({
       price: 70,
-      color: "#c9773c",
+      color: theme.rsiHigh,
       lineWidth: 1,
       lineStyle: dashed,
       axisLabelVisible: true,
@@ -174,7 +192,7 @@ export function createCharts({
     }),
     rsiLine.createPriceLine({
       price: 30,
-      color: "#4f9cf9",
+      color: theme.rsiLow,
       lineWidth: 1,
       lineStyle: dashed,
       axisLabelVisible: true,
@@ -184,11 +202,15 @@ export function createCharts({
 
   const macd = LightweightCharts.createChart(macdElement, chartOptions(theme));
   const macdHistogram = macd.addHistogramSeries({
-    color: "#4f9cf9",
+    color: theme.macdHistogram,
     priceFormat: { type: "precision", precision: 4, minMove: 0.0001 },
   });
-  const macdLine = macd.addLineSeries({ color: "#f7b955", lineWidth: 2, title: "MACD" });
-  const macdSignal = macd.addLineSeries({ color: "#b47cf7", lineWidth: 2, title: "Signal" });
+  const macdLine = macd.addLineSeries({ color: theme.macd, lineWidth: 2, title: "MACD" });
+  const macdSignal = macd.addLineSeries({
+    color: theme.macdSignal,
+    lineWidth: 2,
+    title: "Signal",
+  });
 
   const volume = LightweightCharts.createChart(volumeElement, chartOptions(theme));
   const volumeHistogram = volume.addHistogramSeries({
@@ -299,6 +321,15 @@ export function applyChartsTheme(state) {
     });
   });
   state.candleSeries.applyOptions({ upColor: theme.up, downColor: theme.down, wickUpColor: theme.up, wickDownColor: theme.down });
+  state.maSeries[0].applyOptions({ color: theme.ma1 });
+  state.maSeries[1].applyOptions({ color: theme.ma2 });
+  state.maSeries[2].applyOptions({ color: theme.ma3 });
+  state.rsiLine.applyOptions({ color: theme.rsi });
+  state.rsiLines[0].applyOptions({ color: theme.rsiHigh });
+  state.rsiLines[1].applyOptions({ color: theme.rsiLow });
+  state.macdHistogram.applyOptions({ color: theme.macdHistogram });
+  state.macdLine.applyOptions({ color: theme.macd });
+  state.macdSignal.applyOptions({ color: theme.macdSignal });
   state.volumeHistogram.applyOptions({ color: theme.volumeFill });
   state.volumeAverage.applyOptions({ color: theme.accent });
   state.atrLine.applyOptions({ color: theme.accent });

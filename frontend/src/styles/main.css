@@ -30,6 +30,11 @@
   box-sizing: border-box;
 }
 
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 [hidden] {
   display: none !important;
 }
@@ -430,10 +435,12 @@ th {
 
 .chat-message {
   max-width: 92%;
+  min-width: 0;
   padding: 0.75rem 0.9rem;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface);
+  overflow-wrap: anywhere;
 }
 
 .chat-user {
@@ -444,6 +451,22 @@ th {
 .chat-assistant {
   align-self: flex-start;
   border-left: 4px solid var(--ok);
+}
+
+.chat-pending {
+  border-left-color: var(--pending);
+  opacity: 0.85;
+}
+
+.chat-pending .chat-text::after {
+  content: "";
+  display: inline-block;
+  margin-left: 0.35rem;
+  animation: chat-pulse 1s ease-in-out infinite;
+}
+
+@keyframes chat-pulse {
+  50% { opacity: 0.25; }
 }
 
 .chat-author {
@@ -477,8 +500,23 @@ th {
   margin-bottom: 0.25rem;
 }
 
-.chat-followups {
-  color: var(--accent);
+.chat-followup-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
+}
+
+.chat-followup {
+  font-size: 0.78rem;
+  line-height: 1.25;
+  padding: 0.3rem 0.55rem;
+}
+
+.chat-followup:disabled,
+.chat-suggestion:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .chat-form label {

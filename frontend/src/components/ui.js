@@ -26,13 +26,16 @@ export function setSourceBadge(id, text, kind) {
 
 // Chat messages are built only from text nodes; no model or user string is
 // ever interpreted as HTML.
-export function appendChatMessage(containerId, message = {}) {
-  const container = document.getElementById(containerId);
-  if (!container) return;
+const MAX_CHAT_MESSAGES = 40;
+
+function fillChatMessage(article, message = {}) {
+  article.replaceChildren();
 
   const isUser = message.role === "user";
-  const article = document.createElement("article");
-  article.className = `chat-message chat-${isUser ? "user" : "assistant"}`;
+  const isPending = Boolean(message.pending);
+  article.className = isPending
+    ? "chat-message chat-assistant chat-pending"
+    : `chat-message chat-${isUser ? "user" : "assistant"}`;
 
   const author = document.createElement("strong");
   author.className = "chat-author";
@@ -40,9 +43,12 @@ export function appendChatMessage(containerId, message = {}) {
 
   const body = document.createElement("p");
   body.className = "chat-text";
-  body.textContent = String(message.content || "");
+  body.textContent = isPending
+    ? "Working through this chart question…"
+    : String(message.content || "");
 
   article.append(author, body);
+  if (isPending) return;
 
   const meta = Array.isArray(message.meta) ? message.meta.filter(Boolean) : [];
   if (meta.length > 0) {
@@ -64,12 +70,21 @@ export function appendChatMessage(containerId, message = {}) {
     article.append(list);
   }
 
-  const followUps = Array.isArray(message.followUps) ? message.followUps : [];
+  const followUps = Array.isArray(message.followUps)
+    ? message.followUps.filter((item) => typeof item === "string" && item.trim()).slice(0, 4)
+    : [];
   if (followUps.length > 0) {
-    const followUp = document.createElement("p");
-    followUp.className = "chat-followups";
-    followUp.textContent = `Follow-ups: ${followUps.join(" ")}`;
-    article.append(followUp);
+    const wrapper = document.createElement("div");
+    wrapper.className = "chat-followup-list";
+    followUps.forEach((question) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "button button-ghost chat-followup";
+      button.dataset.chatQuestion = question;
+      button.textContent = question;
+      wrapper.append(button);
+    });
+    article.append(wrapper);
   }
 
   if (message.disclaimer) {
@@ -78,9 +93,29 @@ export function appendChatMessage(containerId, message = {}) {
     disclaimer.textContent = String(message.disclaimer);
     article.append(disclaimer);
   }
+}
 
+export function appendChatMessage(containerId, message = {}) {
+  const container = document.getElementById(containerId);
+  if (!container) return null;
+
+  const article = document.createElement("article");
+  fillChatMessage(article, message);
   container.append(article);
-  container.scrollTop = container.scrollHeight;
+  if (container.children.length > MAX_CHAT_MESSAGES) {
+    container.replaceChildren(
+      ...Array.from(container.children).slice(-MAX_CHAT_MESSAGES)
+    );
+  }
+  if (typeof container.scrollHeight === "number") {
+    container.scrollTop = container.scrollHeight;
+  }
+  return article;
+}
+
+export function updateChatMessage(article, message = {}) {
+  if (!article) return;
+  fillChatMessage(article, message);
 }
 
 export function formatMoney(value) {

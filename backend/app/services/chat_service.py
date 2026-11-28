@@ -22,6 +22,7 @@ from app.models.schemas import (
 )
 from app.services.evidence_service import summarize_evidence
 from app.services.multi_timeframe_service import (
+    MULTI_TIMEFRAME_INTERVALS,
     build_multi_timeframe_report,
     build_single_report,
 )
@@ -36,42 +37,55 @@ CHAT_SINGLE_INTERVALS = {
     "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk", "1mo"
 }
 
-_NON_SYMBOL_TOKENS = {
-    "A", "AN", "ABOUT", "ACCOUNT", "AGREEMENT", "ALL", "AND", "ANNUAL", "ARE",
-    "ATR", "BACK", "BASE", "BASIC", "BASICS", "BEARISH", "BEGINNER", "BODY",
-    "BROKER", "BULLISH", "BUY", "CANDLE", "CANDLES", "CANDLESTICK", "CAN",
-    "CHART", "CHARTING", "CLOSE", "CONDITIONS", "CONFLICTING", "CONFLICT",
-    "DAILY", "DAY", "DAYS", "DEFINE", "DEFINITION", "DETAILS", "DIRECTION",
-    "DO", "DOES", "EMA", "EVIDENCE", "EXPLAIN", "FOR", "FRAME", "FRAMES",
-    "GIVE", "HISTORY", "HOURLY", "HOW", "I", "IN", "INFORMATIONAL", "IS",
-    "IT", "ITS", "LEVEL", "LEVELS", "LIMITED", "MACD", "MARKET", "ME",
-    "MINUTE", "MINUTELY", "MONTH", "MONTHLY", "MULTI", "MY", "NEUTRAL", "NO",
-    "NOW", "OF", "ON", "OR", "OUR", "OVER", "PAST", "PATTERN", "PATTERNS",
-    "PLEASE", "POSITION", "PREDICT", "PREDICTION", "PRICE", "RANGE", "REAL",
-    "RESISTANCE", "RSI", "SELL", "SHAPE", "SHAPES", "SHOW", "SIGNAL", "SIGNALS",
-    "SMA", "SUMMARY", "SUMMARIZE", "SUPPORT", "TARGET", "TELL", "THAT",
-    "THE", "THEIR", "THEM", "THESE", "THIS", "THOSE", "TIME", "TIMEFRAME",
-    "TIMEFRAMES", "TODAY", "TO", "TRADE", "TRADING", "TREND", "UNIVERSITY",
-    "VOLUME", "VOLATILITY", "WANT", "WAS", "WEEK", "WEEKLY", "WHAT", "WHEN",
-    "WHERE", "WHY", "WIDER", "WITH", "WOULD", "YOU",
+_NEARBY_WORDS = {
+    "A", "AI", "AN", "AND", "API", "ARE", "ATR", "BACK", "BASE", "BASIC",
+    "BASICS", "BEARISH", "BEGINNER", "BODY", "BROKER", "BULLISH", "BUY",
+    "CANDLE", "CANDLES", "CANDLESTICK", "CAN", "CHART", "CHARTING", "CLOSE",
+    "CONDITIONS", "CONFLICT", "CONFLICTING", "DAILY", "DAY", "DAYS", "DEFINE",
+    "DEFINITION", "DETAILS", "DIRECTION", "DO", "DOES", "EMA", "EUR", "EVIDENCE",
+    "EXPLAIN", "FAQ", "FOR", "FRAME", "FRAMES", "GBP", "GIVE", "HI", "HISTORY",
+    "HOURLY", "HOW", "I", "IN", "INFORMATIONAL", "IS", "IT", "ITS", "JPY",
+    "LEVEL", "LEVELS", "LIMITED", "MACD", "MARKET", "ME", "MINUTE", "MINUTELY",
+    "MONTH", "MONTHLY", "MULTI", "MY", "NEUTRAL", "NO", "NOW", "OF", "ON",
+    "OR", "OUR", "OVER", "PAST", "PATTERN", "PATTERNS", "PLEASE", "POSITION",
+    "PREDICT", "PREDICTION", "PRICE", "RANGE", "REAL", "RESISTANCE", "RSI",
+    "SELL", "SHAPE", "SHAPES", "SHOW", "SIGNAL", "SIGNALS", "SMA", "SUMMARY",
+    "SUMMARIZE", "SUPPORT", "TARGET", "TELL", "THAT", "THE", "THEIR", "THEM",
+    "THESE", "THIS", "THOSE", "TIME", "TIMEFRAME", "TIMEFRAMES", "TODAY", "TO",
+    "TRADE", "TRADING", "TREND", "UNIVERSITY", "USD", "VOLUME", "VOLATILITY",
+    "WANT", "WAS", "WEEK", "WEEKLY", "WHAT", "WHEN", "WHERE", "WHY", "WIDER",
+    "WITH", "WOULD", "YOU",
 }
 
+# Kept as an alias because earlier tests and callers use this name.
+_NON_SYMBOL_TOKENS = _NEARBY_WORDS
+
 _RANGE_PATTERNS = [
-    (re.compile(r"\b(?:1|one)\s*(?:mo|month)\b|\blast month\b", re.I), "1mo"),
+    (re.compile(r"\b(?:1|one)\s*(?:mo|month)\b|\b(?:last|past)\s+month\b", re.I), "1mo"),
     (re.compile(r"\b(?:3|three)\s*mo(?:nths)?\b", re.I), "3mo"),
     (re.compile(r"\b(?:6|six)\s*mo(?:nths)?\b|\bhalf year\b", re.I), "6mo"),
     (re.compile(r"\b(?:1|one)\s*(?:y|yr|year)\b|\bannual\b", re.I), "1y"),
     (re.compile(r"\b(?:2|two)\s*(?:y|yr|years)\b", re.I), "2y"),
     (re.compile(r"\b(?:5|five)\s*(?:y|yr|years)\b", re.I), "5y"),
-    (re.compile(r"\b(?:5|five)\s*(?:d|days)\b|\blast week\b", re.I), "5d"),
-    (re.compile(r"\b(?:1|one)\s*(?:d|day)\b|\btoday\b|\blast day\b", re.I), "1d"),
-]
-
-_INTERVAL_PATTERNS = [
-    (re.compile(r"\b4\s*h(?:ours?)?\b|\b4h\b", re.I), "4h"),
     (
         re.compile(
-            r"\b1\s*h(?:ours?)?\b|\b1h\b|\bhourly\b|\b60\s*m(?:in(?:ute)?s?)?\b",
+            r"\b(?:5|five)\s*(?:d|days)\b|\b(?:last|past)\s+week\b",
+            re.I,
+        ),
+        "5d",
+    ),
+    (re.compile(r"\b(?:1|one)\s*(?:d|day)\b|\btoday\b|\b(?:last|past)\s+day\b", re.I), "1d"),
+]
+
+_RANGE_CUE = re.compile(
+    r"\b(?:over|past|last|during|within|history|historical|for\s+the)\b", re.I
+)
+
+_INTERVAL_PATTERNS = [
+    (re.compile(r"\b4\s*[- ]?h(?:ours?)?\b|\b4h\b", re.I), "4h"),
+    (
+        re.compile(
+            r"\b1\s*[- ]?h(?:ours?)?\b|\b1h\b|\bhourly\b|\b60\s*m(?:in(?:ute)?s?)?\b",
             re.I,
         ),
         "1h",
@@ -86,7 +100,8 @@ _INTERVAL_PATTERNS = [
 ]
 
 _SYMBOL_CONTEXT = re.compile(
-    r"\b(?:for|of|on|about|ticker|symbol)\s+([A-Za-z][A-Za-z0-9.\-]{0,19})\b",
+    r"\b(?:analyse|analyze|show|explain|compare|for|of|on|about|ticker|symbol)"
+    r"\s+(?:the\s+)?([A-Za-z][A-Za-z0-9.\-]{0,19})\b",
     re.I,
 )
 
@@ -110,25 +125,14 @@ _MULTI_PHRASES = (
     "daily and weekly",
 )
 
-_OUT_OF_SCOPE_PHRASES = (
-    "place a trade",
-    "place trade",
-    "buy ",
-    "sell ",
-    "should i buy",
-    "should i sell",
-    "open a position",
-    "close a position",
-    "connect my broker",
-    "connect to a broker",
-    "real money",
-    "live trading",
-    "price target",
-    "predict the price",
-    "will the price go",
-    "guarantee",
-    "portfolio",
-    "account balance",
+_COMPARISON_PHRASE = re.compile(r"\b(?:compare|versus|vs\.?|against)\b", re.I)
+
+_OUT_OF_SCOPE_PATTERN = re.compile(
+    r"\b(?:place\s+(?:a\s+)?trade|buy|sell|open\s+a\s+position|close\s+a\s+position|"
+    r"connect\s+(?:my\s+)?broker|real\s+money|live\s+trading|price\s+target|"
+    r"predict\s+the\s+price|will\s+the\s+price\s+go|guarantee|portfolio|"
+    r"account\s+balance)\b",
+    re.I,
 )
 
 _DEFINITION_PHRASES = (
@@ -141,6 +145,19 @@ _DEFINITION_PHRASES = (
     "beginner",
 )
 
+# "What is the trend?" asks about the selected chart; "What is a trend?" asks
+# for an explanation. The explicit patterns preserve that distinction.
+_EXPLICIT_DEFINITION_REQUEST = re.compile(
+    r"\b(?:define|definition\s+of)\b"
+    r"|\bwhat\s+(?:is|are)\s+(?:a|an)\b"
+    r"|\bwhat\s+does\s+[\w\s-]{1,40}\s+(?:mean|stand\s+for)\b"
+    r"|\bbeginner(?:-friendly)?\s+(?:explanation|guide)\b",
+    re.I,
+)
+_CHART_SPECIFIC_WORDS = re.compile(
+    r"\b(?:the|this|that|current|selected|latest|last|now|today)\b", re.I
+)
+
 _DEFINITION_TOPICS = {
     "rsi",
     "macd",
@@ -148,8 +165,48 @@ _DEFINITION_TOPICS = {
     "patterns",
     "volume",
     "volatility",
+    "trend",
     "support_resistance",
 }
+
+_FOLLOWUP_PATTERNS = [
+    (
+        re.compile(
+            r"\b(?:in simpler (?:terms|language)|plain (?:english|language)|"
+            r"last analysis|previous analysis|repeat that|explain that again|"
+            r"simplify that)\b",
+            re.I,
+        ),
+        "simplify",
+    ),
+    (
+        re.compile(
+            r"\b(?:invalidate|invalidation|prove this wrong|"
+            r"what would change (?:your|the) (?:view|analysis))\b",
+            re.I,
+        ),
+        "invalidation",
+    ),
+    (
+        re.compile(r"\b(?:risks?|what could go wrong|dangers?)\b", re.I),
+        "risks",
+    ),
+    (
+        re.compile(
+            r"\bwhy\s+(?:did|didn't|did not|has|hasn't|has not)\s+the\s+bot\b|"
+            r"\bbot\s+(?:didn't|did not|has not)\b|"
+            r"\bno\s+(?:opportunity|signal|trade)\b",
+            re.I,
+        ),
+        "bot_explanation",
+    ),
+]
+
+_REFERENCE_WORDS = re.compile(
+    r"\b(?:it|that|this|previous|last|same|again|there|those|them|other|"
+    r"why|what about)\b",
+    re.I,
+)
 
 _DEFINITIONS = {
     "rsi": (
@@ -195,6 +252,23 @@ _DEFINITIONS = {
     ),
 }
 
+_TOPIC_LABELS = {
+    "rsi": "RSI momentum reading",
+    "macd": "MACD momentum reading",
+    "moving_averages": "moving-average reading",
+    "patterns": "candlestick-pattern reading",
+    "volume": "volume reading",
+    "volatility": "volatility reading",
+    "support_resistance": "support/resistance reading",
+    "trend": "trend reading",
+    "evidence": "overall evidence reading",
+    "general_summary": "overall chart reading",
+    "invalidation": "analysis-invalidation review",
+    "risks": "risk review",
+    "bot_explanation": "paper-bot explanation",
+    "simplify": "simplified explanation",
+}
+
 
 @dataclass
 class ConversationState:
@@ -211,7 +285,9 @@ class ParsedQuery:
     symbol: str | None = None
     interval: str | None = None
     range: str | None = None
+    intervals: list[str] = field(default_factory=list)
     multi_timeframe: bool = False
+    refers_to_previous: bool = False
 
 
 def reset_conversations() -> None:
@@ -240,7 +316,7 @@ def _normalize_chat_interval(value: str | None) -> str | None:
 def _extract_symbol(text: str) -> str | None:
     for match in _SYMBOL_CONTEXT.finditer(text):
         candidate = match.group(1)
-        if candidate.upper() in _NON_SYMBOL_TOKENS:
+        if candidate.upper() in _NEARBY_WORDS:
             continue
         try:
             return normalize_symbol(candidate)
@@ -248,7 +324,7 @@ def _extract_symbol(text: str) -> str | None:
             continue
 
     for token in re.findall(r"\b[A-Z][A-Z0-9.\-]{0,19}\b", text.upper()):
-        if len(token) < 2 or token in _NON_SYMBOL_TOKENS:
+        if len(token) < 2 or len(token) > 6 or token in _NEARBY_WORDS:
             continue
         try:
             return normalize_symbol(token)
@@ -257,19 +333,33 @@ def _extract_symbol(text: str) -> str | None:
     return None
 
 
-def _extract_range(text: str) -> str | None:
+def _find_range_match(text: str) -> tuple[str, int, int] | None:
+    """Find a range only when the wording actually asks for a history window."""
     for pattern, value in _RANGE_PATTERNS:
-        if pattern.search(text):
-            return value
+        for match in pattern.finditer(text):
+            before = text[max(0, match.start() - 36):match.start()]
+            phrase = match.group(0)
+            if _RANGE_CUE.search(before) or re.search(
+                r"\b(?:today|last|past)\b", phrase, re.I
+            ):
+                return value, match.start(), match.end()
     return None
 
 
+def _extract_range(text: str) -> str | None:
+    found = _find_range_match(text)
+    return found[0] if found else None
+
+
 def _extract_intervals(text: str) -> list[str]:
-    found: list[str] = []
-    for pattern, value in _INTERVAL_PATTERNS:
-        if pattern.search(text) and value not in found:
-            found.append(value)
-    return found
+    found = {
+        value
+        for pattern, value in _INTERVAL_PATTERNS
+        if pattern.search(text)
+    }
+    return [value for value in MULTI_TIMEFRAME_INTERVALS if value in found] or [
+        value for _, value in _INTERVAL_PATTERNS if value in found
+    ]
 
 
 def _detect_topic(lower: str) -> str | None:
@@ -299,34 +389,67 @@ def _detect_topic(lower: str) -> str | None:
     return None
 
 
-def parse_query(message: str) -> ParsedQuery:
-    """Parse intent and context locally; validation of explicit context happens later."""
-    lower = message.lower()
-    masked = lower
-    for pattern, _value in _RANGE_PATTERNS:
-        masked = pattern.sub(" ", masked)
+def parse_query(
+    message: str, *, has_explicit_context: bool = False
+) -> ParsedQuery:
+    """Parse intent and context locally; validation of explicit context happens later.
 
-    range_value = _extract_range(lower)
+    ``has_explicit_context`` tells the parser that the caller supplied a chart
+    selection, so an otherwise general question such as "Explain RSI" should be
+    answered against that chart.
+    """
+    lower = message.lower()
+    range_match = _find_range_match(lower)
+    range_value = range_match[0] if range_match else None
+    masked = lower
+    if range_match:
+        _value, start, end = range_match
+        masked = lower[:start] + " " + lower[end:]
+
     intervals = _extract_intervals(masked)
-    multi = any(phrase in lower for phrase in _MULTI_PHRASES) or len(intervals) >= 2
+    comparison_requested = bool(_COMPARISON_PHRASE.search(lower))
+    multi = (
+        any(phrase in lower for phrase in _MULTI_PHRASES)
+        or len(intervals) >= 2
+        or (comparison_requested and len(intervals) == 1)
+    )
     interval_value = None if multi else (intervals[0] if intervals else None)
     symbol = _extract_symbol(message)
+    refers_to_previous = bool(_REFERENCE_WORDS.search(lower))
 
-    if any(phrase in lower for phrase in _OUT_OF_SCOPE_PHRASES):
+    if _OUT_OF_SCOPE_PATTERN.search(lower):
         return ParsedQuery(
             intent="out_of_scope",
             symbol=symbol,
             interval=interval_value,
             range=range_value,
+            intervals=intervals,
             multi_timeframe=multi,
+            refers_to_previous=refers_to_previous,
         )
+
+    followup_intent = None
+    for pattern, intent in _FOLLOWUP_PATTERNS:
+        if pattern.search(lower):
+            followup_intent = intent
+            break
 
     topic = _detect_topic(lower)
     wants_definition = any(phrase in lower for phrase in _DEFINITION_PHRASES)
+    explicit_definition = bool(_EXPLICIT_DEFINITION_REQUEST.search(lower))
+    general_definition = (
+        wants_definition
+        and not has_explicit_context
+        and symbol is None
+        and not _CHART_SPECIFIC_WORDS.search(lower)
+    )
 
-    if multi:
+    if followup_intent:
+        intent = followup_intent
+        topic = topic or followup_intent
+    elif multi:
         intent = "multi_timeframe"
-    elif topic in _DEFINITION_TOPICS and symbol is None and wants_definition:
+    elif topic in _DEFINITION_TOPICS and (explicit_definition or general_definition):
         intent = "definition"
     elif topic:
         intent = topic
@@ -343,7 +466,9 @@ def parse_query(message: str) -> ParsedQuery:
         symbol=symbol,
         interval=interval_value,
         range=range_value,
+        intervals=intervals,
         multi_timeframe=multi,
+        refers_to_previous=refers_to_previous,
     )
 
 
@@ -360,9 +485,10 @@ def _definition_answer(topic: str | None) -> str:
 def _help_answer() -> str:
     return (
         "Ask a question such as 'What is the trend for AAPL?', 'Explain RSI on the 1h "
-        "chart', 'Show candlestick patterns for MSFT', or 'Compare timeframes for AAPL'. "
-        "I use the existing analysis rules, label live versus demo data, and never place trades. "
-        + EDUCATIONAL_DISCLAIMER
+        "chart', 'Show candlestick patterns for MSFT', 'Compare timeframes for AAPL', "
+        "'Why did the bot not identify an opportunity?', or 'Explain the last analysis in "
+        "simpler language'. I use the existing analysis rules, label live versus demo data, "
+        "and never place trades. " + EDUCATIONAL_DISCLAIMER
     )
 
 
@@ -382,10 +508,27 @@ def _clarification_answer(topic: str | None) -> str:
     )
 
 
+def _simplify_answer(previous_answer: str | None) -> str:
+    if not previous_answer:
+        return (
+            "I do not have a previous answer to simplify in this conversation yet. "
+            "Ask me to analyse a chart first. " + EDUCATIONAL_DISCLAIMER
+        )
+    shortened = previous_answer[:650]
+    if len(previous_answer) > len(shortened):
+        shortened = shortened.rsplit(" ", 1)[0] + "…"
+    return (
+        "In simpler terms, the earlier answer said: "
+        + shortened
+        + " The main point is that these are observations from past candles, not a guaranteed "
+        "future price. " + EDUCATIONAL_DISCLAIMER
+    )
+
+
 def _topic_grounding(intent: str, report) -> str:
     source_fields = {
         "rsi": {"rsi.latest"},
-        "macd": {"macd.histogram"},
+        "macd": {"macd.histogram", "macd.macd", "macd.signal"},
         "moving_averages": {"moving_averages"},
         "patterns": {"patterns.patterns"},
         "volume": {"volume.observation"},
@@ -399,26 +542,100 @@ def _topic_grounding(intent: str, report) -> str:
     matches = [item for item in report.evidence if item.source_field in wanted]
     if not matches:
         return f"No {intent.replace('_', ' ')} evidence was available in this sample."
-    detail = matches[0].detail
+    details = []
+    for item in matches[:3]:
+        detail = item.detail.strip()
+        if item.label and not detail.lower().startswith(item.label.lower()):
+            detail = f"{item.label}: {detail}"
+        details.append(detail)
     if intent in _DEFINITIONS:
-        return _DEFINITIONS[intent] + " Latest reading: " + detail
-    return detail
+        return _DEFINITIONS[intent] + " Latest readings: " + " ".join(details)
+    return " ".join(details)
+
+
+def _monitor_next(intent: str, report) -> str:
+    notes = " ".join(report.data_notes or []).lower()
+    if report.source != "live":
+        return (
+            "What to monitor next: this answer uses labelled demo data, so watch for a "
+            "verified live source before treating the readings as market evidence."
+        )
+    if "conflicting" in notes or "conflicting" in str(report.uncertainty).lower():
+        return (
+            "What to monitor next: wait for the next completed candle and see whether the "
+            "conflicting readings resolve in one direction."
+        )
+    if "incomplete" in notes or "partial" in notes:
+        return (
+            "What to monitor next: wait for fully completed candles before relying on the "
+            "current reading."
+        )
+    return (
+        f"What to monitor next: watch the same {_TOPIC_LABELS.get(intent, 'chart')} on the next "
+        "completed candle and check whether the evidence still agrees."
+    )
 
 
 def _grounded_answer(intent: str, report) -> str:
-    lead = (
-        f"For {report.symbol} on {report.interval} candles over {report.range}, "
-        f"the grounded reading uses {report.source_label.rstrip('.')}."
-    )
     topic_text = _topic_grounding(intent, report)
-    evidence_text = summarize_evidence(report.evidence)
-    quality_text = (
-        f"Uncertainty: {report.uncertainty}. Data quality: {report.data_quality}. "
-        + "; ".join(report.data_notes)
-        + "."
+    label = _TOPIC_LABELS.get(intent, "chart reading")
+    short = (
+        f"Short answer: for {report.symbol} on {report.interval} candles over {report.range}, "
+        f"the {label} is {report.source_label.rstrip('.')}."
     )
+    chart_text = f"What the chart shows: {topic_text}" if topic_text else ""
+    evidence_text = f"Supporting and conflicting evidence: {summarize_evidence(report.evidence)}"
+    quality_text = (
+        f"Important uncertainties: Uncertainty: {report.uncertainty}. "
+        f"Data quality: {report.data_quality}. " + "; ".join(report.data_notes) + "."
+    )
+    educational = ""
+    if intent in _DEFINITIONS:
+        educational = f"Educational note: {_DEFINITIONS[intent]}"
+    monitor = _monitor_next(intent, report)
     return " ".join(
-        part for part in (lead, topic_text, evidence_text, quality_text, report.disclaimer) if part
+        part for part in (
+            short, chart_text, evidence_text, quality_text, educational, monitor,
+            report.disclaimer,
+        ) if part
+    )
+
+
+def _invalidation_answer(report) -> str:
+    evidence = summarize_evidence(report.evidence)
+    return (
+        "Short answer: I cannot say what will happen next, but I can tell you what would weaken "
+        f"this reading. Current uncertainty is {report.uncertainty} and data quality is "
+        f"{report.data_quality}. The reading would be less reliable if newer completed candles "
+        "show conflicting evidence, if the chart source changes or the provider fails, or if "
+        "the newest candle was incomplete. What the chart shows: " + evidence + " "
+        + _monitor_next("invalidation", report) + " " + report.disclaimer
+    )
+
+
+def _risks_answer(report) -> str:
+    notes = " ".join(report.data_notes or [])
+    return (
+        "Short answer: the main risks are data quality, uncertainty, and interpretation. "
+        f"For {report.symbol} on {report.interval}, uncertainty is {report.uncertainty} and data "
+        f"quality is {report.data_quality}. Additional notes: {notes or 'none reported'}. "
+        "Indicators describe past candles; they can disagree and can stay extreme longer than "
+        "expected. Educational analysis is not a prediction or financial advice. "
+        + _monitor_next("risks", report) + " " + report.disclaimer
+    )
+
+
+def _bot_explanation_answer(report) -> str:
+    evidence = summarize_evidence(report.evidence)
+    return (
+        "Short answer: I cannot read live bot status through chat, but I can explain why the "
+        "paper bot may skip a setup. It requires completed candles and at least 30 valid bars, "
+        "pauses when evidence conflicts, when a bearish pattern is among the newest patterns, "
+        "when volatility is high, or when market data is demo/unavailable. It also stops opening "
+        "new positions after its configured virtual loss limit and requires a manual restart. "
+        "What the chart shows: " + evidence + " "
+        f"Current uncertainty is {report.uncertainty}. Chat never places orders. "
+        + report.disclaimer
     )
 
 
@@ -429,10 +646,16 @@ def _multi_answer(report) -> str:
     )
     agreement = report.agreement.replace("_", " ")
     return (
-        f"For {report.symbol}, the approved intervals are {', '.join(report.intervals)}. "
-        f"{report.summary} Interval leans: {lean_text}. Overall agreement: {agreement}. "
-        f"Uncertainty is reported separately on each interval because data from different "
-        f"timeframes is not directly comparable. {report.disclaimer}"
+        f"Short answer: for {report.symbol}, the compared intervals are "
+        f"{', '.join(report.intervals)} and overall agreement is {agreement}. "
+        f"What the chart shows: {report.summary} Interval leans: {lean_text}. "
+        "Supporting and conflicting evidence: each interval keeps its own evidence and source "
+        "label; values from different timeframes are not directly comparable. "
+        "Important uncertainties: uncertainty is reported separately on each interval. "
+        "Educational note: multi-timeframe analysis checks whether independent interval "
+        "readings lean in the same direction; it does not forecast price. "
+        "What to monitor next: watch the next completed candle on each compared interval and "
+        "see whether agreement improves or weakens. " + report.disclaimer
     )
 
 
@@ -446,6 +669,10 @@ def _response(
     follow_up_questions: list[str] | None = None,
     report=None,
     multi=None,
+    resolved_symbol: str | None = None,
+    resolved_interval: str | None = None,
+    resolved_range: str | None = None,
+    context_inferred: bool = False,
 ) -> ChatResponse:
     return ChatResponse(
         conversation_id=conversation_id,
@@ -456,15 +683,29 @@ def _response(
         follow_up_questions=follow_up_questions or [],
         report=report,
         multi_timeframe=multi,
+        resolved_symbol=resolved_symbol,
+        resolved_interval=resolved_interval,
+        resolved_range=resolved_range,
+        context_inferred=context_inferred,
         disclaimer=EDUCATIONAL_DISCLAIMER,
     )
+
+
+def _finish(response: ChatResponse) -> ChatResponse:
+    """Persist the assistant turn without holding the lock during analysis."""
+    with _LOCK:
+        state = _CONVERSATIONS.get(response.conversation_id)
+        if state is not None:
+            _append_message(state, ChatMessage(role="assistant", content=response.answer))
+    return response
 
 
 def handle_chat(request: ChatRequest) -> ChatResponse:
     """Handle one chat turn using only in-memory conversation state."""
     conversation_id = (request.conversation_id or "").strip() or str(uuid.uuid4())
-    user_message = ChatMessage(role="user", content=request.message)
-    parsed = parse_query(request.message)
+    parsed = parse_query(
+        request.message, has_explicit_context=bool(request.symbol)
+    )
 
     with _LOCK:
         state = _CONVERSATIONS.get(conversation_id)
@@ -472,8 +713,20 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
             if len(_CONVERSATIONS) >= MAX_CONVERSATIONS:
                 _CONVERSATIONS.pop(next(iter(_CONVERSATIONS)))
             state = ConversationState()
-            _CONVERSATIONS[conversation_id] = state
-        _append_message(state, user_message)
+        else:
+            # Touch the conversation so eviction is least-recently-used.
+            _CONVERSATIONS.pop(conversation_id, None)
+        _CONVERSATIONS[conversation_id] = state
+
+        previous_assistant = next(
+            (
+                message.content
+                for message in reversed(state.messages)
+                if message.role == "assistant"
+            ),
+            None,
+        )
+        _append_message(state, ChatMessage(role="user", content=request.message))
 
         symbol_value = request.symbol or parsed.symbol or state.symbol
         interval_value = request.interval or parsed.interval or state.interval
@@ -488,16 +741,19 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
                 f"I could not use that chart context: {error} Please try a symbol such as "
                 "AAPL, an interval such as 1d, and a range such as 6mo."
             )
-            response = _response(
-                conversation_id=conversation_id,
-                answer=answer,
-                intent=parsed.intent,
-                source="none",
-                needs_clarification=True,
-                follow_up_questions=["Which symbol and timeframe should I use?"],
+            return _finish(
+                _response(
+                    conversation_id=conversation_id,
+                    answer=answer,
+                    intent=parsed.intent,
+                    source="none",
+                    needs_clarification=True,
+                    follow_up_questions=["Which symbol and timeframe should I use?"],
+                    resolved_symbol=symbol_value,
+                    resolved_interval=interval_value,
+                    resolved_range=range_value,
+                )
             )
-            _append_message(state, ChatMessage(role="assistant", content=answer))
-            return response
 
         if symbol:
             state.symbol = symbol
@@ -506,115 +762,175 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
         if range_:
             state.range = range_
 
-        if parsed.intent == "out_of_scope":
-            answer = _out_of_scope_answer()
-            response = _response(
-                conversation_id=conversation_id,
-                answer=answer,
+        inferred = bool(symbol and not request.symbol and parsed.symbol is None)
+        base = dict(
+            conversation_id=conversation_id,
+            resolved_symbol=symbol,
+            resolved_interval=interval,
+            resolved_range=range_,
+            context_inferred=inferred,
+        )
+
+    if parsed.intent == "out_of_scope":
+        return _finish(_response(**base, answer=_out_of_scope_answer(), intent=parsed.intent, source="none"))
+
+    if parsed.intent == "help":
+        return _finish(_response(**base, answer=_help_answer(), intent=parsed.intent, source="none"))
+
+    if parsed.intent == "definition":
+        return _finish(
+            _response(
+                **base,
+                answer=_definition_answer(parsed.topic),
                 intent=parsed.intent,
                 source="none",
             )
-        elif parsed.intent == "help":
-            answer = _help_answer()
-            response = _response(
-                conversation_id=conversation_id,
-                answer=answer,
+        )
+
+    if parsed.intent == "simplify":
+        return _finish(
+            _response(
+                **base,
+                answer=_simplify_answer(previous_assistant),
                 intent=parsed.intent,
                 source="none",
+                follow_up_questions=["Ask for a grounded indicator explanation on this chart."],
             )
-        elif parsed.intent == "definition":
-            answer = _definition_answer(parsed.topic)
-            response = _response(
-                conversation_id=conversation_id,
-                answer=answer,
-                intent=parsed.intent,
-                source="none",
-            )
-        elif parsed.intent == "multi_timeframe":
-            if not symbol:
-                answer = _clarification_answer("multi-timeframe")
-                response = _response(
-                    conversation_id=conversation_id,
-                    answer=answer,
-                    intent=parsed.intent,
+        )
+
+    if parsed.intent == "multi_timeframe" or parsed.multi_timeframe:
+        if not symbol:
+            return _finish(
+                _response(
+                    **base,
+                    answer=_clarification_answer("multi-timeframe"),
+                    intent="multi_timeframe",
                     source="none",
                     needs_clarification=True,
                     follow_up_questions=["Which symbol should I compare across timeframes?"],
                 )
-            else:
-                try:
-                    multi = build_multi_timeframe_report(
-                        symbol, range_ or "6mo", adapter=None
-                    )
-                    answer = _multi_answer(multi)
-                    response = _response(
-                        conversation_id=conversation_id,
-                        answer=answer,
-                        intent=parsed.intent,
-                        source=multi.source,
-                        follow_up_questions=[
-                            "Ask about a specific indicator on one interval for more detail."
-                        ],
-                        multi=multi,
-                    )
-                except MarketDataError as error:
-                    answer = f"I could not load the multi-timeframe data: {error}"
-                    response = _response(
-                        conversation_id=conversation_id,
-                        answer=answer,
-                        intent=parsed.intent,
-                        source="none",
-                        needs_clarification=True,
-                    )
-        elif parsed.intent in {
-            "rsi", "macd", "moving_averages", "patterns", "volume", "volatility",
-            "support_resistance", "trend", "evidence", "general_summary",
-        }:
-            if not symbol:
-                answer = _clarification_answer(parsed.topic)
-                response = _response(
-                    conversation_id=conversation_id,
-                    answer=answer,
+            )
+        selected = [item for item in parsed.intervals if item in MULTI_TIMEFRAME_INTERVALS]
+        if parsed.intervals and not selected:
+            return _finish(
+                _response(
+                    **base,
+                    answer=(
+                        "I can only compare the approved timeframes: "
+                        + ", ".join(MULTI_TIMEFRAME_INTERVALS)
+                        + ". Please choose from those."
+                    ),
+                    intent="multi_timeframe",
+                    source="none",
+                    needs_clarification=True,
+                    follow_up_questions=["Compare the 1h, 4h, 1d, and 1wk charts."],
+                )
+            )
+        if parsed.refers_to_previous and interval and interval not in selected and len(selected) == 1:
+            selected = [interval, *selected]
+        selected = [item for item in MULTI_TIMEFRAME_INTERVALS if item in selected] or None
+        try:
+            multi = build_multi_timeframe_report(
+                symbol, range_ or "6mo", intervals=selected, adapter=None
+            )
+            return _finish(
+                _response(
+                    **base,
+                    answer=_multi_answer(multi),
+                    intent="multi_timeframe",
+                    source=multi.source,
+                    follow_up_questions=[
+                        "Ask about a specific indicator on one interval for more detail.",
+                        "What would invalidate this multi-timeframe view?",
+                    ],
+                    multi=multi,
+                )
+            )
+        except MarketDataError as error:
+            answer = f"I could not load the multi-timeframe data: {error}"
+        except Exception:
+            answer = (
+                "I could not complete that multi-timeframe comparison right now because the "
+                "analysis service returned an unusable result. Please try again or ask about "
+                "one interval."
+            )
+        return _finish(
+            _response(
+                **base,
+                answer=answer,
+                intent="multi_timeframe",
+                source="none",
+                needs_clarification=True,
+                follow_up_questions=["Which approved timeframes should I compare?"],
+            )
+        )
+
+    grounded_intents = {
+        "rsi", "macd", "moving_averages", "patterns", "volume", "volatility",
+        "support_resistance", "trend", "evidence", "general_summary",
+        "invalidation", "risks", "bot_explanation",
+    }
+    if parsed.intent in grounded_intents:
+        if not symbol:
+            return _finish(
+                _response(
+                    **base,
+                    answer=_clarification_answer(parsed.topic),
                     intent=parsed.intent,
                     source="none",
                     needs_clarification=True,
                     follow_up_questions=["Which symbol should I analyse?"],
                 )
+            )
+        try:
+            report = build_single_report(
+                symbol, interval or "1d", range_ or "6mo", adapter=None
+            )
+            if parsed.intent == "invalidation":
+                answer = _invalidation_answer(report)
+            elif parsed.intent == "risks":
+                answer = _risks_answer(report)
+            elif parsed.intent == "bot_explanation":
+                answer = _bot_explanation_answer(report)
             else:
-                try:
-                    report = build_single_report(
-                        symbol, interval or "1d", range_ or "6mo", adapter=None
-                    )
-                    answer = _grounded_answer(parsed.intent, report)
-                    response = _response(
-                        conversation_id=conversation_id,
-                        answer=answer,
-                        intent=parsed.intent,
-                        source=report.source,
-                        follow_up_questions=[
-                            "Would you like an educational explanation of one indicator?",
-                            "Ask me to compare the approved timeframes.",
-                        ],
-                        report=report,
-                    )
-                except MarketDataError as error:
-                    answer = f"I could not analyse that chart: {error}"
-                    response = _response(
-                        conversation_id=conversation_id,
-                        answer=answer,
-                        intent=parsed.intent,
-                        source="none",
-                        needs_clarification=True,
-                        follow_up_questions=["Please check the symbol, interval, and range."],
-                    )
-        else:
-            answer = _definition_answer(parsed.topic)
-            response = _response(
-                conversation_id=conversation_id,
+                answer = _grounded_answer(parsed.intent, report)
+            return _finish(
+                _response(
+                    **base,
+                    answer=answer,
+                    intent=parsed.intent,
+                    source=report.source,
+                    follow_up_questions=[
+                        "Explain that in simpler language.",
+                        "What would invalidate this analysis?",
+                        "Compare it with the 4-hour timeframe.",
+                    ],
+                    report=report,
+                )
+            )
+        except MarketDataError as error:
+            answer = f"I could not analyse that chart: {error}"
+        except Exception:
+            answer = (
+                "I could not complete that chart analysis right now because the analysis "
+                "service returned an unusable result. No prediction was made."
+            )
+        return _finish(
+            _response(
+                **base,
                 answer=answer,
                 intent=parsed.intent,
                 source="none",
+                needs_clarification=True,
+                follow_up_questions=["Please check the symbol, interval, and range."],
             )
+        )
 
-        _append_message(state, ChatMessage(role="assistant", content=answer))
-        return response
+    return _finish(
+        _response(
+            **base,
+            answer=_definition_answer(parsed.topic),
+            intent=parsed.intent,
+            source="none",
+        )
+    )

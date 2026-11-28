@@ -194,6 +194,7 @@ class _Session:
     owned_cost: dict[str, float] = field(default_factory=dict)
     bot_realized: float = 0.0
     expected_fingerprint: tuple[Any, ...] | None = None
+    account_epoch: int = 1
     entry_candle: dict[str, str] = field(default_factory=dict)
     entries: list[BotTradeRecord] = field(default_factory=list)
     exits: list[BotTradeRecord] = field(default_factory=list)
@@ -224,6 +225,7 @@ def _account_fingerprint(snapshot: dict[str, Any]) -> tuple[Any, ...]:
     detects external changes made while the bot is active.
     """
     return (
+        int(snapshot.get("account_epoch", 1)),
         float(snapshot["starting_balance"]),
         float(snapshot["cash"]),
         float(snapshot["total_realized_pnl"]),
@@ -408,7 +410,9 @@ def evaluate_signal(
     else:
         blockers.append("Volume did not confirm a price rise with above-average volume.")
 
-    patterns = (_field(analysis.get("patterns"), "patterns", []) or [])[-3:]
+    # detect_patterns() returns newest-first, so the latest three candles are the
+    # first three entries rather than the tail of the list.
+    patterns = (_field(analysis.get("patterns"), "patterns", []) or [])[:3]
     bearish_patterns = [
         str(_field(item, "name", "unnamed pattern"))
         for item in patterns
@@ -642,6 +646,7 @@ class AutomatedPaperTradingService:
                         (int(item["id"]) for item in snapshot["trades"]), default=0
                     ),
                     expected_fingerprint=_account_fingerprint(snapshot),
+                    account_epoch=int(snapshot.get("account_epoch", 1)),
                 )
                 self._next_session_number += 1
                 self._session = session
@@ -937,10 +942,14 @@ class AutomatedPaperTradingService:
         snapshot = self.account.snapshot()
         metrics = self._bot_metrics_locked(session, snapshot)
         fingerprint = _account_fingerprint(snapshot)
+        current_epoch = int(snapshot.get("account_epoch", 1))
         metrics["reset_detected"] = (
             session.expected_fingerprint is not None
             and fingerprint != session.expected_fingerprint
-            and self._looks_like_reset_locked(snapshot, session)
+            and (
+                current_epoch != session.account_epoch
+                or self._looks_like_reset_locked(snapshot, session)
+            )
         )
         metrics["snapshot"] = snapshot
         return metrics
@@ -955,7 +964,6 @@ class AutomatedPaperTradingService:
             and not snapshot["trades"]
             and abs(float(snapshot["cash"]) - float(snapshot["starting_balance"])) < 1e-6
             and abs(float(snapshot["total_realized_pnl"])) < 1e-6
-            and str(snapshot.get("last_price_source", "")) == "demo"
         )
 
     def _bot_metrics_locked(
@@ -1030,7 +1038,9 @@ class AutomatedPaperTradingService:
             self._pause_locked(reason, session=active)
         # Re-baseline even when stopped so repeated status calls stay valid.
         try:
-            active.expected_fingerprint = _account_fingerprint(self.account.snapshot())
+            snapshot = self.account.snapshot()
+            active.expected_fingerprint = _account_fingerprint(snapshot)
+            active.account_epoch = int(snapshot.get("account_epoch", 1))
         except (sqlite3.Error, OSError, RuntimeError):
             pass
 
@@ -1059,6 +1069,12 @@ class AutomatedPaperTradingService:
         session = self._session
         if session is None or session.archived:
             return
+        # Archive the final marked metrics, not the values from the last poll.
+        # A risk stop can close positions immediately before archiving.
+        try:
+            self._sync_metrics_locked()
+        except (sqlite3.Error, OSError, RuntimeError):
+            pass
         archived = copy.deepcopy(replace(session))
         archived.archived = True
         self._sessions.append(archived)
@@ -1245,6 +1261,15 @@ class AutomatedPaperTradingService:
                         source=active.last_price_source,
                     )
 
+        # Refresh marked metrics after any risk-limit exits so the reason and the
+        # archived session both reflect the final bot-attributable position state.
+        try:
+            final_info = self._sync_metrics_locked()
+            final_pnl = _finite(final_info.get("pnl")) if final_info else None
+            if final_pnl is not None:
+                pnl = final_pnl
+        except (sqlite3.Error, OSError, RuntimeError):
+            pass
         reason = (
             f"Maximum session loss of ${active.max_session_loss:.2f} reached at marked "
             f"bot-attributable P/L {pnl:+.2f}. The bot stopped new entries and requires a "
@@ -1298,7 +1323,9 @@ class AutomatedPaperTradingService:
         if session is None:
             return
         try:
-            session.expected_fingerprint = _account_fingerprint(self.account.snapshot())
+            snapshot = self.account.snapshot()
+            session.expected_fingerprint = _account_fingerprint(snapshot)
+            session.account_epoch = int(snapshot.get("account_epoch", 1))
         except (sqlite3.Error, OSError, RuntimeError):
             pass
 
@@ -1477,33 +1504,121 @@ class AutomatedPaperTradingService:
             return
 
         before_id = session.high_trade_id or 0
-        self.account.buy(symbol, quantity, fill_price)
-        fresh = self._capture_new_trades_locked(before_id)
+        try:
+            self.account.buy(symbol, quantity, fill_price)
+        except (
+            PaperTradingError,
+            MarketDataError,
+            sqlite3.Error,
+            OSError,
+            RuntimeError,
+        ) as error:
+            self._reject_entry_locked(
+                f"The simulated buy was rejected: {_safe_detail(error)}",
+                candle_time,
+                source,
+            )
+            return
+
+        capture_failed = False
+        try:
+            fresh = self._capture_new_trades_locked(before_id)
+        except (sqlite3.Error, OSError, RuntimeError) as error:
+            capture_failed = True
+            # The virtual order may already exist. Reconcile from the persisted
+            # account so the bot does not lose ownership of a real paper position.
+            try:
+                snapshot_after = self.account.snapshot()
+                fresh = [
+                    item
+                    for item in snapshot_after["trades"]
+                    if int(item["id"]) > before_id
+                ]
+                self._mark_expected_locked(session)
+            except (sqlite3.Error, OSError, RuntimeError):
+                fresh = []
+            if not any(
+                str(item.get("symbol")) == symbol and str(item.get("side")) == "buy"
+                for item in fresh
+            ):
+                self._pause_locked(
+                    "The simulated buy was recorded but its trade record could not be "
+                    "verified; the bot stopped safely instead of losing position "
+                    f"accounting. Validation detail: {_safe_detail(error)}",
+                    session=session,
+                )
+                return
+
+        buy_trades = [
+            trade for trade in fresh
+            if str(trade.get("symbol")) == symbol and str(trade.get("side")) == "buy"
+        ]
+        if not buy_trades:
+            self._pause_locked(
+                "The simulated buy completed but the bot could not identify its trade "
+                "record; new entries are paused to protect virtual position accounting.",
+                session=session,
+            )
+            return
+
+        # Record ownership before building the activity log. If history logging
+        # fails, the bot can still manage the paper position and its risk limit.
+        session.owned[symbol] = quantity
+        session.owned_cost[symbol] = session.owned_cost.get(symbol, 0.0) + cost
+        session.entry_candle[symbol] = candle_time
+        session.last_entry_clock = self._clock()
+        session.last_entry_time = self._utc_now()
+        if capture_failed:
+            self._log_locked(
+                "entry",
+                "The simulated buy was verified from the persisted account after trade "
+                "capture was temporarily unavailable.",
+                symbol=symbol,
+                interval=session.interval,
+                candle_time=candle_time,
+                source=source,
+            )
+        session.high_trade_id = max(
+            session.high_trade_id or 0,
+            max(int(trade["id"]) for trade in buy_trades),
+        )
+
         explanation = (
             f"Entry recorded after {decision.score}/{TOTAL_SIGNAL_CHECKS} deterministic checks agreed: "
             + "; ".join(decision.checks)
             + " Fills use the latest selected-chart close with no fees or slippage. "
             + BOT_DISCLAIMER
         )
-        for trade in fresh:
-            record = self._make_trade_record_locked(
-                trade, explanation=explanation, candle_time=candle_time
-            )
-            session.entries.append(record)
+        try:
+            for trade in buy_trades:
+                record = self._make_trade_record_locked(
+                    trade, explanation=explanation, candle_time=candle_time
+                )
+                session.entries.append(record)
+                self._log_locked(
+                    "entry",
+                    f"Simulated buy recorded for {symbol} at ${fill_price:,.2f}.",
+                    symbol=symbol,
+                    interval=session.interval,
+                    candle_time=candle_time,
+                    source=source,
+                    reasons=[*decision.checks, BOT_DISCLAIMER],
+                )
+        except (TypeError, ValueError, KeyError, RuntimeError) as error:
             self._log_locked(
-                "entry",
-                f"Simulated buy recorded for {symbol} at ${fill_price:,.2f}.",
+                "error",
+                "The simulated buy was recorded, but bot activity history is incomplete: "
+                + _safe_detail(error),
                 symbol=symbol,
                 interval=session.interval,
                 candle_time=candle_time,
                 source=source,
-                reasons=[*decision.checks, BOT_DISCLAIMER],
             )
-        session.owned[symbol] = quantity
-        session.owned_cost[symbol] = session.owned_cost.get(symbol, 0.0) + cost
-        session.entry_candle[symbol] = candle_time
-        session.last_entry_clock = self._clock()
-        session.last_entry_time = self._utc_now()
+            self._pause_locked(
+                "The bot stopped after a virtual entry because its activity history "
+                "could not be completed. The paper position remains tracked for risk.",
+                session=session,
+            )
 
     def _reject_entry_locked(self, reason: str, candle_time: str, source: str) -> None:
         session = self._session

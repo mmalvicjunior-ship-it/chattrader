@@ -18,7 +18,7 @@ from typing import Iterator
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _BACKEND_DIR / "data" / "paper_trading.sqlite3"
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA_SQL = (
     """
@@ -35,6 +35,7 @@ _SCHEMA_SQL = (
         realized_pnl REAL NOT NULL DEFAULT 0,
         last_price_source TEXT NOT NULL DEFAULT 'demo',
         next_trade_id INTEGER NOT NULL DEFAULT 1,
+        account_epoch INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT NOT NULL
     )
     """,
@@ -63,8 +64,12 @@ _SCHEMA_SQL = (
 
 # Each key is the version produced by its statements. Migrations are additive and
 # must never drop or rewrite existing user data.
+_ACCOUNT_EPOCH_MIGRATION = (
+    "ALTER TABLE account_state ADD COLUMN account_epoch INTEGER NOT NULL DEFAULT 1"
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_SQL,
+    2: (_ACCOUNT_EPOCH_MIGRATION,),
 }
 
 
@@ -91,6 +96,10 @@ def resolve_db_path(db_path: str | os.PathLike[str] | None = None) -> Path:
     return candidate.resolve()
 
 
+def _account_state_columns(connection: sqlite3.Connection) -> set[str]:
+    return {str(row[1]) for row in connection.execute("PRAGMA table_info(account_state)")}
+
+
 def initialize_database(connection: sqlite3.Connection) -> None:
     """Create or migrate the schema in place, preserving any existing rows."""
     with connection:
@@ -110,6 +119,13 @@ def initialize_database(connection: sqlite3.Connection) -> None:
 
         for version in range(current_version + 1, SCHEMA_VERSION + 1):
             for statement in _MIGRATIONS[version]:
+                # A version-0 database may already have the newest columns; all
+                # migration statements remain additive and idempotent.
+                if (
+                    statement == _ACCOUNT_EPOCH_MIGRATION
+                    and "account_epoch" in _account_state_columns(connection)
+                ):
+                    continue
                 connection.execute(statement)
             connection.execute(
                 "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?) "
@@ -126,8 +142,8 @@ def ensure_account_row(connection: sqlite3.Connection, starting_balance: float) 
             connection.execute(
                 "INSERT INTO account_state "
                 "(id, starting_balance, cash, realized_pnl, last_price_source, "
-                " next_trade_id, updated_at) "
-                "VALUES (1, ?, ?, 0, 'demo', 1, ?)",
+                " next_trade_id, account_epoch, updated_at) "
+                "VALUES (1, ?, ?, 0, 'demo', 1, 1, ?)",
                 (float(starting_balance), float(starting_balance), utc_now()),
             )
 

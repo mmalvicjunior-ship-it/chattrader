@@ -262,7 +262,8 @@ class PaperTradingAccount:
                     connection.execute("DELETE FROM trades")
                     connection.execute(
                         "UPDATE account_state SET cash = ?, realized_pnl = 0, "
-                        "last_price_source = 'demo', next_trade_id = 1, updated_at = ? "
+                        "last_price_source = 'demo', next_trade_id = 1, "
+                        "account_epoch = account_epoch + 1, updated_at = ? "
                         "WHERE id = 1",
                         (state["starting_balance"], utc_now()),
                     )
@@ -297,6 +298,7 @@ class PaperTradingAccount:
                     "total_equity": round(state["cash"] + holdings_value, 6),
                     "total_realized_pnl": round(state["realized_pnl"], 6),
                     "last_price_source": state["last_price_source"],
+                    "account_epoch": int(state.get("account_epoch", 1)),
                     "updated_at": str(state["updated_at"]),
                     "risk_notes": list(RISK_NOTES),
                     "disclaimer": _PAPER_DISCLAIMER,

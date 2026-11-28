@@ -62,3 +62,53 @@ test("API errors surface backend detail text", async () => {
     global.fetch = originalFetch;
   }
 });
+
+test("API errors make object and array details readable", async () => {
+  const originalFetch = global.fetch;
+  global.fetch = async () => ({
+    ok: false,
+    status: 422,
+    text: async () =>
+      JSON.stringify({
+        detail: [
+          { loc: ["body", "symbol"], msg: "invalid symbol" },
+          "try another ticker",
+        ],
+      }),
+  });
+
+  try {
+    await assert.rejects(
+      api.getBotStatus(),
+      /loc: body; symbol; msg: invalid symbol; try another ticker/
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("API client preserves caller headers while keeping JSON body headers", async () => {
+  const originalFetch = global.fetch;
+  let capturedInit = null;
+  global.fetch = async (_url, init) => {
+    capturedInit = init;
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  };
+
+  try {
+    await api.getBotStatus({
+      headers: { Accept: "application/json", "X-Test-Client": "chat-ui" },
+    });
+    assert.equal(capturedInit.headers["X-Test-Client"], "chat-ui");
+    assert.equal(capturedInit.headers.Accept, "application/json");
+
+    await api.sendChatMessage(
+      { message: "hello" },
+      { headers: { "X-Test-Client": "chat-ui" } }
+    );
+    assert.equal(capturedInit.headers["Content-Type"], "application/json");
+    assert.equal(capturedInit.headers["X-Test-Client"], "chat-ui");
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

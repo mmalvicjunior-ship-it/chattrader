@@ -217,3 +217,156 @@ def test_chat_conversation_history_is_in_memory_and_capped(monkeypatch):
 
 def test_chat_rejects_empty_message():
     assert client.post("/api/chat", json={"message": ""}).status_code == 422
+
+
+def test_parse_query_distinguishes_definition_from_chart_question():
+    definition = chat_service.parse_query("What is a trend?")
+    chart_question = chat_service.parse_query("What is the trend for AAPL?")
+
+    assert definition.intent == "definition"
+    assert definition.topic == "trend"
+    assert chart_question.intent == "trend"
+    assert chart_question.symbol == "AAPL"
+
+
+def test_parse_query_disambiguates_interval_and_range():
+    parsed = chat_service.parse_query("Compare the 1h and 4h charts over 6mo")
+    assert parsed.multi_timeframe is True
+    assert parsed.intervals == ["1h", "4h"]
+    assert parsed.range == "6mo"
+    assert parsed.interval is None
+
+    single = chat_service.parse_query("Show RSI for MSFT on 1d over 5d")
+    assert single.intent == "rsi"
+    assert single.interval == "1d"
+    assert single.range == "5d"
+
+
+def test_chat_compares_requested_timeframe_subset(monkeypatch):
+    force_demo(monkeypatch)
+    response = client.post(
+        "/api/chat",
+        json={"message": "Compare the 1h and 4h charts for AAPL"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["intent"] == "multi_timeframe"
+    assert body["multi_timeframe"]["intervals"] == ["1h", "4h"]
+    assert len(body["multi_timeframe"]["timeframe_reports"]) == 2
+
+
+def test_chat_followup_uses_previous_chart_context(monkeypatch):
+    force_demo(monkeypatch)
+    conversation_id = "followup-context"
+
+    first = client.post(
+        "/api/chat",
+        json={
+            "message": "Analyse AAPL on the 1h chart",
+            "conversation_id": conversation_id,
+        },
+    )
+    followup = client.post(
+        "/api/chat",
+        json={
+            "message": "Why is the trend bullish?",
+            "conversation_id": conversation_id,
+        },
+    )
+
+    assert first.json()["report"]["symbol"] == "AAPL"
+    assert followup.json()["intent"] == "trend"
+    assert followup.json()["report"]["symbol"] == "AAPL"
+    assert followup.json()["report"]["interval"] == "1h"
+    assert followup.json()["context_inferred"] is True
+    assert followup.json()["resolved_symbol"] == "AAPL"
+
+
+def test_chat_new_selection_overrides_previous_context(monkeypatch):
+    force_demo(monkeypatch)
+    conversation_id = "switch-chart"
+
+    client.post(
+        "/api/chat",
+        json={
+            "message": "Analyse AAPL on the 1h chart",
+            "conversation_id": conversation_id,
+        },
+    )
+    response = client.post(
+        "/api/chat",
+        json={
+            "message": "Explain RSI",
+            "symbol": "MSFT",
+            "interval": "4h",
+            "conversation_id": conversation_id,
+        },
+    )
+
+    body = response.json()
+    assert body["report"]["symbol"] == "MSFT"
+    assert body["report"]["interval"] == "4h"
+    assert body["resolved_symbol"] == "MSFT"
+    assert body["context_inferred"] is False
+
+
+def test_chat_followup_multi_timeframe_keeps_current_interval(monkeypatch):
+    force_demo(monkeypatch)
+    conversation_id = "followup-multi"
+
+    client.post(
+        "/api/chat",
+        json={
+            "message": "Analyse AAPL on the 1h chart",
+            "conversation_id": conversation_id,
+        },
+    )
+    response = client.post(
+        "/api/chat",
+        json={
+            "message": "Compare it with the 4-hour timeframe",
+            "conversation_id": conversation_id,
+        },
+    )
+
+    body = response.json()
+    assert body["intent"] == "multi_timeframe"
+    assert body["multi_timeframe"]["intervals"] == ["1h", "4h"]
+
+
+def test_chat_handles_analysis_exception_without_stack_trace(monkeypatch):
+    force_demo(monkeypatch)
+
+    def broken(*_args, **_kwargs):
+        raise ValueError("sensitive internal failure")
+
+    monkeypatch.setattr(chat_service, "build_single_report", broken)
+    response = client.post(
+        "/api/chat",
+        json={"message": "Analyse AAPL", "interval": "1d", "range": "6mo"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["report"] is None
+    assert body["needs_clarification"] is True
+    assert "unusable result" in body["answer"].lower()
+    assert "sensitive internal failure" not in response.text
+
+
+def test_chat_reports_resolved_context_without_changing_question_context():
+    response = client.post(
+        "/api/chat",
+        json={
+            "message": "What does RSI mean?",
+            "symbol": "AAPL",
+            "interval": "1h",
+            "range": "3mo",
+        },
+    )
+    body = response.json()
+    assert body["intent"] == "definition"
+    assert body["report"] is None
+    assert body["resolved_symbol"] == "AAPL"
+    assert body["resolved_interval"] == "1h"
+    assert body["resolved_range"] == "3mo"

@@ -20,6 +20,7 @@ import {
   setBadge,
   setSourceBadge,
   setText,
+  updateChatMessage,
 } from "../components/ui.js";
 
 const state = {
@@ -210,6 +211,8 @@ async function loadMarketAndAnalysis() {
   if (state.charts) clearAllCharts(state.charts);
 
   setBadge("data-status", "Loading…", "pending");
+  setSourceBadge("data-source", "Chart: checking source…", "unavailable");
+  setText("data-source-detail", "Loading source details…");
   setText("data-note", "Requesting historical candles and indicator calculations…");
   try {
     const params = currentParams();
@@ -243,6 +246,8 @@ async function loadMarketAndAnalysis() {
   } catch (error) {
     if (requestId !== loadSequence) return;
     setBadge("data-status", "Request failed", "error");
+    setSourceBadge("data-source", "Chart: unavailable", "unavailable");
+    setText("data-source-detail", "The chart source could not be verified.");
     setText("data-note", error.message);
     showAnalysisError("Analysis could not be loaded: " + error.message);
   }
@@ -300,12 +305,99 @@ function sourceNote(data) {
   return parts.join(" ");
 }
 
+const CHAT_STOPWORDS = new Set([
+  "A", "ABOUT", "AGAIN", "ALL", "AN", "AND", "ANALYSE", "ANALYZE", "ATR", "AVERAGE",
+  "BEARISH", "BEGINNER", "BOT", "BULLISH", "CAN", "CANDLE", "CANDLES", "CANDLESTICK",
+  "CHART", "CURRENT", "DAILY", "DETAILS", "DIRECTION", "DO", "DOES", "EMA", "EVIDENCE",
+  "EXPLAIN", "FOR", "FRAME", "FRAMES", "HOUR", "HOURLY", "HOW", "IT", "ITS", "LAST",
+  "LEVEL", "LEVELS", "MACD", "MARKET", "ME", "MINUTE", "MONTH", "MONTHLY", "MOVING",
+  "MULTI", "MY", "OF", "ON", "OTHER", "PATTERN", "PATTERNS", "PLEASE", "PREVIOUS",
+  "PRICE", "REAL", "RESISTANCE", "RISK", "RISKS", "RSI", "SAME", "SHAPE", "SHAPES",
+  "SHOW", "SIGNAL", "SIMPLE", "SIMPLER", "SMA", "SUMMARY", "SUPPORT", "TERMS", "THAT",
+  "THE", "THEIR", "THEM", "THESE", "THIS", "THOSE", "TIME", "TIMEFRAME", "TIMEFRAMES",
+  "TODAY", "TREND", "VOLUME", "VOLATILITY", "WEEK", "WEEKLY", "WHAT", "WHY", "WITH",
+  "WOULD", "YOU",
+]);
+
+const CHAT_SYMBOL_CONTEXT =
+  /\b(?:analyse|analyze|show|explain|compare|for|of|on|about|ticker|symbol)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9.-]{0,19})\b/gi;
+
+const CHAT_INTERVAL_PATTERNS = [
+  [/\b4\s*[- ]?h(?:ours?)?\b|\b4h\b/i, "4h"],
+  [/\b1\s*[- ]?h(?:ours?)?\b|\b1h\b|\bhourly\b/i, "1h"],
+  [/\b30\s*m(?:in(?:ute)?s?)?\b|\b30m\b/i, "30m"],
+  [/\b15\s*m(?:in(?:ute)?s?)?\b|\b15m\b/i, "15m"],
+  [/\b5\s*m(?:in(?:ute)?s?)?\b|\b5m\b/i, "5m"],
+  [/\b1\s*m(?:in(?:ute)?s?)?\b|\b1m\b/i, "1m"],
+  [/\b1\s*wk\b|\b1wk\b|\bweekly\b/i, "1wk"],
+  [/\b1\s*d\b|\b1d\b|\bdaily\b/i, "1d"],
+  [/\b1\s*mo(?:nth)?\b|\bmonthly\b/i, "1mo"],
+];
+
+const CHAT_RANGE_PATTERNS = [
+  [/\b(?:1|one)\s*(?:mo|month)\b|\b(?:last|past)\s+month\b/i, "1mo"],
+  [/\b(?:3|three)\s*mo(?:nths)?\b/i, "3mo"],
+  [/\b(?:6|six)\s*mo(?:nths)?\b/i, "6mo"],
+  [/\b(?:1|one)\s*(?:y|yr|year)\b/i, "1y"],
+  [/\b(?:5|five)\s*(?:d|days)\b|\b(?:last|past)\s+week\b/i, "5d"],
+  [/\b(?:1|one)\s*(?:d|day)\b|\btoday\b/i, "1d"],
+];
+
+function explicitChatSymbol(message) {
+  for (const match of message.matchAll(CHAT_SYMBOL_CONTEXT)) {
+    const candidate = String(match[1] || "").toUpperCase();
+    if (candidate.length < 2 || CHAT_STOPWORDS.has(candidate)) continue;
+    return candidate;
+  }
+  for (const token of message.toUpperCase().match(/\b[A-Z][A-Z0-9.-]{0,19}\b/g) || []) {
+    if (token.length < 2 || token.length > 6 || CHAT_STOPWORDS.has(token)) continue;
+    return token;
+  }
+  return null;
+}
+
+function explicitChatInterval(message) {
+  const found = CHAT_INTERVAL_PATTERNS.find(([pattern]) => pattern.test(message));
+  return found ? found[1] : null;
+}
+
+function explicitChatRange(message) {
+  const found = CHAT_RANGE_PATTERNS.find(([pattern]) => pattern.test(message));
+  return found ? found[1] : null;
+}
+
+// The selected chart is a fallback, never an override of a symbol or timeframe
+// that the user just typed into the question.
+export function buildChatPayload(message, selected = {}, conversationId = null) {
+  const payload = { message };
+  const symbol = explicitChatSymbol(message) || selected.symbol;
+  const interval = explicitChatInterval(message) || selected.interval;
+  const range = explicitChatRange(message) || selected.range;
+  if (symbol) payload.symbol = symbol;
+  if (interval) payload.interval = interval;
+  if (range) payload.range = range;
+  if (conversationId) payload.conversation_id = conversationId;
+  return payload;
+}
+
 function chatMetaFromResponse(response) {
   const meta = [];
   const report = response.report;
   const multi = response.multi_timeframe;
-  if (report) meta.push(`${report.symbol} · ${report.interval} · ${report.range}`);
-  if (multi) meta.push(`${multi.symbol} · ${multi.intervals.join(", ")} · ${multi.range}`);
+  const resolved = [
+    response.resolved_symbol,
+    response.resolved_interval,
+    response.resolved_range,
+  ].filter(Boolean);
+  if (resolved.length > 0) {
+    meta.push(
+      `Context: ${resolved.join(" · ")}${response.context_inferred ? " (inferred)" : ""}`
+    );
+  } else if (report) {
+    meta.push(`${report.symbol} · ${report.interval} · ${report.range}`);
+  } else if (multi) {
+    meta.push(`${multi.symbol} · ${multi.intervals.join(", ")} · ${multi.range}`);
+  }
   const providerStatus = response.provider_status
     || report?.provider_status
     || (response.source === "demo" ? "fallback" : "ok");
@@ -340,6 +432,12 @@ function chatEvidenceFromResponse(response) {
   return [];
 }
 
+function setChatSuggestionsDisabled(disabled) {
+  document.querySelectorAll(".chat-suggestion, .chat-followup").forEach((button) => {
+    button.disabled = disabled;
+  });
+}
+
 async function handleChatSubmit(event) {
   event.preventDefault();
   if (state.chatBusy) return;
@@ -355,22 +453,22 @@ async function handleChatSubmit(event) {
   state.chatBusy = true;
   input.disabled = true;
   sendButton.disabled = true;
+  setChatSuggestionsDisabled(true);
   setBadge("chat-status", "Thinking…", "pending");
-  setText("chat-feedback", "Sending question to the local chat service…");
+  setText("chat-feedback", "Waiting for the local chart assistant…");
   appendChatMessage("chat-messages", { role: "user", content: message });
+  const pending = appendChatMessage("chat-messages", {
+    role: "assistant",
+    pending: true,
+  });
   input.value = "";
 
   try {
-    const params = currentParams();
-    const response = await api.sendChatMessage({
-      message,
-      symbol: params.symbol,
-      interval: params.interval,
-      range: params.range,
-      ...(state.conversationId ? { conversation_id: state.conversationId } : {}),
-    });
+    const response = await api.sendChatMessage(
+      buildChatPayload(message, currentParams(), state.conversationId)
+    );
     state.conversationId = response.conversation_id;
-    appendChatMessage("chat-messages", {
+    updateChatMessage(pending, {
       role: "assistant",
       content: response.answer,
       meta: chatMetaFromResponse(response),
@@ -397,7 +495,7 @@ async function handleChatSubmit(event) {
             : "No market data was needed for this answer."
     );
   } catch (error) {
-    appendChatMessage("chat-messages", {
+    updateChatMessage(pending, {
       role: "assistant",
       content: `I could not complete that request: ${error.message}`,
       meta: ["error"],
@@ -408,18 +506,20 @@ async function handleChatSubmit(event) {
     state.chatBusy = false;
     input.disabled = false;
     sendButton.disabled = false;
-    input.focus();
+    setChatSuggestionsDisabled(false);
+    input.focus?.();
   }
 }
 
 function setupChat() {
   document.getElementById("chat-form").addEventListener("submit", handleChatSubmit);
-  document.querySelectorAll("[data-chat-question]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const input = document.getElementById("chat-input");
-      input.value = button.dataset.chatQuestion || "";
-      document.getElementById("chat-form").requestSubmit();
-    });
+  // Delegated handler also covers follow-up buttons created after page load.
+  document.addEventListener("click", (event) => {
+    const button = event.target?.closest?.("[data-chat-question]");
+    if (!button || button.disabled) return;
+    const input = document.getElementById("chat-input");
+    input.value = button.dataset.chatQuestion || "";
+    document.getElementById("chat-form").requestSubmit();
   });
 }
 
@@ -765,12 +865,40 @@ function setupBot() {
   });
 }
 
+const THEME_STORAGE_KEY = "chattrader-theme";
+
+function savedTheme() {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const value = localStorage.getItem(THEME_STORAGE_KEY);
+    return value === "light" || value === "dark" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const button = document.getElementById("theme-toggle");
+  if (button) {
+    button.textContent = theme === "dark" ? "Use light theme" : "Use dark theme";
+  }
+  if (state.charts) applyChartsTheme(state.charts);
+}
+
 function setupThemeToggle() {
+  applyTheme(savedTheme() || "dark");
   const button = document.getElementById("theme-toggle");
   button.addEventListener("click", () => {
-    const root = document.documentElement;
-    root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
-    if (state.charts) applyChartsTheme(state.charts);
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    applyTheme(next);
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(THEME_STORAGE_KEY, next);
+      }
+    } catch {
+      // Private browsing can block storage; the theme still works for this session.
+    }
   });
 }
 

@@ -1,0 +1,210 @@
+# Backend
+
+Python/FastAPI service that supplies market data, technical-analysis calculations, a local educational chatbot, structured multi-timeframe reports, plain-language explanations, a virtual paper-trading foundation, and a deterministic automated paper-trading robot.
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `app/main.py` | FastAPI application, CORS, router registration |
+| `app/api/` | HTTP endpoints (health, market data, analysis, chat, paper trading, automated bot) |
+| `app/indicators/` | Pure Pandas calculations: moving averages, RSI, MACD, volume MA, relative volume, ATR, historical volatility |
+| `app/analysis/` | Support/resistance, trend, candlestick patterns, volume/volatility interpretation, explanations |
+| `app/data/` | Free market-data access plus clearly labelled demo fallback |
+| `app/integrations/` | Future-compatible read-only/demo snapshot adapter boundary; no account, order, or broker methods |
+| `app/models/` | Pydantic request/response schemas |
+| `app/services/` | Analysis orchestration, local chat engine, evidence/report builders, multi-timeframe aggregation, paper-trading logic, deterministic automated bot (`bot_trading.py`), and SQLite persistence (`paper_storage.py`) |
+| `tests/` | Pytest unit and API tests |
+
+## Data policy
+
+- Primary source: a free public Yahoo Finance chart endpoint accessed with Python's standard library — **no API key and no paid plan**.
+- Offline fallback: deterministic, clearly labelled **simulated demo data** so the UI and calculations remain testable without network access. Responses always report `source: "live"` or `source: "demo"`.
+- The chat engine is entirely local and deterministic: no API key, paid AI service, external model, or network call is required beyond the existing free/demo OHLCV layer.
+- Nothing here places orders, opens positions, accesses a live account, or contacts a broker.
+
+## Setup
+
+```powershell
+cd backend
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+## Run
+
+```powershell
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+## Test
+
+```powershell
+python -m pytest -q
+```
+
+Tests use deterministic OHLCV fixtures, patch the market-data provider for API checks, and use
+temporary SQLite databases for paper trading. They do not call live market APIs and never touch
+the real application database. Chat tests also replace paper-account methods with guards that fail
+if a chat turn calls buy, sell, reset, or snapshot.
+
+## API endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/health` | Liveness and version |
+| GET | `/api/market/data` | OHLCV candles for a symbol/interval/range |
+| GET | `/api/analysis` | Indicators, patterns, volume, timeframe-aware volatility, levels, trend, explanations |
+| POST | `/api/chat` | Grounded educational answer with structured evidence and optional multi-timeframe report |
+| GET | `/api/paper/account` | Virtual account snapshot |
+| POST | `/api/paper/trade` | Simulated buy/sell |
+| POST | `/api/paper/reset` | Reset virtual account |
+| GET | `/api/bot/status` | Bot status, marked session P/L, activity, account snapshot |
+| POST | `/api/bot/start` | Start one automated virtual session |
+| POST | `/api/bot/stop` | Stop the bot manually |
+| GET | `/api/bot/session` | Current or most recent session |
+| GET | `/api/bot/history` | Completed in-memory sessions and activity |
+| POST | `/api/bot/settings` | Change loss limit/stop policy while stopped |
+
+Query parameters and response shapes are documented interactively at <http://127.0.0.1:8000/docs>.
+
+## Chat and multi-timeframe reports (Phase 4)
+
+`POST /api/chat` accepts a natural-language `message` with optional `symbol`, `interval`, `range`,
+and `conversation_id` context. The parser extracts symbols, intervals, and ranges where possible,
+asks a follow-up when a symbol is missing, and refuses out-of-scope requests such as trade
+placement, broker access, live accounts, guaranteed predictions, and price targets. Definitions of
+RSI, MACD, moving averages, candlestick patterns, volume, volatility, trend, and support/resistance
+are answered without requiring market data.
+
+Grounded answers reuse `build_analysis()` and add a structured report containing:
+
+- `evidence`: items categorised as `bullish`, `bearish`, `neutral`, `conflicting`, or `informational`, each with a `source_field` and `interval`.
+- `source_label`: an explicit `live` or `demo` provenance statement.
+- `uncertainty` (`low`/`moderate`/`high`) and `data_quality` (`complete`/`limited`/`unavailable`) with `data_notes`.
+- The shared educational disclaimer; no answer claims certainty or gives a trading instruction.
+
+Single-timeframe requests accept `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1wk`, and `1mo`.
+Multi-timeframe comparisons use the approved set `1h`, `4h`, `1d`, and `1wk`. The `4h` view is
+created by aggregating `1h` OHLCV candles locally; no unsupported provider interval is requested.
+Every interval keeps its own report and label, and indicator/volatility values from different
+intervals are never treated as directly comparable.
+
+Conversation state is capped at 12 messages per conversation and 100 conversations, held only in
+process memory, and cleared on restart. `reset_conversations()` exists for tests; no chat text is
+written to disk. `app/integrations/trading_app_adapter.py` provides a minimal read-only snapshot
+protocol and a local demo implementation for future external-app compatibility; it has no account,
+order, position, or broker capability.
+
+Example requests:
+
+```json
+{ "message": "What is the trend for AAPL?" }
+{ "message": "Explain RSI on the 1h chart", "symbol": "AAPL", "interval": "1h" }
+{ "message": "Compare timeframes for MSFT" }
+{ "message": "What is a doji candle?" }
+```
+
+## Additive analysis fields and methodology
+
+`build_analysis(frame, interval="1d")` retains every Phase 1/2 field and adds:
+
+| Field | Contents |
+| --- | --- |
+| `patterns` | Newest-first detections (`name`, `time`, `direction`, `explanation`, `strength`, `rule`), `count`, `method`, `disclaimer`; capped at 25 |
+| `volume` | `observation`, `volume_ma`, `relative_volume`, `trend`, `price_relation`, `method`, `detail` |
+| `volatility` | `interval`, `annualization_periods`, `classification`, `atr`, `atr_percent`, `historical_volatility`, `method`, `detail` |
+| `volume_ma`, `relative_volume`, `atr`, `historical_volatility` | JSON series of `{time, value}` points aligned to the OHLCV index |
+
+### Candlestick rules
+
+`body = |close - open|`, `span = high - low`, `upper = high - max(open, close)`, and
+`lower = min(open, close) - low`. Doji uses `body <= 10% of span` and needs only one valid
+candle. Hammer/shooting star use `body <= 35% of span`, a dominant shadow at least twice the
+body, and an opposite shadow no larger than half the body. Engulfing/harami require two valid
+candles and stars require three; a morning star's small middle body must lie wholly at or below
+the first body's midpoint, and an evening star's at or above it. Invalid, non-finite, or
+incomplete candles are skipped. Duplicate timestamps keep the last valid candle, then candles
+are sorted chronologically, so a timestamp cannot produce duplicate pattern cards or markers.
+Pattern times without an explicit offset are treated as UTC. Strength labels are emitted only
+when the documented ratio thresholds are met.
+
+### Volume rules
+
+Volume MA is a simple moving average. `relative_volume = volume / volume MA`. The latest reading
+is classified as `unusually_high` (`>=2.0`), `above_average` (`>=1.2`), `normal` (`>=0.8`),
+`below_average` (`>0.5`), or `unusually_low` (`<=0.5`). Missing, zero, or non-finite volume
+returns `observation: "unavailable"` with `null` metrics; no ratio is inferred.
+
+### Timeframe-aware volatility rules
+
+ATR is standard Wilder-smoothed `max(high-low, |high-prev_close|, |low-prev_close|)`. The first
+ATR is the SMA of the first `period` finite true ranges (`period=14` by default); later values
+use `(previous ATR x (period-1) + current true range) / period`. A missing or non-finite true
+range produces `NaN` and restarts the seed, so a new ATR appears only after another full valid
+window. ATR% is `ATR / close x 100` and is classified using percentile ranks from the same interval's ATR%
+history: `<=33rd` is low, `<=66th` is moderate, and higher is high. At least 30 valid readings
+are required, otherwise the classification is `insufficient`. Historical volatility is the
+rolling sample standard deviation of log returns, annualized with the interval's own basis:
+
+| Interval | Approximate bars/year |
+| --- | ---: |
+| `1m` | 98,280 |
+| `5m` | 19,656 |
+| `15m` | 6,552 |
+| `30m` | 3,276 |
+| `1h` | 1,638 |
+| `4h` | 409 |
+| `1d` | 252 |
+| `1wk` | 52 |
+| `1mo` | 12 |
+
+These are documentation constants for regular sessions, not live market data. The `4h` basis is
+used only for candles aggregated locally from `1h` OHLCV data. Values from different intervals are
+never treated as equivalent. All explanations describe past behaviour and are not predictions or
+trading instructions.
+
+### Market-data cache
+
+`get_ohlcv()` uses a short-lived in-process cache (`MARKET_DATA_CACHE_SECONDS = 10.0`) keyed by
+the normalized symbol, interval, and range. The market and analysis endpoints therefore share
+one provider load for identical requests. Concurrent identical callers wait on a single-flight
+event instead of duplicating provider traffic. Both live and demo results are cached briefly;
+provider errors still fall back to labelled demo data. Every caller receives a deep DataFrame
+copy, so one endpoint cannot mutate data used by another. A caller using `allow_demo=False`
+never receives a cached demo frame; it rechecks the provider and raises if the provider fails.
+No database or external cache service is involved.
+
+## Automated paper trading
+
+`app/services/bot_trading.py` owns one lock-protected session. `start()` validates the symbol,
+interval, range, and risk settings, snapshots virtual equity, and launches one daemon thread.
+The thread waits on a stop event between evaluations, so request handlers are never blocked by an
+endless loop. `stop()` is idempotent: it sets the event, archives the session, and joins the
+thread briefly. Concurrent starts are rejected with HTTP 409; only one session can exist.
+
+Each evaluation calls `get_ohlcv()`, validates at least 30 fresh OHLCV rows, reuses
+`build_analysis()` and `build_evidence_items()`, then applies a fixed 9-check strategy. Hard
+blockers are conflicting evidence, a bearish pattern in the latest three candles, high
+volatility, or missing indicators; at least 7 checks must agree before a long-only simulated buy
+is submitted through `PaperTradingAccount.buy()`. Exits use `sell()` when trend/momentum/RSI or
+bearish evidence reverses. Each candle is processed once, entries have a 60-second cooldown, and
+caps of 2 open positions and 4 entries per session prevent runaway virtual orders. Every entry,
+exit, and rejection includes a plain-language explanation in capped in-memory activity.
+
+Session P/L is marked to market from realized account P/L at session start plus current
+unrealized P/L; the latest analysed close is used for the bot symbol. The configurable virtual
+loss limit is $1.00-$1.50 (default $1.50). At the limit the bot enters `Risk Limit Reached`,
+stops new entries, optionally closes only its own simulated quantity, and requires a manual
+restart. The counter is never silently reset. A limit is not a guarantee: gaps and the
+no-slippage simulation can change real results.
+
+Session records and activity live only in process memory and clear on restart; a restart never
+resumes the bot. Virtual trades and balances remain in the existing SQLite database. No broker,
+account login, trading API key, deposit, withdrawal, leverage, or real order path exists.
+
+## Paper-trading storage
+
+Paper-trading state is stored in SQLite at `backend/data/paper_trading.sqlite3` by default (schema version 1). Set `PAPER_TRADING_DB_PATH` to relocate it; relative paths are resolved from the backend directory, independent of the current working directory. Schema upgrades are additive and preserve existing rows. Trades and resets run in single transactions with rollback on failure, and database errors are reported generically to the browser. All price fills are simulated. No credentials or API keys are read by the backend.

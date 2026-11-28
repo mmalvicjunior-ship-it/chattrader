@@ -1,0 +1,203 @@
+"""Tests for multi-timeframe aggregation and evidence classification."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import app.data.market_data as market_data
+from app.integrations import AdapterSnapshot, DemoMarketDataAdapter
+from app.services.evidence_service import build_evidence_items, build_structured_report
+from app.services.multi_timeframe_service import (
+    MULTI_TIMEFRAME_INTERVALS,
+    build_multi_timeframe_report,
+    classify_agreement,
+    fetch_snapshot,
+    resample_to_four_hours,
+)
+
+
+@pytest.fixture(autouse=True)
+def clear_market_cache():
+    market_data._market_cache.clear()
+    market_data._cache_inflight.clear()
+    yield
+    market_data._market_cache.clear()
+    market_data._cache_inflight.clear()
+
+
+def force_demo(monkeypatch):
+    def offline(*_args, **_kwargs):
+        raise RuntimeError("offline for test")
+
+    monkeypatch.setattr("app.data.market_data._fetch_yahoo", offline)
+
+
+def make_hourly_frame() -> pd.DataFrame:
+    index = pd.date_range("2026-01-01", periods=10, freq="h")
+    return pd.DataFrame(
+        {
+            "open": np.arange(10, dtype=float) + 100,
+            "high": np.arange(10, dtype=float) + 102,
+            "low": np.arange(10, dtype=float) + 98,
+            "close": np.arange(10, dtype=float) + 101,
+            "volume": np.full(10, 100.0),
+        },
+        index=index,
+    )
+
+
+def test_four_hour_resampling_aggregates_ohlcv():
+    resampled = resample_to_four_hours(make_hourly_frame())
+    assert len(resampled) == 3
+    assert resampled["open"].iloc[0] == 100.0
+    assert resampled["high"].iloc[0] == 105.0
+    assert resampled["low"].iloc[0] == 98.0
+    assert resampled["close"].iloc[0] == 104.0
+    assert resampled["volume"].iloc[0] == 400.0
+    assert resampled.index.name == "time"
+
+
+def test_partial_four_hour_bucket_is_excluded_for_completed_only():
+    frame = make_hourly_frame()  # 10 hourly candles -> 4 + 4 + 2 buckets
+    all_buckets = resample_to_four_hours(frame)
+    completed = resample_to_four_hours(frame, completed_only=True)
+
+    assert len(all_buckets) == 3
+    assert len(completed) == 2
+    assert completed.index[-1] == all_buckets.index[1]
+
+    utc_frame = frame.copy(deep=True)
+    utc_frame.index = utc_frame.index.tz_localize("UTC")
+    utc_completed = resample_to_four_hours(utc_frame, completed_only=True)
+    assert {timestamp.hour for timestamp in utc_completed.index} <= {0, 4, 8, 12, 16, 20}
+
+
+def test_complete_four_hour_buckets_are_retained():
+    frame = make_hourly_frame().iloc[:8]  # exactly two complete UTC buckets
+    all_buckets = resample_to_four_hours(frame)
+    completed = resample_to_four_hours(frame, completed_only=True)
+
+    assert len(completed) == 2
+    assert completed.equals(all_buckets)
+
+
+def test_four_hour_snapshot_preserves_source_and_reports_exclusion():
+    class StaticAdapter:
+        def get_snapshot(self, symbol, interval, range_):
+            assert interval == "1h"
+            return AdapterSnapshot(
+                symbol=symbol,
+                interval="1h",
+                range=range_,
+                source="demo",
+                frame=make_hourly_frame().copy(deep=True),
+                note="Provider rate limit (HTTP 429).",
+                provider_status="fallback",
+                provider_error="Provider rate limit (HTTP 429).",
+            )
+
+    snapshot = fetch_snapshot("EURUSD", "4h", "1mo", adapter=StaticAdapter())
+
+    assert snapshot.source == "demo"
+    assert snapshot.provider_status == "fallback"
+    assert snapshot.provider_error == "Provider rate limit (HTTP 429)."
+    assert "UTC buckets" in snapshot.note
+    assert "partial final 4h bucket was excluded" in snapshot.note
+    assert len(snapshot.frame) == 2
+
+
+def test_multi_timeframe_uses_approved_intervals(monkeypatch):
+    force_demo(monkeypatch)
+    report = build_multi_timeframe_report("AAPL", "6mo")
+    assert report.intervals == list(MULTI_TIMEFRAME_INTERVALS)
+    assert report.intervals == ["1h", "4h", "1d", "1wk"]
+    assert len(report.timeframe_reports) == 4
+    for item in report.timeframe_reports:
+        assert item.interval == item.report.interval
+        assert item.report.source == "demo"
+        assert item.report.evidence
+        assert item.report.source_label
+
+
+def test_multi_timeframe_summary_labels_and_uncertainty(monkeypatch):
+    force_demo(monkeypatch)
+    report = build_multi_timeframe_report("MSFT", "1mo")
+    assert "1h" in report.summary
+    assert "4h" in report.summary
+    assert "1d" in report.summary
+    assert "1wk" in report.summary
+    assert "not directly comparable" in report.summary
+    assert "demo" in report.summary.lower()
+    assert all(
+        item.report.uncertainty in ("low", "moderate", "high")
+        for item in report.timeframe_reports
+    )
+
+
+def test_classify_agreement():
+    assert classify_agreement(["bullish", "neutral"]) == "bullish_leaning"
+    assert classify_agreement(["bearish", "neutral"]) == "bearish_leaning"
+    assert classify_agreement(["bullish", "bearish"]) == "mixed"
+    assert classify_agreement(["mixed", "neutral"]) == "mixed"
+    assert classify_agreement(["neutral"]) == "neutral_or_insufficient"
+
+
+def mixed_analysis() -> dict:
+    return {
+        "trend": {"direction": "uptrend"},
+        "rsi": [{"time": "2026-01-01T00:00:00", "value": 50.0}],
+        "macd": {"histogram": [{"time": "2026-01-01T00:00:00", "value": -0.8}]},
+        "moving_averages": {
+            "SMA short": [{"time": "2026-01-01T00:00:00", "value": 110.0}],
+            "SMA long": [{"time": "2026-01-01T00:00:00", "value": 100.0}],
+        },
+        "patterns": {
+            "patterns": [
+                {
+                    "name": "Bearish engulfing",
+                    "direction": "bearish",
+                    "explanation": "Historical negative shape.",
+                    "time": "2026-01-01T00:00:00",
+                }
+            ]
+        },
+        "volume": {
+            "observation": "unavailable",
+            "price_relation": "Price-volume relationship unavailable.",
+        },
+        "volatility": {"classification": "insufficient"},
+        "support_resistance": {"supports": [], "resistances": []},
+    }
+
+
+def test_evidence_includes_all_categories_when_signals_conflict():
+    evidence = build_evidence_items(mixed_analysis(), "1d")
+    categories = {item.category for item in evidence}
+    assert {"bullish", "bearish", "neutral", "conflicting", "informational"} <= categories
+    conflict = next(item for item in evidence if item.category == "conflicting")
+    assert "mixed" in conflict.detail.lower()
+    assert all(item.interval == "1d" for item in evidence)
+
+
+def test_structured_report_includes_uncertainty_and_data_quality():
+    report = build_structured_report(
+        mixed_analysis(), "TEST", "1d", "6mo", source="live"
+    )
+    assert report.symbol == "TEST"
+    assert report.interval == "1d"
+    assert report.source == "live"
+    assert report.uncertainty in ("moderate", "high")
+    assert report.data_quality in ("limited", "unavailable")
+    assert any("volume" in note.lower() for note in report.data_notes)
+    assert "not financial advice" in report.disclaimer.lower()
+
+
+def test_demo_adapter_is_read_only_boundary():
+    adapter = DemoMarketDataAdapter()
+    capabilities = adapter.describe_capabilities()
+    assert "read OHLCV candles" in capabilities
+    assert "no order placement" in capabilities
+    assert "no broker connection" in capabilities
+    assert not hasattr(adapter, "buy")
+    assert not hasattr(adapter, "sell")
+    assert not hasattr(adapter, "place_order")

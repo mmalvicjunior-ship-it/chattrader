@@ -40,7 +40,11 @@ def market_data(
     except MarketDataError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
-    if data.source == "live":
+    if validated_interval == "4h":
+        # The data layer's shared note already includes the source-specific base
+        # note, so do not assemble a second 4h note here.
+        note = data.note
+    elif data.source == "live":
         note = (
             "Public market data from Yahoo Finance; values may be delayed. Charts may "
             "include the newest in-progress candle; bot decisions use completed candles only."

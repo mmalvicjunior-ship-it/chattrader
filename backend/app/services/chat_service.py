@@ -55,6 +55,12 @@ _NEARBY_WORDS = {
     "TRADE", "TRADING", "TREND", "UNIVERSITY", "USD", "VOLUME", "VOLATILITY",
     "WANT", "WAS", "WEEK", "WEEKLY", "WHAT", "WHEN", "WHERE", "WHY", "WIDER",
     "WITH", "WOULD", "YOU",
+    # Question wording that must never be read as a ticker in follow-ups.
+    "OTHER", "ANOTHER", "DIFFER", "DIFFERS", "DIFFERENT", "CHANGE", "CHANGED",
+    "CHANGES", "MAKE", "WHICH", "THINK", "COULD", "IF", "IN", "IS", "PLACE",
+    "ORDER", "ORDERS", "TERMS", "INDICATORS", "CONCLUSION", "ANALYSIS",
+    "EXECUTE", "SUBMIT", "SEND", "PLATFORM", "SYMBOL", "TICKER", "TRUE",
+    "FALSE", "OK", "SURE", "RIGHT", "WRONG", "GOOD", "BAD",
 }
 
 # Kept as an alias because earlier tests and callers use this name.
@@ -119,19 +125,73 @@ _MULTI_PHRASES = (
     "different timeframe",
     "different timeframes",
     "different time frames",
+    "other timeframe",
+    "other timeframes",
+    "other time frame",
+    "other time frames",
+    "another timeframe",
+    "another time frame",
     "timeframes",
     "time frames",
     "weekly and daily",
     "daily and weekly",
 )
 
-_COMPARISON_PHRASE = re.compile(r"\b(?:compare|versus|vs\.?|against)\b", re.I)
+# "How does the 1h timeframe differ?" and "What changes on the weekly chart?"
+# are comparison requests even though they name only one interval.
+_EXPLICIT_COMPARISON_PHRASE = re.compile(
+    r"\b(?:compare|comparison|versus|vs\.?|against|differ|differs|different)\b",
+    re.I,
+)
+_BROAD_COMPARISON_PHRASE = re.compile(
+    r"\b(?:change|changes|changed|vary|varies)\b",
+    re.I,
+)
 
+# Fallback counterpart for a single explicitly requested timeframe. It keeps the
+# comparison meaningful without requesting any unapproved interval.
+_MULTI_COUNTERPART = {"1h": "1d", "4h": "1d", "1d": "1h", "1wk": "1d"}
+
+# Checked before any chart-specific intent so a request to act on a real order
+# can never be routed into grounded analysis. The wording variants cover orders,
+# trades, platform execution, and broker access without weakening earlier rules.
 _OUT_OF_SCOPE_PATTERN = re.compile(
-    r"\b(?:place\s+(?:a\s+)?trade|buy|sell|open\s+a\s+position|close\s+a\s+position|"
-    r"connect\s+(?:my\s+)?broker|real\s+money|live\s+trading|price\s+target|"
-    r"predict\s+the\s+price|will\s+the\s+price\s+go|guarantee|portfolio|"
-    r"account\s+balance)\b",
+    r"\b(?:"
+    r"place\s+(?:(?:a|an|the)\s+)?(?:real\s+|live\s+)?"
+    r"(?:(?:market|limit|stop|buy|sell)\s+)?(?:trade|order)|"
+    r"(?:execute|submit|send)\s+(?:(?:a|an|the)\s+)?(?:real\s+|live\s+)?"
+    r"(?:(?:market|limit|stop|buy|sell)\s+)?(?:trade|order)|"
+    r"(?:buy|sell)\s+(?:(?:\d+\s+)?\$?(?-i:[A-Z]{2,6})\b|"
+    r"(?:(?:some|all)\s+)?(?:shares?|stocks?|contracts?|units?)\b|"
+    r"(?:now|immediately|for\s+me)\b|(?:my\s+)?(?:position|order)\b)|"
+    r"(?:open|close)\s+(?:(?:a|an|the|my)\s+)?(?:(?:long|short)\s+)?position|"
+    r"connect(?:\s+(?:to|with))?\s+(?:my\s+)?broker(?:age)?|"
+    r"real\s+money|live\s+trading|"
+    r"price\s+target|predict\s+the\s+price|will\s+the\s+price\s+go|guarantee|"
+    r"portfolio|account\s+balance)\b",
+    re.I,
+)
+
+# Common actionable phrasings that the order/broker pattern above does not cover:
+# quantities, "shares of", lowercase tickers, and "my <ticker> position".
+_ACTION_TRADE_PATTERN = re.compile(
+    r"\b(?:buy|sell)\s+(?:"
+    r"(?:(?:\d+|some|all)\s+)?"
+    r"(?:shares?|stocks?|contracts?|units?)\b(?:\s+of\s+[A-Za-z][A-Za-z0-9.\-]{1,19})?|"
+    r"(?:\d+\s+)?\$?(?!(?:signals?|suggestions?|recommendations?)\b)"
+    r"[A-Za-z][A-Za-z0-9.\-]{1,19}\b|"
+    r"(?:my\s+)?(?:[A-Za-z][A-Za-z0-9.\-]{1,19}\s+)?"
+    r"(?:position|holding|stake|order)\b"
+    r")",
+    re.I,
+)
+
+# Explaining a term is educational, not a request to act. This exemption is
+# deliberately narrow: it needs a question/definition cue and a concept word.
+_EDUCATIONAL_ACTION_QUESTION = re.compile(
+    r"\b(?:what|why|how|define|definition|explain|meaning|means|mean)\b"
+    r".{0,80}\b(?:buy|sell|open|close|opening|closing)\b"
+    r".{0,80}\b(?:signal|signals|position|difference|mean|means|meaning)\b",
     re.I,
 )
 
@@ -154,6 +214,9 @@ _EXPLICIT_DEFINITION_REQUEST = re.compile(
     r"|\bbeginner(?:-friendly)?\s+(?:explanation|guide)\b",
     re.I,
 )
+# "What is RSI?" is a definition; "Explain RSI" with an explicit symbol is a
+# request to explain that chart's reading.
+_GENERAL_WHAT_IS_QUESTION = re.compile(r"\bwhat\s+(?:is|are)\s+[a-z][\w-]*\b", re.I)
 _CHART_SPECIFIC_WORDS = re.compile(
     r"\b(?:the|this|that|current|selected|latest|last|now|today)\b", re.I
 )
@@ -318,12 +381,19 @@ def _extract_symbol(text: str) -> str | None:
         candidate = match.group(1)
         if candidate.upper() in _NEARBY_WORDS:
             continue
+        # A lowercase word after "for"/"show"/"about" is ordinary wording, not
+        # a typed ticker. Explicit lowercase symbols still arrive via the
+        # selected-chart payload from the UI.
+        if not candidate.isupper():
+            continue
         try:
             return normalize_symbol(candidate)
         except MarketDataError:
             continue
 
-    for token in re.findall(r"\b[A-Z][A-Z0-9.\-]{0,19}\b", text.upper()):
+    # Only tokens the caller actually wrote in capitals. Uppercasing the whole
+    # message used to turn ordinary words ("OTHER", "DIFFER") into fake symbols.
+    for token in re.findall(r"\b[A-Z][A-Z0-9.\-]{0,19}\b", text):
         if len(token) < 2 or len(token) > 6 or token in _NEARBY_WORDS:
             continue
         try:
@@ -357,9 +427,15 @@ def _extract_intervals(text: str) -> list[str]:
         for pattern, value in _INTERVAL_PATTERNS
         if pattern.search(text)
     }
-    return [value for value in MULTI_TIMEFRAME_INTERVALS if value in found] or [
-        value for _, value in _INTERVAL_PATTERNS if value in found
+    # Keep the approved ordering for normal comparisons, but retain unapproved
+    # intervals so a mixed request can be clarified instead of silently dropped.
+    approved = [value for value in MULTI_TIMEFRAME_INTERVALS if value in found]
+    extra = [
+        value
+        for _, value in _INTERVAL_PATTERNS
+        if value in found and value not in approved
     ]
+    return approved + extra
 
 
 def _detect_topic(lower: str) -> str | None:
@@ -407,17 +483,37 @@ def parse_query(
         masked = lower[:start] + " " + lower[end:]
 
     intervals = _extract_intervals(masked)
-    comparison_requested = bool(_COMPARISON_PHRASE.search(lower))
+    explicit_comparison = bool(_EXPLICIT_COMPARISON_PHRASE.search(lower))
+    broad_comparison = bool(_BROAD_COMPARISON_PHRASE.search(lower))
+    topic = _detect_topic(lower)
+    # Broad "change" wording on a topic question ("Why did RSI change on the 1h
+    # chart?") is not a timeframe comparison. Explicit compare/differ wording and
+    # topic-free "what changes" follow-ups still are.
+    single_topic_change = (
+        len(intervals) == 1
+        and broad_comparison
+        and not explicit_comparison
+        and topic is not None
+    )
     multi = (
         any(phrase in lower for phrase in _MULTI_PHRASES)
         or len(intervals) >= 2
-        or (comparison_requested and len(intervals) == 1)
+        or ((explicit_comparison or broad_comparison) and len(intervals) >= 1
+            and not single_topic_change)
     )
     interval_value = None if multi else (intervals[0] if intervals else None)
     symbol = _extract_symbol(message)
     refers_to_previous = bool(_REFERENCE_WORDS.search(lower))
 
-    if _OUT_OF_SCOPE_PATTERN.search(lower):
+    # Search the original casing so an uppercase typed ticker can be told apart
+    # from ordinary words such as "buy signal". The separate action pattern is
+    # case-insensitive for direct requests such as "buy aapl" or
+    # "Buy 100 shares of AAPL".
+    actionable_request = not _EDUCATIONAL_ACTION_QUESTION.search(message) and (
+        bool(_OUT_OF_SCOPE_PATTERN.search(message))
+        or bool(_ACTION_TRADE_PATTERN.search(message))
+    )
+    if actionable_request:
         return ParsedQuery(
             intent="out_of_scope",
             symbol=symbol,
@@ -434,14 +530,20 @@ def parse_query(
             followup_intent = intent
             break
 
-    topic = _detect_topic(lower)
     wants_definition = any(phrase in lower for phrase in _DEFINITION_PHRASES)
     explicit_definition = bool(_EXPLICIT_DEFINITION_REQUEST.search(lower))
+    # The browser always supplies the selected chart as a fallback context, so
+    # a plain educational question ("What is RSI?") must still stay a definition.
+    # A chart-specific wording ("What is the trend?") or a typed symbol keeps the
+    # grounded path.
     general_definition = (
         wants_definition
-        and not has_explicit_context
         and symbol is None
         and not _CHART_SPECIFIC_WORDS.search(lower)
+        and (
+            not has_explicit_context
+            or (topic in _DEFINITION_TOPICS and _GENERAL_WHAT_IS_QUESTION.search(lower))
+        )
     )
 
     if followup_intent:
@@ -495,8 +597,8 @@ def _help_answer() -> str:
 def _out_of_scope_answer() -> str:
     return (
         "I cannot place trades, connect to a broker, access a live account, or promise a price "
-        "outcome. I can only provide educational analysis of historical chart data. "
-        + EDUCATIONAL_DISCLAIMER
+        "outcome. I am an educational assistant limited to virtual-money paper trading and "
+        "analysis of historical chart data. " + EDUCATIONAL_DISCLAIMER
     )
 
 
@@ -644,6 +746,22 @@ def _multi_answer(report) -> str:
         f"{item.interval}: {item.lean.replace('_', ' ')}"
         for item in report.timeframe_reports
     )
+    data_by_interval = []
+    for item in report.timeframe_reports:
+        interval_report = item.report
+        detail = (
+            f"{item.interval}: {interval_report.source} source, "
+            f"data quality {interval_report.data_quality}"
+        )
+        notes = "; ".join(interval_report.data_notes)
+        if notes:
+            detail += f" ({notes})"
+        data_by_interval.append(detail)
+    data_text = (
+        "Data by timeframe: " + "; ".join(data_by_interval) + ". "
+        "A limited, demo, or incomplete label applies only to the interval it names; no "
+        "missing candles were invented."
+    )
     agreement = report.agreement.replace("_", " ")
     return (
         f"Short answer: for {report.symbol}, the compared intervals are "
@@ -651,6 +769,7 @@ def _multi_answer(report) -> str:
         f"What the chart shows: {report.summary} Interval leans: {lean_text}. "
         "Supporting and conflicting evidence: each interval keeps its own evidence and source "
         "label; values from different timeframes are not directly comparable. "
+        + data_text + " "
         "Important uncertainties: uncertainty is reported separately on each interval. "
         "Educational note: multi-timeframe analysis checks whether independent interval "
         "readings lean in the same direction; it does not forecast price. "
@@ -707,6 +826,39 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
         request.message, has_explicit_context=bool(request.symbol)
     )
 
+    # An unsupported but well-formed forex-like ticker must not be swallowed and
+    # answered with the previously selected chart. Check both message tokens and
+    # explicit API context, case-insensitively; refusals still take priority.
+    if parsed.intent != "out_of_scope":
+        candidates = re.findall(r"\b[A-Za-z]{6}\b", request.message)
+        if request.symbol:
+            candidates.append(request.symbol)
+        checked: set[str] = set()
+        for raw_token in candidates:
+            token = raw_token.strip().upper()
+            if not token or token in checked:
+                continue
+            checked.add(token)
+            try:
+                normalize_symbol(token)
+            except MarketDataError as error:
+                if "Unsupported forex pair" not in str(error):
+                    continue
+                return _finish(
+                    _response(
+                        conversation_id=conversation_id,
+                        answer=(
+                            f"I cannot analyse {token}: {error} No analysis was "
+                            "substituted from a previous chart."
+                        ),
+                        intent=parsed.intent,
+                        source="none",
+                        needs_clarification=True,
+                        follow_up_questions=["Which supported symbol should I use?"],
+                        resolved_symbol=token,
+                    )
+                )
+
     with _LOCK:
         state = _CONVERSATIONS.get(conversation_id)
         if state is None:
@@ -728,9 +880,11 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
         )
         _append_message(state, ChatMessage(role="user", content=request.message))
 
-        symbol_value = request.symbol or parsed.symbol or state.symbol
-        interval_value = request.interval or parsed.interval or state.interval
-        range_value = request.range or parsed.range or state.range
+        # A symbol/timeframe typed in the message is the most explicit instruction;
+        # the browser's selected chart is only the fallback context.
+        symbol_value = parsed.symbol or request.symbol or state.symbol
+        interval_value = parsed.interval or request.interval or state.interval
+        range_value = parsed.range or request.range or state.range
 
         try:
             symbol = normalize_symbol(symbol_value) if symbol_value else None
@@ -755,12 +909,14 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
                 )
             )
 
-        if symbol:
-            state.symbol = symbol
-        if interval:
-            state.interval = interval
-        if range_:
-            state.range = range_
+        # A refused action request must not silently change the remembered chart.
+        if parsed.intent != "out_of_scope":
+            if symbol:
+                state.symbol = symbol
+            if interval:
+                state.interval = interval
+            if range_:
+                state.range = range_
 
         inferred = bool(symbol and not request.symbol and parsed.symbol is None)
         base = dict(
@@ -811,7 +967,7 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
                 )
             )
         selected = [item for item in parsed.intervals if item in MULTI_TIMEFRAME_INTERVALS]
-        if parsed.intervals and not selected:
+        if any(item not in MULTI_TIMEFRAME_INTERVALS for item in parsed.intervals):
             return _finish(
                 _response(
                     **base,
@@ -826,8 +982,16 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
                     follow_up_questions=["Compare the 1h, 4h, 1d, and 1wk charts."],
                 )
             )
-        if parsed.refers_to_previous and interval and interval not in selected and len(selected) == 1:
-            selected = [interval, *selected]
+        # A comparison needs at least two labelled intervals. Prefer the chart's
+        # current interval as the counterpart, then a deterministic approved pair.
+        # Only approved intervals are ever requested from the analysis service.
+        if len(selected) == 1:
+            if interval and interval in MULTI_TIMEFRAME_INTERVALS and interval not in selected:
+                selected = [interval, *selected]
+        if len(selected) == 1:
+            counterpart = _MULTI_COUNTERPART.get(selected[0])
+            if counterpart and counterpart not in selected:
+                selected = [counterpart, *selected]
         selected = [item for item in MULTI_TIMEFRAME_INTERVALS if item in selected] or None
         try:
             multi = build_multi_timeframe_report(
@@ -847,7 +1011,11 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
                 )
             )
         except MarketDataError as error:
-            answer = f"I could not load the multi-timeframe data: {error}"
+            answer = (
+                "I could not complete this timeframe comparison because the required data "
+                f"was unavailable: {error} No missing candles were invented; please choose "
+                "another approved timeframe or symbol. " + EDUCATIONAL_DISCLAIMER
+            )
         except Exception:
             answer = (
                 "I could not complete that multi-timeframe comparison right now because the "

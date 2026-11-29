@@ -2,7 +2,7 @@
 // vendored in frontend/vendor). All indicator maths stays in the Python backend.
 // Chart instances are created once; toggles only clear or populate their series.
 
-const INTRADAY_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h"]);
+const INTRADAY_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h", "4h"]);
 const MAX_PATTERN_MARKERS = 12;
 
 const PATTERN_SHAPES = {

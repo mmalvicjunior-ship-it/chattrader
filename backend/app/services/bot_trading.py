@@ -118,6 +118,7 @@ _MAX_CANDLE_AGE = {
     "15m": timedelta(hours=1),
     "30m": timedelta(hours=2),
     "1h": timedelta(hours=4),
+    "4h": timedelta(hours=16),
     "1d": timedelta(days=3),
     "1wk": timedelta(days=10),
     "1mo": timedelta(days=45),
@@ -794,12 +795,24 @@ class AutomatedPaperTradingService:
                 ):
                     return
 
-            if not bool(getattr(data, "completeness_known", False)):
+            source_value = str(getattr(data, "source", "none"))
+            completeness_known = bool(getattr(data, "completeness_known", False))
+            # 4h candles are locally aggregated from completed 1h candles, so
+            # provider confirmation is not available. Accept that path only for
+            # a live, non-fallback source; every other unknown-completeness frame
+            # still waits instead of entering.
+            locally_completed_four_hour = (
+                interval == "4h"
+                and source_value == "live"
+                and provider_status == "ok"
+                and not completeness_known
+            )
+            if not completeness_known and not locally_completed_four_hour:
                 self._handle_data_failure(
                     "The provider did not confirm candle completeness; the bot waits for "
                     "completed candles instead of entering a position.",
                     worker,
-                    source=str(getattr(data, "source", "none")),
+                    source=source_value,
                     provider_status=provider_status,
                     provider_error=provider_error,
                 )

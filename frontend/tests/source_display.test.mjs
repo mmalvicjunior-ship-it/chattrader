@@ -53,6 +53,18 @@ test("dashboard labels live, demo, fallback, and unavailable sources safely", ()
   assert.ok(!dashboard.includes("innerHTML"));
 });
 
+test("timeframe selector offers the backend-supported 4h aggregation", () => {
+  const selector = index.match(/<select id="interval-select">([\s\S]*?)<\/select>/);
+  assert.ok(selector, "interval selector is missing from index.html");
+  const values = [...selector[1].matchAll(/<option value="([^"]+)"/g)].map(
+    (match) => match[1]
+  );
+  assert.ok(values.includes("4h"), "4h option is missing");
+  assert.ok(values.indexOf("4h") > values.indexOf("1h"));
+  assert.ok(values.indexOf("4h") < values.indexOf("1d"));
+  assert.ok(dashboard.includes('"4h"'), "dashboard does not map a 4h question interval");
+});
+
 test("all statically referenced DOM IDs are present in index.html", () => {
   const helperPattern = /(?:setText|setBadge|setSourceBadge|renderList|renderTable|renderBotActivity|renderPatternCards|renderExplanationCards|appendChatMessage)\("([a-z][a-z0-9-]*)"/g;
   const lookupPattern = /getElementById\("([a-z][a-z0-9-]*)"\)/g;

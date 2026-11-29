@@ -930,6 +930,55 @@ def test_bot_accepts_a_completed_newest_candle(service, monkeypatch):
     assert holder["source"] == "live"
 
 
+def test_bot_accepts_locally_completed_four_hour_data(service, monkeypatch):
+    frame = generate_demo_data("AAPL", "4h", "6mo", count=60)
+    frame.index = frame.index - pd.Timedelta(hours=5)
+    install_market(monkeypatch, frame, completeness_known=False)
+    install_bullish(monkeypatch)
+
+    service.start(symbol="AAPL", interval="4h", range_="6mo")
+    assert wait_until(lambda: service.status().session.entries == 1)
+
+    status = service.status()
+    assert status.session.last_candle_time == str(pd.Timestamp(frame.index[-1]).isoformat())
+    assert status.latest_candle_complete is True
+
+
+def test_bot_waits_for_unconfirmed_four_hour_data(service, monkeypatch):
+    frame = generate_demo_data("AAPL", "4h", "6mo", count=60)
+    frame.index = frame.index - pd.Timedelta(hours=5)
+    install_market(
+        monkeypatch,
+        frame,
+        source="demo",
+        provider_status="ok",
+        completeness_known=False,
+    )
+    install_bullish(monkeypatch)
+
+    service.start(symbol="AAPL", interval="4h", range_="6mo")
+    assert wait_until(lambda: service.status().status == "Paused")
+
+    status = service.status()
+    assert status.session.entries == 0
+    assert any("completeness" in " ".join(item.reasons) for item in status.activity)
+
+
+def test_validate_market_frame_uses_hour_scale_age_limit_for_four_hours():
+    now = datetime.now(timezone.utc)
+    frame = generate_demo_data("AAPL", "4h", "6mo", count=60)
+    frame.index = pd.date_range(
+        end=now.replace(tzinfo=None) - pd.Timedelta(hours=15), periods=60, freq="4h"
+    )
+
+    validate_market_frame(frame, "4h", now=now)
+
+    stale = frame.copy(deep=True)
+    stale.index = stale.index - pd.Timedelta(hours=2)
+    with pytest.raises(BotValidationError, match="stale"):
+        validate_market_frame(stale, "4h", now=now)
+
+
 def test_bot_waits_when_completeness_is_unknown(service, monkeypatch):
     install_market(monkeypatch, completeness_known=False)
     install_bullish(monkeypatch)

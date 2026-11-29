@@ -305,19 +305,47 @@ function sourceNote(data) {
   return parts.join(" ");
 }
 
+// Ordinary question words must never be promoted to ticker symbols. The selected
+// chart stays in control unless the question names a symbol in an unmistakable
+// form ($AAPL, "symbol AAPL", "for AAPL", or a token the user wrote in caps).
 const CHAT_STOPWORDS = new Set([
-  "A", "ABOUT", "AGAIN", "ALL", "AN", "AND", "ANALYSE", "ANALYZE", "ATR", "AVERAGE",
-  "BEARISH", "BEGINNER", "BOT", "BULLISH", "CAN", "CANDLE", "CANDLES", "CANDLESTICK",
-  "CHART", "CURRENT", "DAILY", "DETAILS", "DIRECTION", "DO", "DOES", "EMA", "EVIDENCE",
-  "EXPLAIN", "FOR", "FRAME", "FRAMES", "HOUR", "HOURLY", "HOW", "IT", "ITS", "LAST",
-  "LEVEL", "LEVELS", "MACD", "MARKET", "ME", "MINUTE", "MONTH", "MONTHLY", "MOVING",
-  "MULTI", "MY", "OF", "ON", "OTHER", "PATTERN", "PATTERNS", "PLEASE", "PREVIOUS",
-  "PRICE", "REAL", "RESISTANCE", "RISK", "RISKS", "RSI", "SAME", "SHAPE", "SHAPES",
-  "SHOW", "SIGNAL", "SIMPLE", "SIMPLER", "SMA", "SUMMARY", "SUPPORT", "TERMS", "THAT",
-  "THE", "THEIR", "THEM", "THESE", "THIS", "THOSE", "TIME", "TIMEFRAME", "TIMEFRAMES",
-  "TODAY", "TREND", "VOLUME", "VOLATILITY", "WEEK", "WEEKLY", "WHAT", "WHY", "WITH",
-  "WOULD", "YOU",
+  "A", "ABOUT", "AGAIN", "ALL", "AM", "AN", "AND", "ANALYSE", "ANALYZE", "ANALYSIS",
+  "ANALYSES", "ANOTHER", "ARE", "ATR", "AVERAGE", "BE", "BECAUSE", "BEEN", "BEFORE",
+  "BEARISH", "BEGINNER", "BETWEEN", "BOTH", "BOT", "BROKER", "BULLISH", "BUY",
+  "CAN", "CANDLE", "CANDLES", "CANDLESTICK", "CHANGE", "CHANGED", "CHANGES", "CHART",
+  "COMPARE", "CONCLUSION", "CONFLICT", "CONFLICTING", "COULD", "CURRENT", "DAILY",
+  "DETAILS", "DIFFER", "DIFFERS", "DIRECTION", "DO", "DOES", "DOING", "EACH", "EMA",
+  "EVEN", "EVERY", "EVIDENCE", "EXPLAIN", "FALSE", "FEW", "FOR", "FRAME", "FRAMES",
+  "FURTHER", "GOOD", "BAD", "GIVE", "GUARANTEE", "HERE", "HELP", "HOUR", "HOURLY",
+  "HOW", "IF", "IN",
+  "INCOMPLETE", "INDICATOR", "INDICATORS", "IS", "IT", "ITS", "LAST", "LEVEL",
+  "LEVELS", "LIVE", "MACD", "MAKE", "MAKES", "MANY", "MARKET", "MAY", "ME", "MEAN",
+  "MEANS", "MISSING", "MIGHT", "MINUTE", "MONEY", "MONTH", "MONTHLY", "MORE", "MOST",
+  "MOVING", "MUCH", "MULTI", "MUST", "MY", "NEITHER", "NEW", "NEXT", "NO", "NOW",
+  "ACROSS", "ONE", "OF", "OK", "ON", "ONCE", "ONLY", "ORDER", "ORDERS", "OTHER",
+  "OWN", "PAST", "PATTERN",
+  "PATTERNS", "PLACE", "PLEASE", "PREVIOUS", "PREDICT", "PRICE", "REAL", "RESISTANCE",
+  "RISK", "RISKS", "RIGHT", "RSI", "SAID", "SAME", "SELL", "SHALL", "SHAPE", "SHAPES",
+  "SHOULD", "SHOW", "SIGNAL", "SIGNALS", "SIMPLE", "SIMPLER", "SMA", "SO", "SOME",
+  "STAND", "SURE", "SYMBOL", "TICKER", "TRUE", "WRONG",
+  "SUBMIT", "SUCH", "SUMMARY", "SUPPORT", "TERMS", "THAN", "THAT", "THE", "THEIR",
+  "THEM", "THESE", "THINK", "THIS", "THOSE", "THOUGH", "THUS", "TIME", "TIMEFRAME",
+  "TIMEFRAMES", "TO", "TODAY", "TOO", "TRADE", "TREND", "UNDER", "UNCERTAIN",
+  "UNCERTAINTY", "UNTIL", "UPON", "VERY", "VOLUME", "VOLATILITY", "WAS", "WE",
+  "WEEK", "WEEKLY", "WERE", "WHAT", "WHEN", "WHERE", "WHICH", "WHILE", "WHO", "WHOM",
+  "WHOSE", "WHY", "WILL", "WITH", "WITHIN", "WOULD", "WORK", "YOU",
 ]);
+
+// Indicator acronyms are topics, never ticker symbols.
+const CHAT_INDICATOR_TOKENS = new Set([
+  "RSI", "MACD", "SMA", "EMA", "ATR", "ADX", "OBV", "VWAP", "BB", "BBANDS",
+  "PSAR", "STOCH", "DONCHIAN", "ICHIMOKU",
+]);
+
+const CHAT_DOLLAR_SYMBOL = /\$([A-Za-z][A-Za-z0-9.-]{0,19})\b/g;
+
+const CHAT_NAMED_SYMBOL =
+  /\b(?:symbol|ticker)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9.-]{0,19})\b/gi;
 
 const CHAT_SYMBOL_CONTEXT =
   /\b(?:analyse|analyze|show|explain|compare|for|of|on|about|ticker|symbol)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9.-]{0,19})\b/gi;
@@ -340,25 +368,53 @@ const CHAT_RANGE_PATTERNS = [
   [/\b(?:6|six)\s*mo(?:nths)?\b/i, "6mo"],
   [/\b(?:1|one)\s*(?:y|yr|year)\b/i, "1y"],
   [/\b(?:5|five)\s*(?:d|days)\b|\b(?:last|past)\s+week\b/i, "5d"],
-  [/\b(?:1|one)\s*(?:d|day)\b|\btoday\b/i, "1d"],
+  [/\b(?:1|one)\s*day\b|\b(?:last|past)\s+day\b|\btoday\b/i, "1d"],
 ];
 
+function looksLikeChatTicker(value) {
+  const token = String(value || "").toUpperCase();
+  if (token.length < 2 || token.length > 6) return false;
+  if (!/^[A-Z][A-Z0-9.-]*$/.test(token)) return false;
+  return !CHAT_STOPWORDS.has(token) && !CHAT_INDICATOR_TOKENS.has(token);
+}
+
 function explicitChatSymbol(message) {
-  for (const match of message.matchAll(CHAT_SYMBOL_CONTEXT)) {
-    const candidate = String(match[1] || "").toUpperCase();
-    if (candidate.length < 2 || CHAT_STOPWORDS.has(candidate)) continue;
-    return candidate;
+  // Highest confidence: an explicit dollar-prefixed ticker.
+  for (const match of message.matchAll(CHAT_DOLLAR_SYMBOL)) {
+    const candidate = match[1];
+    if (looksLikeChatTicker(candidate)) return candidate.toUpperCase();
   }
-  for (const token of message.toUpperCase().match(/\b[A-Z][A-Z0-9.-]{0,19}\b/g) || []) {
-    if (token.length < 2 || token.length > 6 || CHAT_STOPWORDS.has(token)) continue;
-    return token;
+  // Next: an explicitly named ticker ("symbol AAPL", "ticker MSFT").
+  for (const match of message.matchAll(CHAT_NAMED_SYMBOL)) {
+    const candidate = match[1];
+    if (looksLikeChatTicker(candidate)) return candidate.toUpperCase();
+  }
+  // Then: a ticker following another cue such as "for" or "compare".
+  for (const match of message.matchAll(CHAT_SYMBOL_CONTEXT)) {
+    const candidate = match[1];
+    if (looksLikeChatTicker(candidate)) return candidate.toUpperCase();
+  }
+  // Last: only tokens the user actually wrote in capitals. Uppercasing the whole
+  // question for detection is what previously turned "is", "which", or "make"
+  // into fake symbols and replaced the selected chart.
+  for (const token of message.match(/\b[A-Z][A-Z0-9.-]{0,19}\b/g) || []) {
+    if (looksLikeChatTicker(token)) return token;
   }
   return null;
 }
 
 function explicitChatInterval(message) {
-  const found = CHAT_INTERVAL_PATTERNS.find(([pattern]) => pattern.test(message));
-  return found ? found[1] : null;
+  // One typed interval is a context instruction. Several intervals form a
+  // comparison, which the backend should parse as a whole; sending the first one
+  // as the selected chart would reject the request before it can be clarified.
+  const found = new Set(
+    CHAT_INTERVAL_PATTERNS.filter(([pattern]) => pattern.test(message)).map(
+      ([, value]) => value
+    )
+  );
+  if (found.size === 0) return undefined;
+  if (found.size === 1) return [...found][0];
+  return null; // Explicitly suppress the selected-chart interval for comparisons.
 }
 
 function explicitChatRange(message) {
@@ -371,7 +427,8 @@ function explicitChatRange(message) {
 export function buildChatPayload(message, selected = {}, conversationId = null) {
   const payload = { message };
   const symbol = explicitChatSymbol(message) || selected.symbol;
-  const interval = explicitChatInterval(message) || selected.interval;
+  const typedInterval = explicitChatInterval(message);
+  const interval = typedInterval === undefined ? selected.interval : typedInterval;
   const range = explicitChatRange(message) || selected.range;
   if (symbol) payload.symbol = symbol;
   if (interval) payload.interval = interval;
@@ -380,7 +437,10 @@ export function buildChatPayload(message, selected = {}, conversationId = null) 
   return payload;
 }
 
-function chatMetaFromResponse(response) {
+export function chatMetaFromResponse(response) {
+  // Educational/refusal answers need no chart data. Showing "Context … Data
+  // unavailable" for them mislabels both the question and the data state.
+  if (response.source === "none") return ["No market data needed for this answer"];
   const meta = [];
   const report = response.report;
   const multi = response.multi_timeframe;

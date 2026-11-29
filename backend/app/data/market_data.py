@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 
-VALID_INTERVALS = ("1m", "5m", "15m", "30m", "1h", "1d", "1wk", "1mo")
+VALID_INTERVALS = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk", "1mo")
 VALID_RANGES = ("1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y")
 
 # Application-facing forex symbols intentionally omit Yahoo's ``=X`` suffix.
@@ -52,6 +52,7 @@ _CANDLE_DURATIONS = {
     "15m": timedelta(minutes=15),
     "30m": timedelta(minutes=30),
     "1h": timedelta(hours=1),
+    "4h": timedelta(hours=4),
     "1d": timedelta(days=1),
     "1wk": timedelta(days=7),
     "1mo": timedelta(days=31),
@@ -313,14 +314,128 @@ def completed_candle_frame(
     *,
     now: datetime | None = None,
 ) -> pd.DataFrame:
-    """Return only candles that are conservatively complete for bot decisions."""
+    """Return only candles that are conservatively complete for bot decisions.
+
+    A provider can return more than one in-progress or future-dated row. Keeping
+    only rows whose start plus the nominal duration and tolerance is not newer
+    than ``now`` drops every such trailing candle instead of just the newest.
+    """
     if frame is None:
         return pd.DataFrame()
-    if latest_candle_is_complete(frame, interval, now=now):
-        return frame
     if getattr(frame, "empty", True):
         return frame.copy(deep=True)
-    return frame.iloc[:-1].copy()
+    duration = _CANDLE_DURATIONS.get(interval)
+    if duration is None:
+        return frame.copy(deep=True)
+
+    reference = now or datetime.now(timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    cutoff = reference - duration - CANDLE_COMPLETION_TOLERANCE
+
+    keep: list[bool] = []
+    for raw in frame.index:
+        try:
+            timestamp = pd.Timestamp(raw)
+        except (TypeError, ValueError):
+            keep.append(False)
+            continue
+        if pd.isna(timestamp):
+            keep.append(False)
+            continue
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.tz_localize(timezone.utc)
+        else:
+            timestamp = timestamp.tz_convert(timezone.utc)
+        keep.append(timestamp.to_pydatetime() <= cutoff)
+
+    return frame.loc[keep].copy(deep=True)
+
+
+def resample_to_four_hours(
+    frame: pd.DataFrame, *, completed_only: bool = False
+) -> pd.DataFrame:
+    """Aggregate 1h OHLCV candles into UTC-aligned 4h candles.
+
+    Buckets are aligned to 00:00/04:00/08:00/12:00/16:00/20:00 UTC. Duplicate
+    hourly timestamps are dropped entirely before counting. With
+    ``completed_only=True`` a bucket is retained only when it contains four
+    consecutive hourly observations, so a missing hour cannot make a partial
+    bucket look complete.
+    """
+    required = {"open", "high", "low", "close", "volume"}
+    if not required.issubset(getattr(frame, "columns", [])):
+        raise ValueError("A 4h frame requires open, high, low, close, and volume columns.")
+    if frame.empty:
+        return frame.copy(deep=True)
+
+    ordered = frame.sort_index()
+    if ordered.index.has_duplicates:
+        ordered = ordered[~ordered.index.duplicated(keep=False)]
+        if ordered.empty:
+            empty = frame.iloc[0:0].copy(deep=True)
+            empty.index.name = "time"
+            return empty
+
+    timestamps: list[pd.Timestamp] = []
+    for raw in ordered.index:
+        try:
+            timestamp = pd.Timestamp(raw)
+        except (TypeError, ValueError) as error:
+            raise ValueError("A 4h frame requires valid candle timestamps.") from error
+        if pd.isna(timestamp):
+            raise ValueError("A 4h frame requires valid candle timestamps.")
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.tz_localize(timezone.utc)
+        else:
+            timestamp = timestamp.tz_convert(timezone.utc)
+        timestamps.append(timestamp)
+
+    utc_frame = ordered.copy(deep=True)
+    utc_frame.index = pd.DatetimeIndex(timestamps, name="time")
+    counts = utc_frame.resample("4h").size()
+    resampled = utc_frame.resample("4h").agg(
+        {
+            "open": "first",
+            "high": "max",
+            "low": "min",
+            "close": "last",
+            "volume": "sum",
+        }
+    )
+    resampled = resampled.dropna(subset=["open", "high", "low", "close"])
+    if completed_only:
+        complete_buckets: list[pd.Timestamp] = []
+        for bucket, group in utc_frame.groupby(utc_frame.index.floor("4h")):
+            expected_hours = {
+                (bucket + pd.Timedelta(hours=offset)).hour for offset in range(4)
+            }
+            observed_hours = {timestamp.hour for timestamp in group.index}
+            if len(group) == 4 and observed_hours == expected_hours:
+                complete_buckets.append(bucket)
+        keep = resampled.index.isin(complete_buckets) & (counts.reindex(resampled.index) == 4)
+        resampled = resampled.loc[keep]
+    resampled.index.name = "time"
+    return resampled
+
+
+def four_hour_note(
+    base_note: str, completed_count: int, all_bucket_count: int
+) -> str:
+    """Return one consistent provenance/completeness note for aggregated 4h data."""
+    note = (
+        "4h candles are aggregated locally from 1h OHLCV data into UTC-aligned "
+        "buckets. Completeness is verified locally, not provider-confirmed, from "
+        "four consecutive complete 1h candles; the provider does not issue 4h candles."
+    )
+    if completed_count < all_bucket_count:
+        note += (
+            " Buckets without four complete 1h candles, including any partial final "
+            "bucket, were excluded."
+        )
+    if base_note:
+        note += " " + base_note.strip()
+    return note
 
 
 def _cache_key(symbol: str, interval: str, range_: str) -> tuple[str, str, str]:
@@ -381,6 +496,38 @@ def _load_market_data(
     )
 
 
+def _aggregated_four_hour_data(
+    display_symbol: str,
+    range_: str,
+    *,
+    allow_demo: bool,
+) -> MarketData:
+    """Build confirmed 4h candles with the existing local 1h aggregation.
+
+    Yahoo does not expose 4h candles directly, so the provider is still only
+    asked for 1h data. The shared resampler keeps every bucket UTC-aligned and
+    retains only four consecutive completed hourly candles.
+    ``completeness_known=False`` still records that completion was verified
+    locally rather than by the provider.
+    """
+    base = get_ohlcv(display_symbol, "1h", range_, allow_demo=allow_demo)
+    # Drop every in-progress/future 1h candle before bucketing; otherwise a
+    # trailing row could complete an otherwise-partial 4h bucket.
+    hourly = completed_candle_frame(base.frame, "1h")
+    completed = resample_to_four_hours(hourly, completed_only=True)
+    all_buckets = resample_to_four_hours(hourly)
+    return MarketData(
+        frame=completed,
+        source=base.source,
+        symbol=base.symbol,
+        provider_symbol=base.provider_symbol,
+        provider_status=base.provider_status,
+        provider_error=base.provider_error,
+        completeness_known=False,
+        note=four_hour_note(base.note, len(completed), len(all_buckets)),
+    )
+
+
 def get_ohlcv(
     symbol: str = "AAPL",
     interval: str = "1d",
@@ -397,6 +544,10 @@ def get_ohlcv(
     display_symbol, provider_symbol = resolve_provider_symbol(symbol)
     validated_interval = validate_interval(interval)
     validated_range = validate_range(range_)
+    if validated_interval == "4h":
+        return _aggregated_four_hour_data(
+            display_symbol, validated_range, allow_demo=allow_demo
+        )
     key = _cache_key(display_symbol, validated_interval, validated_range)
 
     while True:

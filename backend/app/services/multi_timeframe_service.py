@@ -10,8 +10,11 @@ from __future__ import annotations
 
 from typing import Any
 
-import pandas as pd
-
+from app.data import (
+    completed_candle_frame,
+    four_hour_note,
+    resample_to_four_hours,
+)
 from app.integrations.trading_app_adapter import (
     AdapterSnapshot,
     DemoMarketDataAdapter,
@@ -47,48 +50,6 @@ def normalize_multi_intervals(intervals: list[str] | tuple[str, ...] | None) -> 
     return cleaned
 
 
-def resample_to_four_hours(
-    frame: pd.DataFrame, *, completed_only: bool = False
-) -> pd.DataFrame:
-    """Aggregate 1h OHLCV candles into UTC-aligned 4h candles.
-
-    Buckets are aligned to 00:00/04:00/08:00/12:00/16:00/20:00 UTC. With
-    ``completed_only=True``, the final bucket is retained only when it contains
-    four distinct hourly observations, so a partial bucket is never presented
-    as a confirmed 4h candle. Duplicate hourly timestamps are dropped entirely
-    before counting so repeated rows cannot make a partial bucket look complete.
-    """
-    required = {"open", "high", "low", "close", "volume"}
-    if not required.issubset(getattr(frame, "columns", [])):
-        raise ValueError("A 4h frame requires open, high, low, close, and volume columns.")
-    if frame.empty:
-        return frame.copy(deep=True)
-
-    ordered = frame.sort_index()
-    if ordered.index.has_duplicates:
-        ordered = ordered[~ordered.index.duplicated(keep=False)]
-        if ordered.empty:
-            empty = frame.iloc[0:0].copy(deep=True)
-            empty.index.name = "time"
-            return empty
-    counts = ordered.resample("4h").size()
-    resampled = ordered.resample("4h").agg(
-        {
-            "open": "first",
-            "high": "max",
-            "low": "min",
-            "close": "last",
-            "volume": "sum",
-        }
-    )
-    resampled = resampled.dropna(subset=["open", "high", "low", "close"])
-    if completed_only:
-        complete_buckets = counts[counts >= 4].index
-        resampled = resampled.loc[resampled.index.isin(complete_buckets)]
-    resampled.index.name = "time"
-    return resampled
-
-
 def fetch_snapshot(
     symbol: str,
     interval: str,
@@ -101,12 +62,11 @@ def fetch_snapshot(
 
     if normalized == "4h":
         base = active.get_snapshot(symbol, "1h", range_)
-        completed = resample_to_four_hours(base.frame, completed_only=True)
-        all_buckets = resample_to_four_hours(base.frame)
-        note = "4h candles are aggregated locally from 1h OHLCV data into UTC buckets."
-        if len(completed) < len(all_buckets):
-            note += " A partial final 4h bucket was excluded from confirmed-candle analysis."
-        note += " " + base.note
+        # An in-progress/future hourly candle must not complete a 4h bucket.
+        hourly = completed_candle_frame(base.frame, "1h")
+        completed = resample_to_four_hours(hourly, completed_only=True)
+        all_buckets = resample_to_four_hours(hourly)
+        note = four_hour_note(base.note, len(completed), len(all_buckets))
         return AdapterSnapshot(
             symbol=base.symbol,
             interval="4h",
@@ -142,6 +102,12 @@ def build_single_report(
     )
     if snapshot.interval == "4h":
         report.data_notes.append(snapshot.note)
+        # 4h is locally aggregated, never provider-issued. Keep that limitation
+        # visible in the structured quality labels as well as the prose note.
+        if report.data_quality == "complete":
+            report.data_quality = "limited"
+        if report.uncertainty == "low":
+            report.uncertainty = "moderate"
     return report
 
 

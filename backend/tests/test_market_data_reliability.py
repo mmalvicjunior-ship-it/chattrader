@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import socket
 import urllib.error
+from datetime import timedelta
 
+import numpy as np
+import pandas as pd
 import pytest
 
 import app.data.market_data as market_data
@@ -139,3 +142,24 @@ def test_strict_mode_reports_unavailable_data_without_exposing_provider_details(
     message = str(error.value)
     assert message.startswith("Market data unavailable: Provider request timed out.")
     assert "secret endpoint detail" not in message
+
+
+def test_completed_candle_frame_drops_every_trailing_incomplete_candle():
+    index = pd.date_range("2026-01-01", periods=5, freq="h", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "open": np.full(5, 100.0),
+            "high": np.full(5, 101.0),
+            "low": np.full(5, 99.0),
+            "close": np.full(5, 100.0),
+            "volume": np.full(5, 10.0),
+        },
+        index=index,
+    )
+    # The last two starts are in progress/future relative to this clock; only
+    # the first three candles have their full nominal duration plus tolerance.
+    now = (index[-3] + timedelta(hours=1, minutes=3)).to_pydatetime()
+
+    completed = market_data.completed_candle_frame(frame, "1h", now=now)
+
+    assert list(completed.index) == list(index[:3])

@@ -5,11 +5,16 @@ import pandas as pd
 import pytest
 
 import app.data.market_data as market_data
+from app.data import four_hour_note as shared_four_hour_note
+from app.data import resample_to_four_hours as shared_resample_to_four_hours
 from app.integrations import AdapterSnapshot, DemoMarketDataAdapter
+from app.models.schemas import StructuredAnalysisReport
+from app.services import multi_timeframe_service
 from app.services.evidence_service import build_evidence_items, build_structured_report
 from app.services.multi_timeframe_service import (
     MULTI_TIMEFRAME_INTERVALS,
     build_multi_timeframe_report,
+    build_single_report,
     classify_agreement,
     fetch_snapshot,
     resample_to_four_hours,
@@ -83,6 +88,17 @@ def test_duplicate_hourly_rows_cannot_make_a_partial_bucket_complete():
     assert completed.index.name == "time"
 
 
+def test_missing_hour_cannot_make_a_four_hour_bucket_complete():
+    # Four rows spread over two buckets: the 03:00 hour is absent, so neither
+    # bucket contains four consecutive hourly candles.
+    frame = make_hourly_frame().iloc[[0, 1, 2, 4]]
+
+    assert len(resample_to_four_hours(frame)) == 2
+    completed = resample_to_four_hours(frame, completed_only=True)
+    assert completed.empty
+    assert completed.index.name == "time"
+
+
 def test_complete_four_hour_buckets_are_retained():
     frame = make_hourly_frame().iloc[:8]  # exactly two complete UTC buckets
     all_buckets = resample_to_four_hours(frame)
@@ -90,6 +106,11 @@ def test_complete_four_hour_buckets_are_retained():
 
     assert len(completed) == 2
     assert completed.equals(all_buckets)
+
+
+def test_multi_timeframe_reuses_shared_four_hour_helpers():
+    assert multi_timeframe_service.resample_to_four_hours is shared_resample_to_four_hours
+    assert multi_timeframe_service.four_hour_note is shared_four_hour_note
 
 
 def test_four_hour_snapshot_preserves_source_and_reports_exclusion():
@@ -112,9 +133,84 @@ def test_four_hour_snapshot_preserves_source_and_reports_exclusion():
     assert snapshot.source == "demo"
     assert snapshot.provider_status == "fallback"
     assert snapshot.provider_error == "Provider rate limit (HTTP 429)."
-    assert "UTC buckets" in snapshot.note
-    assert "partial final 4h bucket was excluded" in snapshot.note
+    assert "UTC-aligned buckets" in snapshot.note
+    assert "Buckets without four complete 1h candles" in snapshot.note
     assert len(snapshot.frame) == 2
+
+
+def test_four_hour_snapshot_drops_bucket_with_incomplete_hourly_candle():
+    bucket_start = pd.Timestamp.now(tz="UTC").floor("4h")
+    index = pd.date_range(start=bucket_start, periods=4, freq="h")
+    frame = pd.DataFrame(
+        {
+            "open": np.full(4, 100.0),
+            "high": np.full(4, 101.0),
+            "low": np.full(4, 99.0),
+            "close": np.full(4, 100.0),
+            "volume": np.full(4, 100.0),
+        },
+        index=index,
+    )
+
+    class StaticAdapter:
+        def get_snapshot(self, symbol, interval, range_):
+            return AdapterSnapshot(
+                symbol=symbol,
+                interval="1h",
+                range=range_,
+                source="demo",
+                frame=frame.copy(deep=True),
+                note="static hourly frame",
+            )
+
+    snapshot = fetch_snapshot("AAPL", "4h", "6mo", adapter=StaticAdapter())
+    assert snapshot.frame.empty
+    assert snapshot.latest_candle_complete is None
+    assert "Buckets without four complete 1h candles" in snapshot.note
+
+
+def test_four_hour_report_downgrades_quality_and_keeps_base_note(monkeypatch):
+    class StaticAdapter:
+        def get_snapshot(self, symbol, interval, range_):
+            assert interval == "1h"
+            return AdapterSnapshot(
+                symbol=symbol,
+                interval="1h",
+                range=range_,
+                source="live",
+                frame=make_hourly_frame().copy(deep=True),
+                note="Base provider note.",
+                provider_status="ok",
+            )
+
+    def fake_structured_report(*_args, **kwargs):
+        return StructuredAnalysisReport(
+            symbol=kwargs["symbol"],
+            interval=kwargs["interval"],
+            range=kwargs["range_"],
+            source=kwargs["source"],
+            source_label="live public data",
+            evidence=[],
+            uncertainty="low",
+            data_quality="complete",
+            data_notes=[],
+            provider_status=kwargs.get("provider_status", "ok"),
+        )
+
+    monkeypatch.setattr(
+        multi_timeframe_service, "build_analysis", lambda frame, interval: mixed_analysis()
+    )
+    monkeypatch.setattr(multi_timeframe_service, "build_structured_report", fake_structured_report)
+
+    report = build_single_report("AAPL", "4h", "6mo", adapter=StaticAdapter())
+
+    assert report.data_quality == "limited"
+    assert report.uncertainty == "moderate"
+    assert len(report.data_notes) == 1
+    note = report.data_notes[0]
+    assert "Completeness is verified locally, not provider-confirmed" in note
+    assert "four consecutive complete 1h candles" in note
+    assert "Base provider note." in note
 
 
 def test_multi_timeframe_uses_approved_intervals(monkeypatch):

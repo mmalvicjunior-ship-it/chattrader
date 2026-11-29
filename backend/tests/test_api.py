@@ -46,6 +46,65 @@ def test_market_endpoint_with_demo_fallback(monkeypatch):
     assert "Not real market prices" in body["note"]
 
 
+def test_market_endpoint_supports_locally_aggregated_four_hours(monkeypatch):
+    force_demo(monkeypatch)
+    response = client.get("/api/market/data?symbol=MSFT&interval=4h&range=6mo")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["interval"] == "4h"
+    assert len(body["candles"]) > 0
+    assert body["latest_candle_complete"] is None
+    assert "aggregated locally from 1h" in body["note"]
+    assert body["note"].count("aggregated locally from 1h") == 1
+
+    hours = {int(candle["time"][11:13]) for candle in body["candles"]}
+    assert hours <= {0, 4, 8, 12, 16, 20}
+
+    hourly = client.get("/api/market/data?symbol=MSFT&interval=1h&range=6mo").json()
+    assert len(body["candles"]) < len(hourly["candles"])
+
+
+def test_four_hour_live_note_does_not_claim_in_progress_candles(monkeypatch):
+    import numpy as np
+    import pandas as pd
+
+    def live_hourly(symbol, interval, range_):
+        assert interval == "1h"
+        index = pd.date_range("2026-01-01", periods=8, freq="h", tz="UTC")
+        return pd.DataFrame(
+            {
+                "open": np.full(8, 100.0),
+                "high": np.full(8, 101.0),
+                "low": np.full(8, 99.0),
+                "close": np.full(8, 100.0),
+                "volume": np.full(8, 100.0),
+            },
+            index=index,
+        )
+
+    monkeypatch.setattr(market_data, "_fetch_yahoo", live_hourly)
+    response = client.get("/api/market/data?symbol=MSFT&interval=4h&range=6mo")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["source"] == "live"
+    assert body["latest_candle_complete"] is None
+    lowered = body["note"].lower()
+    assert "in-progress" not in lowered
+    assert "four consecutive complete 1h candles" in lowered
+    assert "completeness is verified locally, not provider-confirmed" in lowered
+    assert body["note"].count("4h candles are") == 1
+    assert body["note"].count("Public market data from Yahoo Finance") == 1
+
+
+def test_analysis_endpoint_supports_four_hours(monkeypatch):
+    force_demo(monkeypatch)
+    response = client.get("/api/analysis?symbol=MSFT&interval=4h&range=6mo")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["interval"] == "4h"
+    assert body["latest_candle_complete"] is None
+
+
 def test_analysis_endpoint_with_demo_fallback(monkeypatch):
     force_demo(monkeypatch)
     response = client.get("/api/analysis?symbol=MSFT&interval=1d&range=1mo")

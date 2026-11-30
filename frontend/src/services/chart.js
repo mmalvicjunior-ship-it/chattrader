@@ -3,6 +3,7 @@
 // Chart instances are created once; toggles only clear or populate their series.
 
 const INTRADAY_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h", "4h"]);
+const INTERVAL_SECONDS = { "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400 };
 const MAX_PATTERN_MARKERS = 12;
 
 const PATTERN_SHAPES = {
@@ -26,41 +27,41 @@ function chartTheme() {
   return light
     ? {
         background: "#ffffff",
-        text: "#182031",
-        grid: "#e7ecf4",
-        border: "#d6deeb",
-        accent: "#2165c4",
-        volumeFill: "rgba(33, 101, 196, 0.35)",
-        up: "#1c8c53",
-        down: "#c53c3c",
+        text: "#16213b",
+        grid: "#e8ecf4",
+        border: "#dbe2ed",
+        accent: "#4f46e5",
+        volumeFill: "rgba(79, 70, 229, 0.24)",
+        up: "#16825d",
+        down: "#c94452",
         ma1: "#b26a00",
-        ma2: "#2165c4",
-        ma3: "#7a4fb3",
+        ma2: "#4f46e5",
+        ma3: "#7c3aed",
         rsi: "#b26a00",
-        rsiHigh: "#c04b2c",
-        rsiLow: "#2165c4",
-        macdHistogram: "#2165c4",
+        rsiHigh: "#c2410c",
+        rsiLow: "#4f46e5",
+        macdHistogram: "#4f46e5",
         macd: "#b26a00",
-        macdSignal: "#7a4fb3",
+        macdSignal: "#7c3aed",
       }
     : {
-        background: "#182031",
-        text: "#e8edf7",
-        grid: "#2b3952",
-        border: "#2b3952",
-        accent: "#4f9cf9",
-        volumeFill: "rgba(79, 156, 249, 0.45)",
-        up: "#3fbf7f",
-        down: "#f27171",
-        ma1: "#f7b955",
-        ma2: "#4f9cf9",
-        ma3: "#b47cf7",
-        rsi: "#f7b955",
-        rsiHigh: "#c9773c",
-        rsiLow: "#4f9cf9",
-        macdHistogram: "#4f9cf9",
-        macd: "#f7b955",
-        macdSignal: "#b47cf7",
+        background: "#151f36",
+        text: "#edf2ff",
+        grid: "#2a3856",
+        border: "#2a3856",
+        accent: "#8b8cf7",
+        volumeFill: "rgba(139, 140, 247, 0.32)",
+        up: "#34d399",
+        down: "#fb7185",
+        ma1: "#f0b35a",
+        ma2: "#8b8cf7",
+        ma3: "#c084fc",
+        rsi: "#f0b35a",
+        rsiHigh: "#fb7185",
+        rsiLow: "#8b8cf7",
+        macdHistogram: "#8b8cf7",
+        macd: "#f0b35a",
+        macdSignal: "#c084fc",
       };
 }
 
@@ -70,7 +71,7 @@ function chartOptions(theme) {
     layout: {
       background: { type: LightweightCharts.ColorType.Solid, color: theme.background },
       textColor: theme.text,
-      fontFamily: "Segoe UI, system-ui, sans-serif",
+      fontFamily: "Inter, Segoe UI, system-ui, sans-serif",
       fontSize: 12,
     },
     grid: {
@@ -87,6 +88,72 @@ export function toChartTime(isoTime, interval) {
   if (!INTRADAY_INTERVALS.has(interval)) return isoTime.slice(0, 10);
   const withTimezone = /[zZ]|[+-]\d{2}:?\d{2}$/.test(isoTime) ? isoTime : `${isoTime}Z`;
   return Math.floor(Date.parse(withTimezone) / 1000);
+}
+
+function tickEpoch(tick) {
+  const raw = tick?.epoch ?? tick?.time;
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== "string" || !raw) return null;
+  const withTimezone = /[zZ]|[+-]\d{2}:?\d{2}$/.test(raw) ? raw : `${raw}Z`;
+  const parsed = Date.parse(withTimezone);
+  return Number.isFinite(parsed) ? parsed / 1000 : null;
+}
+
+export function liveCandleTime(tick, interval) {
+  const epoch = tickEpoch(tick);
+  const seconds = INTERVAL_SECONDS[interval];
+  if (epoch === null || epoch <= 0 || !seconds) return null;
+  const bucketEpoch = Math.floor(epoch / seconds) * seconds;
+  return interval === "1d"
+    ? new Date(bucketEpoch * 1000).toISOString().slice(0, 10)
+    : bucketEpoch;
+}
+
+export function resetLiveCandleState(state) {
+  if (!state) return;
+  state.liveCandle = null;
+  state.chartLastTime = null;
+  state.lastHistoricalCandle = null;
+  state.lastLiveTickKey = null;
+}
+
+export function updateLiveCandle(state, tick, interval) {
+  const epoch = tickEpoch(tick);
+  const quote = Number(tick?.quote);
+  const time = liveCandleTime(tick, interval);
+  if (!state?.candleSeries?.update || epoch === null || epoch <= 0 ||
+      !Number.isFinite(quote) || quote <= 0 || time === null) {
+    return false;
+  }
+
+  const tickKey = `${epoch}:${quote}`;
+  if (state.lastLiveTickKey === tickKey) return false;
+  if (state.chartLastTime !== null && time < state.chartLastTime) return false;
+
+  let previous = state.liveCandle || null;
+  if (!previous && state.lastHistoricalCandle?.time === time) {
+    previous = state.lastHistoricalCandle;
+  }
+  if (previous && time < previous.time) return false;
+
+  const sameBucket = Boolean(previous && previous.time === time);
+  const candle = {
+    time,
+    open: sameBucket ? Number(previous.open) : quote,
+    high: sameBucket ? Math.max(Number(previous.high), quote) : quote,
+    low: sameBucket ? Math.min(Number(previous.low), quote) : quote,
+    close: quote,
+    volume: 0,
+  };
+  if (![candle.open, candle.high, candle.low, candle.close].every(Number.isFinite)) {
+    return false;
+  }
+
+  state.candleSeries.update(candle);
+  state.liveCandle = candle;
+  state.chartLastTime = time;
+  state.lastLiveTickKey = tickKey;
+  return true;
 }
 
 function cleanPoints(points, interval, valueKey = "value") {
@@ -246,6 +313,7 @@ export function createCharts({
 }
 
 export function clearAllCharts(state) {
+  resetLiveCandleState(state);
   state.candleSeries.setData([]);
   state.candleSeries.setMarkers([]);
   state.maSeries.forEach((series) => {
@@ -265,7 +333,13 @@ export function renderAllCharts(state, { market, analysis, interval, visibility 
   const maKeys = Object.keys(analysis.moving_averages || {});
   const candles = cleanCandles(market.candles || [], interval);
 
+  state.lastHistoricalCandle = candles.length ? candles[candles.length - 1] : null;
+  state.chartLastTime = state.lastHistoricalCandle?.time ?? null;
+  if (state.liveCandle && state.chartLastTime !== null && state.liveCandle.time < state.chartLastTime) {
+    state.liveCandle = null;
+  }
   state.candleSeries.setData(candles);
+  if (state.liveCandle) state.candleSeries.update(state.liveCandle);
   state.candleSeries.setMarkers(
     visibility.patternMarkers ? patternMarkers(analysis, interval, candles) : []
   );

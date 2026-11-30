@@ -792,12 +792,14 @@ def _response(
     resolved_interval: str | None = None,
     resolved_range: str | None = None,
     context_inferred: bool = False,
+    provider: str | None = None,
 ) -> ChatResponse:
     return ChatResponse(
         conversation_id=conversation_id,
         answer=answer,
         intent=intent,
         source=source,  # type: ignore[arg-type]
+        provider=provider or getattr(report, "provider", None) or getattr(multi, "provider", None),
         needs_clarification=needs_clarification,
         follow_up_questions=follow_up_questions or [],
         report=report,

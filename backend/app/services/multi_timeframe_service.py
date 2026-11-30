@@ -74,9 +74,13 @@ def fetch_snapshot(
             source=base.source,
             frame=completed,
             note=note,
+            provider=base.provider,
             provider_status=base.provider_status,
             provider_error=base.provider_error,
             latest_candle_complete=None,
+            fetched_at=base.fetched_at,
+            data_mode=base.data_mode,
+            connection_type=base.connection_type,
         )
 
     return active.get_snapshot(symbol, normalized, range_)
@@ -97,8 +101,13 @@ def build_single_report(
         interval=snapshot.interval,
         range_=snapshot.range,
         source=snapshot.source,
+        provider=snapshot.provider,
         provider_status=snapshot.provider_status,
         provider_error=snapshot.provider_error,
+        fetched_at=snapshot.fetched_at,
+        data_mode=snapshot.data_mode,
+        connection_type=snapshot.connection_type,
+        latest_candle_complete=snapshot.latest_candle_complete,
     )
     if snapshot.interval == "4h":
         report.data_notes.append(snapshot.note)
@@ -161,6 +170,8 @@ def build_multi_timeframe_report(
         if any(item.report.source == "demo" for item in timeframe_reports)
         else "live"
     )
+    providers = {item.report.provider for item in timeframe_reports}
+    provider = providers.pop() if len(providers) == 1 else "Multiple providers"
     labels = ", ".join(
         f"{item.interval}: {item.lean.replace('_', ' ')}" for item in timeframe_reports
     )
@@ -176,6 +187,7 @@ def build_multi_timeframe_report(
         symbol=str(symbol).strip().upper(),
         range=str(range_).strip().lower(),
         source=source,  # type: ignore[arg-type]
+        provider=provider,
         intervals=selected,
         timeframe_reports=timeframe_reports,
         agreement=agreement,

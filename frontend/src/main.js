@@ -1,3 +1,9 @@
 import { initDashboard } from "./pages/dashboard.js";
+import { initConnections } from "./pages/connections.js";
 
-document.addEventListener("DOMContentLoaded", initDashboard);
+function initApp() {
+  initDashboard();
+  initConnections();
+}
+
+document.addEventListener("DOMContentLoaded", initApp);

@@ -139,15 +139,18 @@ def test_four_hour_snapshot_preserves_source_and_reports_exclusion():
 
 
 def test_four_hour_snapshot_drops_bucket_with_incomplete_hourly_candle():
-    bucket_start = pd.Timestamp.now(tz="UTC").floor("4h")
-    index = pd.date_range(start=bucket_start, periods=4, freq="h")
+    # A bucket two full intervals behind the current one is always complete as
+    # an hourly series, but has only three bars so the 4h bucket is incomplete.
+    # This keeps the test independent of the time of day.
+    bucket_start = pd.Timestamp.now(tz="UTC").floor("4h") - pd.Timedelta(hours=8)
+    index = pd.date_range(start=bucket_start, periods=3, freq="h")
     frame = pd.DataFrame(
         {
-            "open": np.full(4, 100.0),
-            "high": np.full(4, 101.0),
-            "low": np.full(4, 99.0),
-            "close": np.full(4, 100.0),
-            "volume": np.full(4, 100.0),
+            "open": np.full(3, 100.0),
+            "high": np.full(3, 101.0),
+            "low": np.full(3, 99.0),
+            "close": np.full(3, 100.0),
+            "volume": np.full(3, 100.0),
         },
         index=index,
     )

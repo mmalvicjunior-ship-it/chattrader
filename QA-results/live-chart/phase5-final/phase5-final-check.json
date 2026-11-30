@@ -1,0 +1,1832 @@
+{
+  "startedAt": "2026-11-30T09:32:11.757Z",
+  "apiBaseUrl": "http://127.0.0.1:8000",
+  "frontendBaseUrl": "http://127.0.0.1:5173",
+  "viewports": [
+    {
+      "label": "desktop",
+      "width": 1440,
+      "height": 1000,
+      "mobile": false
+    },
+    {
+      "label": "tablet",
+      "width": 834,
+      "height": 1112,
+      "mobile": false
+    },
+    {
+      "label": "mobile",
+      "width": 390,
+      "height": 844,
+      "mobile": true
+    }
+  ],
+  "selectorChecks": [
+    {
+      "viewport": {
+        "label": "desktop",
+        "width": 1440,
+        "height": 1000,
+        "mobile": false
+      },
+      "derivSnapshot": {
+        "badge": "Connecting",
+        "badgeClass": "status-badge status-pending",
+        "state": "connecting",
+        "source": "Deriv public market data · R50 · historical snapshot",
+        "updated": "Snapshot: 2026-11-30 09:32:14 UTC",
+        "detail": "Connecting to Deriv public ticks…",
+        "note": "Public market data from Deriv public market data; values may be delayed. Deriv candles do not include volume, so volume-based indicators are unavailable. Charts may include the newest in-progress candle; bot decisions use completed candles only. 1450 candles loaded. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+        "price": "76.62",
+        "chartSource": "Chart: Deriv public market data",
+        "dataStatus": "R50 · 1m",
+        "provider": "deriv",
+        "providerText": "Deriv public market data",
+        "providerOptions": [
+          {
+            "value": "deriv",
+            "text": "Deriv public market data"
+          },
+          {
+            "value": "kraken",
+            "text": "Kraken public market data"
+          }
+        ],
+        "symbol": "R50",
+        "interval": "1m",
+        "range": "1d",
+        "marketsVisible": true,
+        "chartsVisible": false,
+        "overflow": false,
+        "selectVisible": true,
+        "selectRect": {
+          "x": 303,
+          "y": 332.78125,
+          "width": 208.375,
+          "height": 39.59375
+        },
+        "hint": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.",
+        "token": "phase5-final-selector-desktop-1796031132473"
+      },
+      "krakenSnapshot": {
+        "badge": "Connecting",
+        "badgeClass": "status-badge status-pending",
+        "state": "connecting",
+        "source": "Kraken public market data · BTCUSD · historical snapshot",
+        "updated": "Snapshot: 2026-11-30 09:32:16 UTC",
+        "detail": "Connecting to Kraken public trades…",
+        "note": "Public market data from Kraken public market data; values may be delayed. Kraken REST returns up to 720 recent candles, so long ranges may contain less history than requested. The newest row is the current, not-yet-committed candle. Volume is supplied by Kraken. Charts may include the newest in-progress candle; bot decisions use completed candles only. 721 candles loaded. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+        "price": "59,186.90",
+        "chartSource": "Chart: Kraken public market data",
+        "dataStatus": "BTCUSD · 1m",
+        "provider": "kraken",
+        "providerText": "Kraken public market data",
+        "providerOptions": [
+          {
+            "value": "deriv",
+            "text": "Deriv public market data"
+          },
+          {
+            "value": "kraken",
+            "text": "Kraken public market data"
+          }
+        ],
+        "symbol": "BTCUSD",
+        "interval": "1m",
+        "range": "1d",
+        "marketsVisible": true,
+        "chartsVisible": false,
+        "overflow": false,
+        "selectVisible": true,
+        "selectRect": {
+          "x": 303,
+          "y": 332.78125,
+          "width": 208.375,
+          "height": 39.59375
+        },
+        "hint": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.",
+        "token": "phase5-final-selector-desktop-1796031132473"
+      }
+    },
+    {
+      "viewport": {
+        "label": "tablet",
+        "width": 834,
+        "height": 1112,
+        "mobile": false
+      },
+      "derivSnapshot": {
+        "badge": "Connecting",
+        "badgeClass": "status-badge status-pending",
+        "state": "connecting",
+        "source": "Deriv public market data · R50 · historical snapshot",
+        "updated": "Snapshot: 2026-11-30 09:32:14 UTC",
+        "detail": "Connecting to Deriv public ticks…",
+        "note": "Public market data from Deriv public market data; values may be delayed. Deriv candles do not include volume, so volume-based indicators are unavailable. Charts may include the newest in-progress candle; bot decisions use completed candles only. 1450 candles loaded. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+        "price": "76.62",
+        "chartSource": "Chart: Deriv public market data",
+        "dataStatus": "R50 · 1m",
+        "provider": "deriv",
+        "providerText": "Deriv public market data",
+        "providerOptions": [
+          {
+            "value": "deriv",
+            "text": "Deriv public market data"
+          },
+          {
+            "value": "kraken",
+            "text": "Kraken public market data"
+          }
+        ],
+        "symbol": "R50",
+        "interval": "1m",
+        "range": "1d",
+        "marketsVisible": true,
+        "chartsVisible": false,
+        "overflow": false,
+        "selectVisible": true,
+        "selectRect": {
+          "x": 37,
+          "y": 495.71875,
+          "width": 208.375,
+          "height": 39.59375
+        },
+        "hint": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.",
+        "token": "phase5-final-selector-tablet-1796031139058"
+      },
+      "krakenSnapshot": {
+        "badge": "Connecting",
+        "badgeClass": "status-badge status-pending",
+        "state": "connecting",
+        "source": "Kraken public market data · BTCUSD · historical snapshot",
+        "updated": "Snapshot: 2026-11-30 09:32:16 UTC",
+        "detail": "Connecting to Kraken public trades…",
+        "note": "Public market data from Kraken public market data; values may be delayed. Kraken REST returns up to 720 recent candles, so long ranges may contain less history than requested. The newest row is the current, not-yet-committed candle. Volume is supplied by Kraken. Charts may include the newest in-progress candle; bot decisions use completed candles only. 721 candles loaded. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+        "price": "59,186.90",
+        "chartSource": "Chart: Kraken public market data",
+        "dataStatus": "BTCUSD · 1m",
+        "provider": "kraken",
+        "providerText": "Kraken public market data",
+        "providerOptions": [
+          {
+            "value": "deriv",
+            "text": "Deriv public market data"
+          },
+          {
+            "value": "kraken",
+            "text": "Kraken public market data"
+          }
+        ],
+        "symbol": "BTCUSD",
+        "interval": "1m",
+        "range": "1d",
+        "marketsVisible": true,
+        "chartsVisible": false,
+        "overflow": false,
+        "selectVisible": true,
+        "selectRect": {
+          "x": 37,
+          "y": 485.71875,
+          "width": 208.375,
+          "height": 39.59375
+        },
+        "hint": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.",
+        "token": "phase5-final-selector-tablet-1796031139058"
+      }
+    },
+    {
+      "viewport": {
+        "label": "mobile",
+        "width": 390,
+        "height": 844,
+        "mobile": true
+      },
+      "derivSnapshot": {
+        "badge": "Connecting",
+        "badgeClass": "status-badge status-pending",
+        "state": "connecting",
+        "source": "Deriv public market data · R50 · historical snapshot",
+        "updated": "Snapshot: 2026-11-30 09:32:14 UTC",
+        "detail": "Connecting to Deriv public ticks…",
+        "note": "Public market data from Deriv public market data; values may be delayed. Deriv candles do not include volume, so volume-based indicators are unavailable. Charts may include the newest in-progress candle; bot decisions use completed candles only. 1450 candles loaded. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+        "price": "76.62",
+        "chartSource": "Chart: Deriv public market data",
+        "dataStatus": "R50 · 1m",
+        "provider": "deriv",
+        "providerText": "Deriv public market data",
+        "providerOptions": [
+          {
+            "value": "deriv",
+            "text": "Deriv public market data"
+          },
+          {
+            "value": "kraken",
+            "text": "Kraken public market data"
+          }
+        ],
+        "symbol": "R50",
+        "interval": "1m",
+        "range": "1d",
+        "marketsVisible": true,
+        "chartsVisible": false,
+        "overflow": false,
+        "selectVisible": true,
+        "selectRect": {
+          "x": 33,
+          "y": 525.21875,
+          "width": 324,
+          "height": 39.59375
+        },
+        "hint": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.",
+        "token": "phase5-final-selector-mobile-1796031143386"
+      },
+      "krakenSnapshot": {
+        "badge": "Connecting",
+        "badgeClass": "status-badge status-pending",
+        "state": "connecting",
+        "source": "Kraken public market data · BTCUSD · historical snapshot",
+        "updated": "Snapshot: 2026-11-30 09:32:16 UTC",
+        "detail": "Connecting to Kraken public trades…",
+        "note": "Public market data from Kraken public market data; values may be delayed. Kraken REST returns up to 720 recent candles, so long ranges may contain less history than requested. The newest row is the current, not-yet-committed candle. Volume is supplied by Kraken. Charts may include the newest in-progress candle; bot decisions use completed candles only. 721 candles loaded. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+        "price": "59,186.90",
+        "chartSource": "Chart: Kraken public market data",
+        "dataStatus": "BTCUSD · 1m",
+        "provider": "kraken",
+        "providerText": "Kraken public market data",
+        "providerOptions": [
+          {
+            "value": "deriv",
+            "text": "Deriv public market data"
+          },
+          {
+            "value": "kraken",
+            "text": "Kraken public market data"
+          }
+        ],
+        "symbol": "BTCUSD",
+        "interval": "1m",
+        "range": "1d",
+        "marketsVisible": true,
+        "chartsVisible": false,
+        "overflow": false,
+        "selectVisible": true,
+        "selectRect": {
+          "x": 33,
+          "y": 525.21875,
+          "width": 324,
+          "height": 39.59375
+        },
+        "hint": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.",
+        "token": "phase5-final-selector-mobile-1796031143386"
+      }
+    }
+  ],
+  "screenshots": [
+    {
+      "fileName": "markets-deriv-desktop.png",
+      "width": 1440,
+      "height": 1000
+    },
+    {
+      "fileName": "markets-kraken-desktop.png",
+      "width": 1440,
+      "height": 1000
+    },
+    {
+      "fileName": "markets-deriv-tablet.png",
+      "width": 819,
+      "height": 1293
+    },
+    {
+      "fileName": "markets-kraken-tablet.png",
+      "width": 819,
+      "height": 1304
+    },
+    {
+      "fileName": "markets-deriv-mobile.png",
+      "width": 390,
+      "height": 1975
+    },
+    {
+      "fileName": "markets-kraken-mobile.png",
+      "width": 390,
+      "height": 2015
+    },
+    {
+      "fileName": "switch-1-deriv-live.png",
+      "width": 1425,
+      "height": 1642
+    },
+    {
+      "fileName": "switch-2-kraken-live.png",
+      "width": 1425,
+      "height": 1642
+    },
+    {
+      "fileName": "switch-3-deriv-live.png",
+      "width": 1425,
+      "height": 1642
+    },
+    {
+      "fileName": "kraken-price-check.png",
+      "width": 1425,
+      "height": 1642
+    }
+  ],
+  "switching": {
+    "derivFirst": {
+      "backend": {
+        "provider": "Deriv public market data",
+        "live": {
+          "active": true,
+          "status": "live",
+          "connections": 1,
+          "last_tick_at": "2026-11-30T09:32:33.007316Z",
+          "last_symbol": "R_50",
+          "last_quote": 76.6066,
+          "last_error": null,
+          "stale_after_seconds": 30
+        }
+      },
+      "snapshot": {
+        "badge": "Live",
+        "badgeClass": "status-badge status-ok",
+        "state": "live",
+        "source": "Deriv public market data · R50 · live tick",
+        "updated": "Latest tick: 2026-11-30 09:32:33 UTC",
+        "detail": "Validated public tick is updating the current candle.",
+        "note": "Deriv candles have no volume, so volume indicators are unavailable. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Deriv public market data tick at 2026-11-30 09:32:33 UTC: 76.61. The newest historical candle is incomplete and is not used for bot decisions. This tick updates only the current chart candle; indicators stay on completed historical candles. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+        "price": "76.61",
+        "chartSource": "Chart: Deriv public market data (live tick)",
+        "dataStatus": "R50 · 1m · Live tick",
+        "provider": "deriv",
+        "providerText": "Deriv public market data",
+        "providerOptions": [
+          {
+            "value": "deriv",
+            "text": "Deriv public market data"
+          },
+          {
+            "value": "kraken",
+            "text": "Kraken public market data"
+          }
+        ],
+        "symbol": "R50",
+        "interval": "1m",
+        "range": "1d",
+        "marketsVisible": false,
+        "chartsVisible": true,
+        "overflow": false,
+        "selectVisible": false,
+        "selectRect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+        },
+        "hint": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.",
+        "token": "phase5-final-switching-1796031147332"
+      }
+    },
+    "afterKraken": {
+      "kraken": {
+        "provider": "Kraken public market data",
+        "live": {
+          "supported": true,
+          "mechanism": "public_websocket",
+          "endpoint": "wss://ws.kraken.com/v2",
+          "channel": "trade",
+          "message_type": "trade",
+          "subscribe_required": true,
+          "authentication_required": false,
+          "enabled_in_charts": true,
+          "intervals": [
+            "1m",
+            "5m",
+            "15m",
+            "30m",
+            "1h",
+            "4h",
+            "1d"
+          ],
+          "stale_after_seconds": 30,
+          "active": true,
+          "status": "live",
+          "connections": 1,
+          "last_success_at": "2026-11-30T09:32:36.686334Z",
+          "last_error": "Provider network error.",
+          "documentation": "https://docs.kraken.com/api/docs/websocket-v2/trade",
+          "note": "Validated public trades update the chart's current candle only. Indicators continue to use completed historical candles."
+        }
+      },
+      "deriv": {
+        "provider": "Deriv public market data",
+        "live": {
+          "active": false,
+          "status": "inactive",
+          "connections": 0,
+          "last_tick_at": "2026-11-30T09:32:33.007316Z",
+          "last_symbol": "R_50",
+          "last_quote": 76.6066,
+          "last_error": null,
+          "stale_after_seconds": 30
+        }
+      },
+      "snapshot": {
+        "badge": "Live",
+        "badgeClass": "status-badge status-ok",
+        "state": "live",
+        "source": "Kraken public market data · BTCUSD · live tick",
+        "updated": "Latest tick: 2026-11-30 09:32:36 UTC",
+        "detail": "Validated public tick is updating the current candle.",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:32:36 UTC: 59,204.60. The newest historical candle is incomplete and is not used for bot decisions. This tick updates only the current chart candle; indicators stay on completed historical candles. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+        "price": "59,204.60",
+        "chartSource": "Chart: Kraken public market data (live tick)",
+        "dataStatus": "BTCUSD · 1m · Live tick",
+        "provider": "kraken",
+        "providerText": "Kraken public market data",
+        "providerOptions": [
+          {
+            "value": "deriv",
+            "text": "Deriv public market data"
+          },
+          {
+            "value": "kraken",
+            "text": "Kraken public market data"
+          }
+        ],
+        "symbol": "BTCUSD",
+        "interval": "1m",
+        "range": "1d",
+        "marketsVisible": false,
+        "chartsVisible": true,
+        "overflow": false,
+        "selectVisible": false,
+        "selectRect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+        },
+        "hint": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.",
+        "token": "phase5-final-switching-1796031147332"
+      }
+    },
+    "frameCounts": {
+      "derivFramesAtSwitch": 1,
+      "krakenFramesAfterSwitch": 1,
+      "derivFramesAfterSwitch": 0
+    },
+    "afterDeriv": {
+      "deriv": {
+        "provider": "Deriv public market data",
+        "live": {
+          "active": true,
+          "status": "live",
+          "connections": 1,
+          "last_tick_at": "2026-11-30T09:32:40.511201Z",
+          "last_symbol": "R_50",
+          "last_quote": 76.6006,
+          "last_error": null,
+          "stale_after_seconds": 30
+        }
+      },
+      "kraken": {
+        "provider": "Kraken public market data",
+        "live": {
+          "supported": true,
+          "mechanism": "public_websocket",
+          "endpoint": "wss://ws.kraken.com/v2",
+          "channel": "trade",
+          "message_type": "trade",
+          "subscribe_required": true,
+          "authentication_required": false,
+          "enabled_in_charts": true,
+          "intervals": [
+            "1m",
+            "5m",
+            "15m",
+            "30m",
+            "1h",
+            "4h",
+            "1d"
+          ],
+          "stale_after_seconds": 30,
+          "active": false,
+          "status": "error",
+          "connections": 0,
+          "last_success_at": "2026-11-30T09:32:37.778678Z",
+          "last_error": "Provider network error.",
+          "documentation": "https://docs.kraken.com/api/docs/websocket-v2/trade",
+          "note": "Validated public trades update the chart's current candle only. Indicators continue to use completed historical candles."
+        }
+      },
+      "snapshot": {
+        "badge": "Live",
+        "badgeClass": "status-badge status-ok",
+        "state": "live",
+        "source": "Deriv public market data · R50 · live tick",
+        "updated": "Latest tick: 2026-11-30 09:32:40 UTC",
+        "detail": "Validated public tick is updating the current candle.",
+        "note": "Deriv candles have no volume, so volume indicators are unavailable. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Deriv public market data tick at 2026-11-30 09:32:40 UTC: 76.60. The newest historical candle is incomplete and is not used for bot decisions. This tick updates only the current chart candle; indicators stay on completed historical candles. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+        "price": "76.60",
+        "chartSource": "Chart: Deriv public market data (live tick)",
+        "dataStatus": "R50 · 1m · Live tick",
+        "provider": "deriv",
+        "providerText": "Deriv public market data",
+        "providerOptions": [
+          {
+            "value": "deriv",
+            "text": "Deriv public market data"
+          },
+          {
+            "value": "kraken",
+            "text": "Kraken public market data"
+          }
+        ],
+        "symbol": "R50",
+        "interval": "1m",
+        "range": "1d",
+        "marketsVisible": false,
+        "chartsVisible": true,
+        "overflow": false,
+        "selectVisible": false,
+        "selectRect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+        },
+        "hint": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.",
+        "token": "phase5-final-switching-1796031147332"
+      }
+    }
+  },
+  "lifecycle": {
+    "deriv": {
+      "inactive": {
+        "provider": "Deriv public market data",
+        "live": {
+          "active": false,
+          "status": "inactive",
+          "connections": 0,
+          "last_tick_at": "2026-11-30T09:32:50.496047Z",
+          "last_symbol": "R_50",
+          "last_quote": 76.607,
+          "last_error": null,
+          "stale_after_seconds": 30
+        }
+      },
+      "resumed": {
+        "provider": "Deriv public market data",
+        "live": {
+          "active": true,
+          "status": "live",
+          "connections": 1,
+          "last_tick_at": "2026-11-30T09:33:16.984423Z",
+          "last_symbol": "R_50",
+          "last_quote": 76.655,
+          "last_error": "Provider request timed out.",
+          "stale_after_seconds": 30
+        }
+      }
+    },
+    "kraken": {
+      "inactive": {
+        "provider": "Kraken public market data",
+        "live": {
+          "supported": true,
+          "mechanism": "public_websocket",
+          "endpoint": "wss://ws.kraken.com/v2",
+          "channel": "trade",
+          "message_type": "trade",
+          "subscribe_required": true,
+          "authentication_required": false,
+          "enabled_in_charts": true,
+          "intervals": [
+            "1m",
+            "5m",
+            "15m",
+            "30m",
+            "1h",
+            "4h",
+            "1d"
+          ],
+          "stale_after_seconds": 30,
+          "active": false,
+          "status": "error",
+          "connections": 0,
+          "last_success_at": "2026-11-30T09:33:36.164810Z",
+          "last_error": "Provider network error.",
+          "documentation": "https://docs.kraken.com/api/docs/websocket-v2/trade",
+          "note": "Validated public trades update the chart's current candle only. Indicators continue to use completed historical candles."
+        }
+      },
+      "resumed": {
+        "provider": "Kraken public market data",
+        "live": {
+          "supported": true,
+          "mechanism": "public_websocket",
+          "endpoint": "wss://ws.kraken.com/v2",
+          "channel": "trade",
+          "message_type": "trade",
+          "subscribe_required": true,
+          "authentication_required": false,
+          "enabled_in_charts": true,
+          "intervals": [
+            "1m",
+            "5m",
+            "15m",
+            "30m",
+            "1h",
+            "4h",
+            "1d"
+          ],
+          "stale_after_seconds": 30,
+          "active": true,
+          "status": "live",
+          "connections": 1,
+          "last_success_at": "2026-11-30T09:33:37.784811Z",
+          "last_error": "Provider network error.",
+          "documentation": "https://docs.kraken.com/api/docs/websocket-v2/trade",
+          "note": "Validated public trades update the chart's current candle only. Indicators continue to use completed historical candles."
+        }
+      }
+    }
+  },
+  "priceDiscrepancy": {
+    "originalJson": {
+      "updated": "Latest tick: 2026-11-29 18:32:23 UTC",
+      "price": "60,544.60",
+      "backendLastSuccess": "2026-11-29T18:32:23.671943Z"
+    },
+    "originalScreenshot": {
+      "file": "phase5-kraken-desktop.png",
+      "mtime": "2026-11-29T18:32:24.875Z",
+      "ocrObservedPrice": "60,577.90",
+      "secondsAfterBackendSnapshot": 1.203896484375
+    },
+    "freshSamples": [
+      {
+        "at": "2026-11-30T09:33:37.928Z",
+        "price": "59,229.20",
+        "updated": "Latest tick: 2026-11-30 09:33:37 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:37 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:37.784811Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:38.962Z",
+        "price": "59,229.20",
+        "updated": "Latest tick: 2026-11-30 09:33:37 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:37 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:37.784811Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:39.999Z",
+        "price": "59,229.00",
+        "updated": "Latest tick: 2026-11-30 09:33:39 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:39 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:39.598988Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:41.039Z",
+        "price": "59,229.00",
+        "updated": "Latest tick: 2026-11-30 09:33:40 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:40 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:40.947128Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:42.076Z",
+        "price": "59,229.00",
+        "updated": "Latest tick: 2026-11-30 09:33:40 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:40 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:40.947128Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:43.121Z",
+        "price": "59,229.00",
+        "updated": "Latest tick: 2026-11-30 09:33:42 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:42 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:42.437460Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:44.173Z",
+        "price": "59,229.00",
+        "updated": "Latest tick: 2026-11-30 09:33:42 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:42 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:42.437460Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:45.216Z",
+        "price": "59,229.00",
+        "updated": "Latest tick: 2026-11-30 09:33:42 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:42 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:42.437460Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:46.289Z",
+        "price": "59,229.00",
+        "updated": "Latest tick: 2026-11-30 09:33:42 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:42 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:42.437460Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:47.387Z",
+        "price": "59,231.30",
+        "updated": "Latest tick: 2026-11-30 09:33:46 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:46 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:46.904377Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:48.398Z",
+        "price": "59,231.00",
+        "updated": "Latest tick: 2026-11-30 09:33:48 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:48 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:48.207554Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      },
+      {
+        "at": "2026-11-30T09:33:49.416Z",
+        "price": "59,231.00",
+        "updated": "Latest tick: 2026-11-30 09:33:48 UTC",
+        "note": "Kraken supplies volume; the newest daily or shorter candle is not yet committed. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Kraken public market data tick at 2026-11-30 09:33:48 UTC",
+        "backendLastSuccess": "2026-11-30T09:33:48.207554Z",
+        "backendError": "Provider network error.",
+        "connections": 1
+      }
+    ],
+    "distinctPrices": [
+      "59,229.20",
+      "59,229.00",
+      "59,231.30",
+      "59,231.00"
+    ],
+    "distinctUpdated": [
+      "Latest tick: 2026-11-30 09:33:37 UTC",
+      "Latest tick: 2026-11-30 09:33:39 UTC",
+      "Latest tick: 2026-11-30 09:33:40 UTC",
+      "Latest tick: 2026-11-30 09:33:42 UTC",
+      "Latest tick: 2026-11-30 09:33:46 UTC",
+      "Latest tick: 2026-11-30 09:33:48 UTC"
+    ]
+  },
+  "unsupported": {
+    "unsupportedSymbol": {
+      "status": 400,
+      "detail": "Kraken adapter supports only curated symbols: BTCUSD, ETHUSD, SOLUSD, ADAUSD, XRPUSD, LTCUSD, DOTUSD, LINKUSD."
+    },
+    "unsupportedInterval": {
+      "status": 400,
+      "detail": "Kraken does not offer calendar-month candles; choose 1wk or shorter."
+    }
+  },
+  "checks": [
+    {
+      "name": "backend health ok",
+      "passed": true,
+      "detail": {
+        "status": "ok",
+        "service": "python-chart-analysis-bot",
+        "version": "0.1.0"
+      }
+    },
+    {
+      "name": "desktop: Adjust market opened Markets view",
+      "passed": true,
+      "detail": true
+    },
+    {
+      "name": "desktop: provider selector visible (Deriv)",
+      "passed": true,
+      "detail": {
+        "x": 303,
+        "y": 332.78125,
+        "width": 208.375,
+        "height": 39.59375
+      }
+    },
+    {
+      "name": "desktop: provider selector visible (Kraken)",
+      "passed": true,
+      "detail": {
+        "x": 303,
+        "y": 332.78125,
+        "width": 208.375,
+        "height": 39.59375
+      }
+    },
+    {
+      "name": "desktop: Deriv and Kraken options present",
+      "passed": true,
+      "detail": [
+        {
+          "value": "deriv",
+          "text": "Deriv public market data"
+        },
+        {
+          "value": "kraken",
+          "text": "Kraken public market data"
+        }
+      ]
+    },
+    {
+      "name": "desktop: Deriv selected and indicated",
+      "passed": true,
+      "detail": {
+        "value": "deriv",
+        "text": "Deriv public market data"
+      }
+    },
+    {
+      "name": "desktop: Kraken selected and indicated",
+      "passed": true,
+      "detail": {
+        "value": "kraken",
+        "text": "Kraken public market data"
+      }
+    },
+    {
+      "name": "desktop: provider hint discloses defaults/curated pairs",
+      "passed": true,
+      "detail": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs."
+    },
+    {
+      "name": "desktop: no horizontal overflow on Markets view",
+      "passed": true,
+      "detail": {
+        "deriv": false,
+        "kraken": false
+      }
+    },
+    {
+      "name": "desktop: Deriv source label matches selection",
+      "passed": true,
+      "detail": "Chart: Deriv public market data"
+    },
+    {
+      "name": "desktop: Kraken source label matches selection",
+      "passed": true,
+      "detail": "Chart: Kraken public market data"
+    },
+    {
+      "name": "desktop: selector touch target at least 28px",
+      "passed": true,
+      "detail": 39.59375
+    },
+    {
+      "name": "tablet: Adjust market opened Markets view",
+      "passed": true,
+      "detail": true
+    },
+    {
+      "name": "tablet: provider selector visible (Deriv)",
+      "passed": true,
+      "detail": {
+        "x": 37,
+        "y": 495.71875,
+        "width": 208.375,
+        "height": 39.59375
+      }
+    },
+    {
+      "name": "tablet: provider selector visible (Kraken)",
+      "passed": true,
+      "detail": {
+        "x": 37,
+        "y": 485.71875,
+        "width": 208.375,
+        "height": 39.59375
+      }
+    },
+    {
+      "name": "tablet: Deriv and Kraken options present",
+      "passed": true,
+      "detail": [
+        {
+          "value": "deriv",
+          "text": "Deriv public market data"
+        },
+        {
+          "value": "kraken",
+          "text": "Kraken public market data"
+        }
+      ]
+    },
+    {
+      "name": "tablet: Deriv selected and indicated",
+      "passed": true,
+      "detail": {
+        "value": "deriv",
+        "text": "Deriv public market data"
+      }
+    },
+    {
+      "name": "tablet: Kraken selected and indicated",
+      "passed": true,
+      "detail": {
+        "value": "kraken",
+        "text": "Kraken public market data"
+      }
+    },
+    {
+      "name": "tablet: provider hint discloses defaults/curated pairs",
+      "passed": true,
+      "detail": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs."
+    },
+    {
+      "name": "tablet: no horizontal overflow on Markets view",
+      "passed": true,
+      "detail": {
+        "deriv": false,
+        "kraken": false
+      }
+    },
+    {
+      "name": "tablet: Deriv source label matches selection",
+      "passed": true,
+      "detail": "Chart: Deriv public market data"
+    },
+    {
+      "name": "tablet: Kraken source label matches selection",
+      "passed": true,
+      "detail": "Chart: Kraken public market data"
+    },
+    {
+      "name": "tablet: selector touch target at least 28px",
+      "passed": true,
+      "detail": 39.59375
+    },
+    {
+      "name": "mobile: Adjust market opened Markets view",
+      "passed": true,
+      "detail": true
+    },
+    {
+      "name": "mobile: provider selector visible (Deriv)",
+      "passed": true,
+      "detail": {
+        "x": 33,
+        "y": 525.21875,
+        "width": 324,
+        "height": 39.59375
+      }
+    },
+    {
+      "name": "mobile: provider selector visible (Kraken)",
+      "passed": true,
+      "detail": {
+        "x": 33,
+        "y": 525.21875,
+        "width": 324,
+        "height": 39.59375
+      }
+    },
+    {
+      "name": "mobile: Deriv and Kraken options present",
+      "passed": true,
+      "detail": [
+        {
+          "value": "deriv",
+          "text": "Deriv public market data"
+        },
+        {
+          "value": "kraken",
+          "text": "Kraken public market data"
+        }
+      ]
+    },
+    {
+      "name": "mobile: Deriv selected and indicated",
+      "passed": true,
+      "detail": {
+        "value": "deriv",
+        "text": "Deriv public market data"
+      }
+    },
+    {
+      "name": "mobile: Kraken selected and indicated",
+      "passed": true,
+      "detail": {
+        "value": "kraken",
+        "text": "Kraken public market data"
+      }
+    },
+    {
+      "name": "mobile: provider hint discloses defaults/curated pairs",
+      "passed": true,
+      "detail": "Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs."
+    },
+    {
+      "name": "mobile: no horizontal overflow on Markets view",
+      "passed": true,
+      "detail": {
+        "deriv": false,
+        "kraken": false
+      }
+    },
+    {
+      "name": "mobile: Deriv source label matches selection",
+      "passed": true,
+      "detail": "Chart: Deriv public market data"
+    },
+    {
+      "name": "mobile: Kraken source label matches selection",
+      "passed": true,
+      "detail": "Chart: Kraken public market data"
+    },
+    {
+      "name": "mobile: selector touch target at least 28px",
+      "passed": true,
+      "detail": 39.59375
+    },
+    {
+      "name": "Kraken unsupportedSymbol rejected",
+      "passed": true,
+      "detail": "Kraken adapter supports only curated symbols: BTCUSD, ETHUSD, SOLUSD, ADAUSD, XRPUSD, LTCUSD, DOTUSD, LINKUSD."
+    },
+    {
+      "name": "Kraken unsupportedInterval rejected",
+      "passed": true,
+      "detail": "Kraken does not offer calendar-month candles; choose 1wk or shorter."
+    },
+    {
+      "name": "no browser refresh during provider switching",
+      "passed": true,
+      "detail": {
+        "token": "phase5-final-switching-1796031147332",
+        "snapshots": [
+          "phase5-final-switching-1796031147332",
+          "phase5-final-switching-1796031147332",
+          "phase5-final-switching-1796031147332"
+        ]
+      }
+    },
+    {
+      "name": "Deriv initial stream live with frames",
+      "passed": true,
+      "detail": {
+        "active": true,
+        "frames": 1
+      }
+    },
+    {
+      "name": "Kraken stream live after switch",
+      "passed": true,
+      "detail": {
+        "supported": true,
+        "mechanism": "public_websocket",
+        "endpoint": "wss://ws.kraken.com/v2",
+        "channel": "trade",
+        "message_type": "trade",
+        "subscribe_required": true,
+        "authentication_required": false,
+        "enabled_in_charts": true,
+        "intervals": [
+          "1m",
+          "5m",
+          "15m",
+          "30m",
+          "1h",
+          "4h",
+          "1d"
+        ],
+        "stale_after_seconds": 30,
+        "active": true,
+        "status": "live",
+        "connections": 1,
+        "last_success_at": "2026-11-30T09:32:36.686334Z",
+        "last_error": "Provider network error.",
+        "documentation": "https://docs.kraken.com/api/docs/websocket-v2/trade",
+        "note": "Validated public trades update the chart's current candle only. Indicators continue to use completed historical candles."
+      }
+    },
+    {
+      "name": "Deriv closed when Kraken opened",
+      "passed": true,
+      "detail": {
+        "active": false,
+        "status": "inactive",
+        "connections": 0,
+        "last_tick_at": "2026-11-30T09:32:33.007316Z",
+        "last_symbol": "R_50",
+        "last_quote": 76.6066,
+        "last_error": null,
+        "stale_after_seconds": 30
+      }
+    },
+    {
+      "name": "only one live connection after Kraken switch",
+      "passed": true,
+      "detail": {
+        "kraken": 1,
+        "deriv": 0
+      }
+    },
+    {
+      "name": "Kraken genuine frame observed",
+      "passed": true,
+      "detail": {
+        "frames": 1
+      }
+    },
+    {
+      "name": "no Deriv frames after switching to Kraken",
+      "passed": true,
+      "detail": {
+        "frames": 0
+      }
+    },
+    {
+      "name": "Kraken socket URL carries explicit provider",
+      "passed": true,
+      "detail": [
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m"
+      ]
+    },
+    {
+      "name": "Deriv default socket URL has no provider override",
+      "passed": true,
+      "detail": [
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken",
+        "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m"
+      ]
+    },
+    {
+      "name": "Deriv resumed after switch back",
+      "passed": true,
+      "detail": {
+        "active": true,
+        "status": "live",
+        "connections": 1,
+        "last_tick_at": "2026-11-30T09:32:40.511201Z",
+        "last_symbol": "R_50",
+        "last_quote": 76.6006,
+        "last_error": null,
+        "stale_after_seconds": 30
+      }
+    },
+    {
+      "name": "Kraken closed when Deriv resumed",
+      "passed": true,
+      "detail": {
+        "supported": true,
+        "mechanism": "public_websocket",
+        "endpoint": "wss://ws.kraken.com/v2",
+        "channel": "trade",
+        "message_type": "trade",
+        "subscribe_required": true,
+        "authentication_required": false,
+        "enabled_in_charts": true,
+        "intervals": [
+          "1m",
+          "5m",
+          "15m",
+          "30m",
+          "1h",
+          "4h",
+          "1d"
+        ],
+        "stale_after_seconds": 30,
+        "active": false,
+        "status": "error",
+        "connections": 0,
+        "last_success_at": "2026-11-30T09:32:37.778678Z",
+        "last_error": "Provider network error.",
+        "documentation": "https://docs.kraken.com/api/docs/websocket-v2/trade",
+        "note": "Validated public trades update the chart's current candle only. Indicators continue to use completed historical candles."
+      }
+    },
+    {
+      "name": "only one live connection after Deriv switch back",
+      "passed": true,
+      "detail": {
+        "deriv": 1,
+        "kraken": 0
+      }
+    },
+    {
+      "name": "source label matches selected provider after each switch",
+      "passed": true,
+      "detail": {
+        "derivFirst": "Chart: Deriv public market data (live tick)",
+        "kraken": "Chart: Kraken public market data (live tick)",
+        "derivBack": "Chart: Deriv public market data (live tick)"
+      }
+    },
+    {
+      "name": "Deriv cleanup and resume",
+      "passed": true,
+      "detail": {
+        "inactive": {
+          "provider": "Deriv public market data",
+          "live": {
+            "active": false,
+            "status": "inactive",
+            "connections": 0,
+            "last_tick_at": "2026-11-30T09:32:50.496047Z",
+            "last_symbol": "R_50",
+            "last_quote": 76.607,
+            "last_error": null,
+            "stale_after_seconds": 30
+          }
+        },
+        "resumed": {
+          "provider": "Deriv public market data",
+          "live": {
+            "active": true,
+            "status": "live",
+            "connections": 1,
+            "last_tick_at": "2026-11-30T09:33:16.984423Z",
+            "last_symbol": "R_50",
+            "last_quote": 76.655,
+            "last_error": "Provider request timed out.",
+            "stale_after_seconds": 30
+          }
+        }
+      }
+    },
+    {
+      "name": "Kraken cleanup and resume",
+      "passed": true,
+      "detail": {
+        "inactive": {
+          "provider": "Kraken public market data",
+          "live": {
+            "supported": true,
+            "mechanism": "public_websocket",
+            "endpoint": "wss://ws.kraken.com/v2",
+            "channel": "trade",
+            "message_type": "trade",
+            "subscribe_required": true,
+            "authentication_required": false,
+            "enabled_in_charts": true,
+            "intervals": [
+              "1m",
+              "5m",
+              "15m",
+              "30m",
+              "1h",
+              "4h",
+              "1d"
+            ],
+            "stale_after_seconds": 30,
+            "active": false,
+            "status": "error",
+            "connections": 0,
+            "last_success_at": "2026-11-30T09:33:36.164810Z",
+            "last_error": "Provider network error.",
+            "documentation": "https://docs.kraken.com/api/docs/websocket-v2/trade",
+            "note": "Validated public trades update the chart's current candle only. Indicators continue to use completed historical candles."
+          }
+        },
+        "resumed": {
+          "provider": "Kraken public market data",
+          "live": {
+            "supported": true,
+            "mechanism": "public_websocket",
+            "endpoint": "wss://ws.kraken.com/v2",
+            "channel": "trade",
+            "message_type": "trade",
+            "subscribe_required": true,
+            "authentication_required": false,
+            "enabled_in_charts": true,
+            "intervals": [
+              "1m",
+              "5m",
+              "15m",
+              "30m",
+              "1h",
+              "4h",
+              "1d"
+            ],
+            "stale_after_seconds": 30,
+            "active": true,
+            "status": "live",
+            "connections": 1,
+            "last_success_at": "2026-11-30T09:33:37.784811Z",
+            "last_error": "Provider network error.",
+            "documentation": "https://docs.kraken.com/api/docs/websocket-v2/trade",
+            "note": "Validated public trades update the chart's current candle only. Indicators continue to use completed historical candles."
+          }
+        }
+      }
+    },
+    {
+      "name": "Kraken displayed price updates with live observations",
+      "passed": true,
+      "detail": {
+        "prices": [
+          "59,229.20",
+          "59,229.00",
+          "59,231.30",
+          "59,231.00"
+        ],
+        "updated": [
+          "Latest tick: 2026-11-30 09:33:37 UTC",
+          "Latest tick: 2026-11-30 09:33:39 UTC",
+          "Latest tick: 2026-11-30 09:33:40 UTC",
+          "Latest tick: 2026-11-30 09:33:42 UTC",
+          "Latest tick: 2026-11-30 09:33:46 UTC",
+          "Latest tick: 2026-11-30 09:33:48 UTC"
+        ]
+      }
+    },
+    {
+      "name": "no browser exceptions",
+      "passed": true,
+      "detail": []
+    },
+    {
+      "name": "no unfiltered console errors",
+      "passed": true,
+      "detail": []
+    }
+  ],
+  "consoleMessages": [],
+  "problems": [],
+  "webSocketEvents": [
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:15.724Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:17.605Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:20.568Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:21.807Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:24.720Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:26.064Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:31.134Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:32:33.018Z",
+      "url": "",
+      "provider": "Deriv public market data",
+      "symbol": "R50",
+      "quote": 76.6066,
+      "tradeId": null,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Deriv public market data\",\"symbol\":\"R50\",\"provider_symbol\":\"R_50\",\"interval\":\"1m\",\"epoch\":1796031150,\"quote\":76.6066,\"bid\":76.6016,\"ask\":76.6116,\"received_at\":\"2026-11-30T09:32:33.007316Z\",\"data_mode\":\"live_tick\"}"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:35.044Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:32:36.694Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59204.6,
+      "tradeId": 118640830,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031154,\"quote\":59204.6,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:32:36.686334Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640830}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:32:37.822Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59204.6,
+      "tradeId": 118640833,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031155,\"quote\":59204.6,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:32:37.778678Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640833}"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:39.148Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:32:40.404Z",
+      "url": "",
+      "provider": "Deriv public market data",
+      "symbol": "R50",
+      "quote": 76.6041,
+      "tradeId": null,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Deriv public market data\",\"symbol\":\"R50\",\"provider_symbol\":\"R_50\",\"interval\":\"1m\",\"epoch\":1796031156,\"quote\":76.6041,\"bid\":76.5991,\"ask\":76.6091,\"received_at\":\"2026-11-30T09:32:40.399072Z\",\"data_mode\":\"live_tick\"}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:32:40.512Z",
+      "url": "",
+      "provider": "Deriv public market data",
+      "symbol": "R50",
+      "quote": 76.6006,
+      "tradeId": null,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Deriv public market data\",\"symbol\":\"R50\",\"provider_symbol\":\"R_50\",\"interval\":\"1m\",\"epoch\":1796031158,\"quote\":76.6006,\"bid\":76.5956,\"ask\":76.6056,\"received_at\":\"2026-11-30T09:32:40.511201Z\",\"data_mode\":\"live_tick\"}"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:46.769Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:32:50.507Z",
+      "url": "",
+      "provider": "Deriv public market data",
+      "symbol": "R50",
+      "quote": 76.607,
+      "tradeId": null,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Deriv public market data\",\"symbol\":\"R50\",\"provider_symbol\":\"R_50\",\"interval\":\"1m\",\"epoch\":1796031166,\"quote\":76.607,\"bid\":76.602,\"ask\":76.612,\"received_at\":\"2026-11-30T09:32:50.496047Z\",\"data_mode\":\"live_tick\"}"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:32:50.690Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=R50&interval=1m"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:16.989Z",
+      "url": "",
+      "provider": "Deriv public market data",
+      "symbol": "R50",
+      "quote": 76.655,
+      "tradeId": null,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Deriv public market data\",\"symbol\":\"R50\",\"provider_symbol\":\"R_50\",\"interval\":\"1m\",\"epoch\":1796031194,\"quote\":76.655,\"bid\":76.65,\"ask\":76.66,\"received_at\":\"2026-11-30T09:33:16.984423Z\",\"data_mode\":\"live_tick\"}"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:33:21.272Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:36.265Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59223.1,
+      "tradeId": 118640921,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031209,\"quote\":59223.1,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:36.164810Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640921}"
+    },
+    {
+      "type": "created",
+      "at": "2026-11-30T09:33:36.458Z",
+      "url": "ws://127.0.0.1:8000/api/live/ticks?symbol=BTCUSD&interval=1m&provider=kraken"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:37.823Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59229.2,
+      "tradeId": 118640941,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031215,\"quote\":59229.2,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:37.784811Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640941}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:39.027Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59229.2,
+      "tradeId": 118640943,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031216,\"quote\":59229.2,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:39.011632Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640943}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:39.559Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59229.1,
+      "tradeId": 118640944,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031217,\"quote\":59229.1,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:39.557165Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640944}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:39.625Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59229,
+      "tradeId": 118640948,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031217,\"quote\":59229.0,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:39.598988Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640948}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:40.958Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59229,
+      "tradeId": 118640949,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031218,\"quote\":59229.0,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:40.947128Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640949}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:42.373Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59229,
+      "tradeId": 118640950,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031219,\"quote\":59229.0,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:42.357552Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640950}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:42.441Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59229,
+      "tradeId": 118640951,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031220,\"quote\":59229.0,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:42.437460Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640951}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:46.936Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59231.3,
+      "tradeId": 118640953,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031224,\"quote\":59231.3,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:46.904377Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640953}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:48.284Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59231,
+      "tradeId": 118640955,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031225,\"quote\":59231.0,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:48.207554Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640955}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:49.513Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59230.9,
+      "tradeId": 118640956,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031226,\"quote\":59230.9,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:49.507110Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640956}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:49.575Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59231,
+      "tradeId": 118640957,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031226,\"quote\":59231.0,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:49.509990Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640957}"
+    },
+    {
+      "type": "frame",
+      "at": "2026-11-30T09:33:50.439Z",
+      "url": "",
+      "provider": "Kraken public market data",
+      "symbol": "BTCUSD",
+      "quote": 59230.9,
+      "tradeId": 118640958,
+      "sample": "{\"type\":\"tick\",\"provider\":\"Kraken public market data\",\"symbol\":\"BTCUSD\",\"provider_symbol\":\"BTC/USD\",\"interval\":\"1m\",\"epoch\":1796031227,\"quote\":59230.9,\"bid\":null,\"ask\":null,\"received_at\":\"2026-11-30T09:33:50.431335Z\",\"data_mode\":\"live_tick\",\"trade_id\":118640958}"
+    }
+  ],
+  "apiResponses": [
+    {
+      "at": "2026-11-30T09:32:12.387Z",
+      "url": "http://127.0.0.1:8000/api/providers",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:13.378Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=AAPL&interval=1d&range=6mo",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:13.454Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=AAPL&interval=1d&range=6mo",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:14.722Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:15.587Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:17.102Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:17.554Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:18.791Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=AAPL&interval=1d&range=6mo",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:18.857Z",
+      "url": "http://127.0.0.1:8000/api/providers",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:19.225Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=AAPL&interval=1d&range=6mo",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:19.626Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:20.471Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:21.355Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:21.749Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:23.217Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=AAPL&interval=1d&range=6mo",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:23.252Z",
+      "url": "http://127.0.0.1:8000/api/providers",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:23.287Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=AAPL&interval=1d&range=6mo",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:23.804Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:24.626Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:25.505Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:26.013Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:27.165Z",
+      "url": "http://127.0.0.1:8000/api/providers",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:29.535Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=AAPL&interval=1d&range=6mo",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:29.596Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=AAPL&interval=1d&range=6mo",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:30.503Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:31.044Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:34.556Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:34.997Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:38.226Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:39.059Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:45.964Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:32:46.683Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=deriv&symbol=R50&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:33:20.585Z",
+      "url": "http://127.0.0.1:8000/api/market/data?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    },
+    {
+      "at": "2026-11-30T09:33:21.209Z",
+      "url": "http://127.0.0.1:8000/api/analysis?provider=kraken&symbol=BTCUSD&interval=1m&range=1d",
+      "status": 200
+    }
+  ],
+  "filteredConsoleMessages": [],
+  "completedAt": "2026-11-30T09:33:51.514Z",
+  "summary": {
+    "checksTotal": 54,
+    "checksPassed": 54,
+    "checksFailed": [],
+    "screenshots": 10,
+    "fatal": null
+  }
+}

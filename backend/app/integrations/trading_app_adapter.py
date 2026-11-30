@@ -8,7 +8,7 @@ order, position, or funds-transfer methods, and no credentials are read here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import pandas as pd
 
@@ -25,9 +25,13 @@ class AdapterSnapshot:
     source: str  # "live" or "demo"
     frame: pd.DataFrame
     note: str
+    provider: str = "Yahoo Finance"
     provider_status: str = "ok"
     provider_error: str | None = None
     latest_candle_complete: bool | None = None
+    fetched_at: Any | None = None
+    data_mode: str = "historical_snapshot"
+    connection_type: str = "public_https"
 
 
 class ReadOnlyMarketDataAdapter(Protocol):
@@ -59,7 +63,7 @@ class DemoMarketDataAdapter:
         data: MarketData = get_ohlcv(symbol, interval, range_, allow_demo=True)
         if data.source == "live":
             note = (
-                "Read from Yahoo Finance public chart data; values may be delayed. "
+                f"Read from {data.provider}; values may be delayed. "
                 "The newest candle may still be in progress."
             )
         else:
@@ -74,6 +78,7 @@ class DemoMarketDataAdapter:
             source=data.source,
             frame=data.frame,
             note=note,
+            provider=data.provider,
             provider_status=data.provider_status,
             provider_error=data.provider_error,
             latest_candle_complete=(
@@ -81,12 +86,15 @@ class DemoMarketDataAdapter:
                 if data.completeness_known
                 else None
             ),
+            fetched_at=data.fetched_at,
+            data_mode=data.data_mode,
+            connection_type=data.connection_type,
         )
 
     def describe_capabilities(self) -> list[str]:
         return [
             "read OHLCV candles",
-            "label data source as live or demo",
+            "label data source and provider as live or demo",
             "use the offline demo fallback",
             "no account access",
             "no order placement",

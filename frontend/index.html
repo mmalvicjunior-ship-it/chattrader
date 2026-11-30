@@ -1,355 +1,826 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Python Chart Analysis Bot</title>
+    <title>Chattrader — Market Analysis Workspace</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%234f46e5'/%3E%3Ctext x='32' y='43' font-family='Segoe UI,sans-serif' font-size='34' font-weight='700' text-anchor='middle' fill='white'%3EC%3C/text%3E%3C/svg%3E" />
     <link rel="stylesheet" href="./src/styles/main.css" />
   </head>
   <body>
-    <header class="site-header">
-      <div>
-        <h1>Python Chart Analysis Bot</h1>
-        <p class="subtitle">Educational chart analysis &amp; virtual paper trading</p>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">C</span>
+          <span class="brand-copy">
+            <strong>Chattrader</strong>
+            <small>Market intelligence</small>
+          </span>
+        </div>
+
+        <nav class="sidebar-nav" aria-label="Primary navigation">
+          <button type="button" class="nav-item is-active" data-view-target="overview">
+            <span class="nav-icon" aria-hidden="true">◫</span><span>Overview</span>
+          </button>
+          <button type="button" class="nav-item" data-view-target="markets">
+            <span class="nav-icon" aria-hidden="true">⌁</span><span>Markets</span>
+          </button>
+          <button type="button" class="nav-item" data-view-target="charts">
+            <span class="nav-icon" aria-hidden="true">▤</span><span>Charts</span>
+          </button>
+          <button type="button" class="nav-item" data-view-target="analysis">
+            <span class="nav-icon" aria-hidden="true">◎</span><span>Market Analysis</span>
+          </button>
+          <button type="button" class="nav-item" data-view-target="workspace">
+            <span class="nav-icon" aria-hidden="true">◈</span><span>Trading Workspace</span>
+          </button>
+          <button type="button" class="nav-item" data-view-target="connections">
+            <span class="nav-icon" aria-hidden="true">◇</span><span>Connections</span>
+            <span class="nav-count" aria-label="0 connected platforms">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view-target="paper">
+            <span class="nav-icon" aria-hidden="true">▧</span><span>Paper Trading</span>
+          </button>
+          <button type="button" class="nav-item" data-view-target="settings">
+            <span class="nav-icon" aria-hidden="true">⚙</span><span>Settings</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-note">
+          <span class="note-dot" aria-hidden="true"></span>
+          <p><strong>Educational workspace</strong><br />No live trading or broker connection.</p>
+        </div>
+      </aside>
+
+      <div class="app-main">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">Workspace</p>
+            <h1 id="page-title">Overview</h1>
+            <p id="page-subtitle" class="subtitle">A clear view of the market you are studying.</p>
+          </div>
+          <div class="header-actions">
+            <span id="backend-status" class="status-badge status-pending">Checking backend…</span>
+            <button id="theme-toggle" type="button" class="button button-ghost">Use dark theme</button>
+          </div>
+        </header>
+
+        <main class="content">
+          <section class="view" id="view-overview" data-view="overview">
+            <div class="view-heading">
+              <div>
+                <p class="eyebrow">Daily briefing</p>
+                <h2>Market overview</h2>
+              </div>
+              <button type="button" class="button button-ghost" data-view-target="markets">Adjust market</button>
+            </div>
+
+            <div class="overview-hero">
+              <article class="panel hero-card">
+                <span class="hero-label">Selected market</span>
+                <h3 id="overview-headline">Waiting for market data…</h3>
+                <p id="overview-description" class="muted">Choose a symbol, timeframe, and history window to build the briefing.</p>
+                <div class="hero-actions">
+                  <button type="button" class="button" data-view-target="workspace">Open trading workspace</button>
+                  <button type="button" class="button button-ghost" data-view-target="analysis">View analysis</button>
+                </div>
+              </article>
+
+              <article class="panel watchlist-panel">
+                <div class="panel-heading">
+                  <div>
+                    <h3>Watchlist</h3>
+                    <p class="muted fine-print">Quick-load a symbol into the selected chart.</p>
+                  </div>
+                  <span class="mini-badge">Local</span>
+                </div>
+                <div class="watchlist">
+                  <button type="button" class="watch-item is-selected" data-watch-symbol="AAPL">
+                    <span class="watch-ticker">AAPL</span><span class="watch-meta">Apple Inc.</span>
+                  </button>
+                  <button type="button" class="watch-item" data-watch-symbol="MSFT">
+                    <span class="watch-ticker">MSFT</span><span class="watch-meta">Microsoft Corp.</span>
+                  </button>
+                  <button type="button" class="watch-item" data-watch-symbol="NVDA">
+                    <span class="watch-ticker">NVDA</span><span class="watch-meta">NVIDIA Corp.</span>
+                  </button>
+                  <button type="button" class="watch-item" data-watch-symbol="TSLA">
+                    <span class="watch-ticker">TSLA</span><span class="watch-meta">Tesla Inc.</span>
+                  </button>
+                </div>
+              </article>
+            </div>
+
+            <div class="metric-grid">
+              <article class="panel stat-card">
+                <span class="stat-label">Latest close</span>
+                <strong id="overview-price">—</strong>
+                <small id="overview-source">Data source pending</small>
+              </article>
+              <article class="panel stat-card">
+                <span class="stat-label">History window</span>
+                <strong id="overview-market-candles">—</strong>
+                <small id="overview-updated">Not loaded yet</small>
+              </article>
+              <article class="panel stat-card">
+                <span class="stat-label">Trend</span>
+                <strong id="overview-trend">—</strong>
+                <small>Rule-based observation</small>
+              </article>
+              <article class="panel stat-card">
+                <span class="stat-label">Patterns</span>
+                <strong id="overview-patterns">—</strong>
+                <small>Candlestick shapes found</small>
+              </article>
+              <article class="panel stat-card">
+                <span class="stat-label">Volatility</span>
+                <strong id="overview-volatility">—</strong>
+                <small>Selected timeframe</small>
+              </article>
+            </div>
+
+            <div id="overview-chart-slot" class="chart-slot">
+              <section class="panel chart-panel" id="chart-section" aria-labelledby="chart-heading">
+                <div class="panel-heading">
+                  <div>
+                    <h2 id="chart-heading">Price chart</h2>
+                    <p class="muted fine-print">Candlesticks, moving averages, and optional pattern markers.</p>
+                  </div>
+                  <span class="mini-badge">Interactive</span>
+                </div>
+                <fieldset class="toggle-row">
+                  <legend>Overlays &amp; indicator panels</legend>
+                  <label><input id="toggle-sma-short" type="checkbox" checked /> Short SMA</label>
+                  <label><input id="toggle-sma-long" type="checkbox" checked /> Long SMA</label>
+                  <label><input id="toggle-ema" type="checkbox" /> EMA</label>
+                  <label><input id="toggle-rsi" type="checkbox" checked /> RSI</label>
+                  <label><input id="toggle-macd" type="checkbox" checked /> MACD</label>
+                  <label><input id="toggle-volume-panel" type="checkbox" /> Volume panel</label>
+                  <label><input id="toggle-atr-panel" type="checkbox" /> ATR panel</label>
+                  <label><input id="toggle-pattern-markers" type="checkbox" /> Pattern markers</label>
+                </fieldset>
+                <div id="live-status" class="live-status" data-state="historical" role="status" aria-live="polite">
+                  <span id="live-status-badge" class="status-badge status-pending">Historical</span>
+                  <div class="live-status-copy">
+                    <strong>Market data status</strong>
+                    <span id="live-status-source">Data source pending</span>
+                    <span id="live-status-updated">Latest update: —</span>
+                    <span id="live-status-detail">Indicators and reports use completed historical candles only.</span>
+                  </div>
+                </div>
+                <p id="chart-error" class="error-text" role="alert"></p>
+                <div id="price-chart" class="chart chart-price"></div>
+                <div id="rsi-panel" class="indicator-block">
+                  <h3>RSI (relative strength index)</h3>
+                  <div id="rsi-chart" class="chart chart-indicator"></div>
+                </div>
+                <div id="macd-panel" class="indicator-block">
+                  <h3>MACD (moving average convergence divergence)</h3>
+                  <div id="macd-chart" class="chart chart-indicator"></div>
+                </div>
+                <div id="volume-panel" class="indicator-block" hidden>
+                  <h3>Volume with its moving average</h3>
+                  <div id="volume-chart" class="chart chart-indicator"></div>
+                </div>
+                <div id="atr-panel" class="indicator-block" hidden>
+                  <h3>ATR (average true range)</h3>
+                  <div id="atr-chart" class="chart chart-indicator"></div>
+                </div>
+              </section>
+            </div>
+
+            <div class="overview-grid">
+              <article class="panel">
+                <div class="panel-heading">
+                  <h3>Analysis summary</h3>
+                  <button type="button" class="text-link" data-view-target="analysis">Open full analysis →</button>
+                </div>
+                <div class="summary-list">
+                  <div><span>Trend reading</span><strong id="overview-trend-detail">—</strong></div>
+                  <div><span>Volume reading</span><strong id="overview-volume-detail">—</strong></div>
+                  <div><span>Data quality</span><strong id="overview-quality-detail">—</strong></div>
+                </div>
+              </article>
+
+              <article class="panel recent-panel">
+                <div class="panel-heading">
+                  <h3>Recent activity</h3>
+                  <span class="mini-badge">This session</span>
+                </div>
+                <ul id="overview-recent" class="plain-list">
+                  <li class="muted">No activity yet.</li>
+                </ul>
+              </article>
+            </div>
+          </section>
+
+          <section class="view" id="view-markets" data-view="markets" hidden>
+            <div class="view-heading">
+              <div>
+                <p class="eyebrow">Data controls</p>
+                <h2>Markets</h2>
+              </div>
+              <button type="button" class="button button-ghost" data-view-target="charts">Open chart</button>
+            </div>
+
+            <section class="panel" aria-labelledby="connection-heading">
+              <div class="panel-heading">
+                <div>
+                  <h2 id="connection-heading">Market selection</h2>
+                  <p class="muted fine-print">Choose the provider, symbol, timeframe, and history used across analysis. Deriv is the default; Kraken supports curated crypto pairs.</p>
+                </div>
+                <span id="data-status" class="status-badge status-pending">Idle</span>
+              </div>
+              <div class="control-row">
+                <label>Provider
+                  <select id="provider-select">
+                    <option value="deriv" selected>Deriv public market data</option>
+                    <option value="kraken">Kraken public market data</option>
+                  </select>
+                </label>
+                <label>Symbol
+                  <input id="symbol-input" type="text" value="AAPL" maxlength="20" autocomplete="off" />
+                </label>
+                <label>Timeframe
+                  <select id="interval-select">
+                    <option value="1m">1 minute</option>
+                    <option value="5m">5 minutes</option>
+                    <option value="15m">15 minutes</option>
+                    <option value="30m">30 minutes</option>
+                    <option value="1h">1 hour</option>
+                    <option value="4h">4 hours</option>
+                    <option value="1d" selected>1 day</option>
+                    <option value="1wk">1 week</option>
+                    <option value="1mo">1 month</option>
+                  </select>
+                </label>
+                <label>History
+                  <select id="range-select">
+                    <option value="1d">1 day</option>
+                    <option value="5d">5 days</option>
+                    <option value="1mo">1 month</option>
+                    <option value="3mo">3 months</option>
+                    <option value="6mo" selected>6 months</option>
+                    <option value="1y">1 year</option>
+                    <option value="2y">2 years</option>
+                    <option value="5y">5 years</option>
+                  </select>
+                </label>
+                <button id="load-button" type="button" class="button">Load chart</button>
+              </div>
+              <p id="data-note" class="muted">Waiting for historical data…</p>
+              <div class="source-strip">
+                <div id="data-source" class="status-badge source-badge source-unavailable">Data source: unknown</div>
+                <p id="data-source-detail" class="muted fine-print"></p>
+                <p id="connection-detail" class="muted">Checking backend…</p>
+              </div>
+            </section>
+
+            <div class="info-grid">
+              <article class="panel info-card">
+                <span class="info-icon" aria-hidden="true">⌁</span>
+                <h3>Live when available</h3>
+                <p class="muted">Public market data is used when the provider responds. Delays and provider limits still apply.</p>
+              </article>
+              <article class="panel info-card">
+                <span class="info-icon" aria-hidden="true">◇</span>
+                <h3>Labelled demo fallback</h3>
+                <p class="muted">If public data is unavailable, any simulated candles are clearly labelled and never presented as real prices.</p>
+              </article>
+              <article class="panel info-card">
+                <span class="info-icon" aria-hidden="true">◈</span>
+                <h3>Analysis is explanatory</h3>
+                <p class="muted">Indicators and patterns describe past OHLC geometry. They are not predictions or trade instructions.</p>
+              </article>
+            </div>
+          </section>
+
+          <section class="view" id="view-charts" data-view="charts" hidden>
+            <div class="view-heading">
+              <div>
+                <p class="eyebrow">Visual analysis</p>
+                <h2>Charts</h2>
+              </div>
+              <button type="button" class="button button-ghost" data-view-target="markets">Change market</button>
+            </div>
+            <div id="charts-chart-slot" class="chart-slot"></div>
+          </section>
+
+          <section class="view" id="view-analysis" data-view="analysis" hidden>
+            <div class="view-heading">
+              <div>
+                <p class="eyebrow">Evidence and explanations</p>
+                <h2>Market Analysis</h2>
+              </div>
+              <button type="button" class="button button-ghost" data-view-target="workspace">Plan in workspace</button>
+            </div>
+
+            <section class="analysis-grid" aria-label="Analysis results">
+              <article class="panel">
+                <h2>Trend observation</h2>
+                <p id="trend-direction" class="trend-direction">—</p>
+                <p id="trend-detail" class="muted">Loading…</p>
+              </article>
+              <article class="panel">
+                <h2>Potential levels</h2>
+                <ul id="levels-list" class="plain-list">
+                  <li class="muted">Loading…</li>
+                </ul>
+                <p class="fine-print">Past swing points are observations, not guaranteed barriers.</p>
+              </article>
+              <article class="panel">
+                <h2>Volume observation</h2>
+                <p id="volume-observation" class="trend-direction trend-direction-small">—</p>
+                <ul id="volume-metrics" class="plain-list">
+                  <li class="muted">Loading…</li>
+                </ul>
+                <p id="volume-detail" class="muted">Loading…</p>
+                <details class="method-details">
+                  <summary>How volume is measured</summary>
+                  <p id="volume-method" class="fine-print">Loading…</p>
+                </details>
+              </article>
+              <article class="panel">
+                <h2>Volatility observation</h2>
+                <p id="volatility-classification" class="trend-direction trend-direction-small">—</p>
+                <ul id="volatility-metrics" class="plain-list">
+                  <li class="muted">Loading…</li>
+                </ul>
+                <p id="volatility-detail" class="muted">Loading…</p>
+                <details class="method-details">
+                  <summary>How volatility is measured</summary>
+                  <p id="volatility-method" class="fine-print">Loading…</p>
+                </details>
+              </article>
+            </section>
+
+            <section class="panel" aria-labelledby="patterns-heading">
+              <div class="panel-heading">
+                <div>
+                  <h2 id="patterns-heading">Candlestick patterns</h2>
+                  <p class="muted fine-print">Shapes describe past OHLC geometry only.</p>
+                </div>
+                <span id="pattern-count" class="status-badge status-pending">Loading…</span>
+              </div>
+              <div id="pattern-cards" class="pattern-grid">
+                <p class="muted">Loading…</p>
+              </div>
+              <details class="method-details">
+                <summary>Detection rules</summary>
+                <p id="pattern-method" class="fine-print">Loading…</p>
+              </details>
+              <p class="fine-print">Shapes do not guarantee future price movements.</p>
+            </section>
+
+            <section class="panel" aria-labelledby="synthesis-heading">
+              <div class="panel-heading">
+                <h2 id="synthesis-heading">Combined observations</h2>
+                <span class="mini-badge">Rule-based</span>
+              </div>
+              <div class="synthesis-grid">
+                <article class="explanation-card">
+                  <h3>Observations</h3>
+                  <p id="synthesis-observations">Loading…</p>
+                </article>
+                <article class="explanation-card">
+                  <h3>Bullish-leaning evidence</h3>
+                  <p id="synthesis-bullish">Loading…</p>
+                </article>
+                <article class="explanation-card">
+                  <h3>Bearish-leaning evidence</h3>
+                  <p id="synthesis-bearish">Loading…</p>
+                </article>
+                <article class="explanation-card">
+                  <h3>Conflicting signals</h3>
+                  <p id="synthesis-conflicting">Loading…</p>
+                </article>
+                <article class="explanation-card explanation-summary">
+                  <h3>Data quality</h3>
+                  <p id="synthesis-data-quality">Loading…</p>
+                </article>
+              </div>
+            </section>
+
+            <section class="panel" aria-labelledby="explanations-heading">
+              <h2 id="explanations-heading">Plain-language explanations</h2>
+              <div id="explanation-cards" class="explanation-grid"></div>
+            </section>
+
+            <section class="panel chat-panel" aria-labelledby="chat-heading">
+              <div class="panel-heading">
+                <div>
+                  <h2 id="chat-heading">Educational chart assistant</h2>
+                  <p class="muted fine-print">Rule-based, local answers. Never places trades.</p>
+                </div>
+                <span id="chat-status" class="status-badge status-pending">Ready</span>
+              </div>
+              <div id="chat-messages" class="chat-messages" role="log" aria-live="polite">
+                <article class="chat-message chat-assistant">
+                  <strong class="chat-author">Assistant</strong>
+                  <p class="chat-text">Ask me about the trend, an indicator, a candlestick pattern, or several timeframes. I use the existing analysis rules and label live or demo data.</p>
+                </article>
+              </div>
+              <form id="chat-form" class="chat-form">
+                <label for="chat-input">Ask a chart question</label>
+                <div class="chat-input-row">
+                  <input id="chat-input" type="text" maxlength="1000" autocomplete="off" placeholder="e.g. What is the trend for AAPL?" />
+                  <button id="chat-send" type="submit" class="button">Ask</button>
+                </div>
+              </form>
+              <div class="chat-suggestions" aria-label="Suggested questions">
+                <button type="button" class="button button-ghost chat-suggestion" data-chat-question="What is the trend for AAPL?">Trend question</button>
+                <button type="button" class="button button-ghost chat-suggestion" data-chat-question="Explain RSI on the 1h chart">RSI explanation</button>
+                <button type="button" class="button button-ghost chat-suggestion" data-chat-question="Show candlestick patterns for MSFT">Patterns question</button>
+                <button type="button" class="button button-ghost chat-suggestion" data-chat-question="Compare timeframes for AAPL">Multi-timeframe</button>
+              </div>
+              <p id="chat-feedback" class="muted fine-print" role="status"></p>
+              <p class="fine-print">Conversation history stays in this browser session and backend memory only; it is not written to disk.</p>
+            </section>
+          </section>
+
+          <section class="view" id="view-workspace" data-view="workspace" hidden>
+            <div class="view-heading">
+              <div>
+                <p class="eyebrow">Preparation only</p>
+                <h2>Trading Workspace</h2>
+              </div>
+              <button type="button" class="button button-ghost" data-view-target="charts">Full-screen chart</button>
+            </div>
+
+            <div class="workspace-layout">
+              <article class="panel workspace-panel">
+                <div class="panel-heading">
+                  <div>
+                    <h3>Trade setup</h3>
+                    <p class="muted fine-print">Review the plan. No order is placed from this page.</p>
+                  </div>
+                  <span class="mini-badge mini-badge-warning">Demo only</span>
+                </div>
+
+                <div class="workspace-context">
+                  <div><span>Selected market</span><strong id="workspace-symbol">AAPL</strong></div>
+                  <div><span>Chart timeframe</span><strong id="workspace-interval">1 day</strong></div>
+                  <button type="button" class="text-link" data-view-target="markets">Change →</button>
+                </div>
+
+                <div class="workspace-fields">
+                  <label>Strategy selection
+                    <select id="workspace-strategy">
+                      <option value="manual">Manual review (no automation)</option>
+                      <option value="checklist">Indicator checklist (planned)</option>
+                    </select>
+                  </label>
+                  <label>Risk configuration
+                    <select id="workspace-risk">
+                      <option value="demo-guardrails">Demo guardrails (planned)</option>
+                      <option value="fixed-fraction">Fixed fraction (planned)</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div class="demo-notice">
+                  <span class="notice-icon" aria-hidden="true">i</span>
+                  <div>
+                    <strong>Future demo-only action</strong>
+                    <p>Start Trade is intentionally inactive until a working, approved demo integration exists. It will never place a real order or simulate a successful execution here.</p>
+                  </div>
+                </div>
+
+                <button id="workspace-start" type="button" class="button workspace-start" disabled>
+                  Start Trade · Demo integration pending
+                </button>
+                <p id="workspace-feedback" class="muted fine-print" role="status">No broker connection. Virtual paper trading is available separately.</p>
+              </article>
+
+              <div id="workspace-chart-slot" class="chart-slot workspace-chart-slot"></div>
+            </div>
+          </section>
+
+          <section class="view" id="view-connections" data-view="connections" hidden>
+            <div class="view-heading">
+              <div>
+                <p class="eyebrow">External platform directory</p>
+                <h2>Connections</h2>
+              </div>
+              <span class="mini-badge">Research hub</span>
+            </div>
+
+            <article class="panel directory-intro">
+              <div class="directory-intro-main">
+                <span class="info-icon" aria-hidden="true">◇</span>
+                <div>
+                  <h3>External Trading Platform Hub</h3>
+                  <p class="muted">
+                    Discover external financial market platforms and review the one implemented read-only market-data integration.
+                    Statuses describe research readiness; a connection is shown as verified only after a real public request succeeds.
+                  </p>
+                </div>
+              </div>
+              <div class="directory-intro-side">
+                <strong id="platform-supported-count">2 live Chattrader integrations implemented: Deriv public market data and Kraken public market data (read-only).</strong>
+                <p class="fine-print">Public data, demos and read-only research only.</p>
+              </div>
+            </article>
+
+            <article class="panel platform-controls" aria-label="Platform directory filters">
+              <div class="platform-search-row">
+                <label class="platform-search-field" for="platform-search">
+                  <span>Search platforms</span>
+                  <input id="platform-search" type="search" placeholder="Search name, market or status" autocomplete="off" />
+                </label>
+                <label class="platform-select-field" for="platform-status-filter">
+                  <span>Integration status</span>
+                  <select id="platform-status-filter">
+                    <option value="All statuses">All statuses</option>
+                    <option value="Supported">Supported</option>
+                    <option value="Demo available">Demo available</option>
+                    <option value="Planned">Planned</option>
+                    <option value="Research required">Research required</option>
+                    <option value="Not supported">Not supported</option>
+                  </select>
+                </label>
+                <label class="platform-select-field" for="platform-demo-filter">
+                  <span>Demo environment</span>
+                  <select id="platform-demo-filter">
+                    <option value="all">Any</option>
+                    <option value="yes">Demo available</option>
+                    <option value="no">No demo</option>
+                  </select>
+                </label>
+                <label class="platform-select-field" for="platform-sort">
+                  <span>Sort by</span>
+                  <select id="platform-sort">
+                    <option value="name">Name A–Z</option>
+                    <option value="readiness">Integration readiness</option>
+                  </select>
+                </label>
+              </div>
+              <div class="filter-row" aria-label="Filter by market category">
+                <span class="filter-label">Markets</span>
+                <button type="button" class="filter-chip is-active" data-market-filter="all">All markets</button>
+                <button type="button" class="filter-chip" data-market-filter="Forex">Forex</button>
+                <button type="button" class="filter-chip" data-market-filter="Stocks">Stocks</button>
+                <button type="button" class="filter-chip" data-market-filter="Indices">Indices</button>
+                <button type="button" class="filter-chip" data-market-filter="Commodities">Commodities</button>
+                <button type="button" class="filter-chip" data-market-filter="Crypto">Crypto</button>
+              </div>
+            </article>
+
+            <div class="directory-meta">
+              <span id="platform-result-count">7 of 7 platforms</span>
+              <span>Official documentation is linked on every card. No Chattrader connection is active.</span>
+            </div>
+
+            <div id="platform-grid" class="platform-grid"></div>
+
+            <article id="platform-empty" class="panel empty-state platform-empty" hidden>
+              <div class="empty-illustration" aria-hidden="true">
+                <span class="empty-ring"></span>
+                <span class="empty-node empty-node-one"></span>
+                <span class="empty-node empty-node-two"></span>
+                <span class="empty-link"></span>
+              </div>
+              <h3>No matching platforms</h3>
+              <p class="muted">Try a different search term, market category, status, or demo filter.</p>
+              <div class="empty-actions">
+                <button id="platform-empty-reset" type="button" class="button">Reset filters</button>
+              </div>
+            </article>
+
+            <article class="panel directory-safety">
+              <div class="directory-intro-main">
+                <span class="info-icon" aria-hidden="true">✓</span>
+                <div>
+                  <h3>Discovery and education only</h3>
+                  <p class="muted">
+                    This hub never requests brokerage passwords, API secrets, private keys or financial account credentials.
+                    Live accounts, real-money trading and automated real orders remain outside Chattrader.
+                  </p>
+                </div>
+              </div>
+              <div class="directory-safety-links">
+                <button type="button" class="button button-ghost" data-view-target="workspace">View workspace</button>
+                <button type="button" class="button button-ghost" data-view-target="paper">Open paper trading</button>
+              </div>
+            </article>
+          </section>
+
+          <section class="view" id="view-paper" data-view="paper" hidden>
+            <div class="view-heading">
+              <div>
+                <p class="eyebrow">Virtual funds only</p>
+                <h2>Paper Trading</h2>
+              </div>
+              <span class="mini-badge mini-badge-warning">Separate from workspace</span>
+            </div>
+
+            <section class="panel bot-panel" aria-labelledby="bot-heading">
+              <div class="panel-heading">
+                <div>
+                  <h2 id="bot-heading">Automated paper trading (robot mode)</h2>
+                  <p class="muted fine-print">Educational simulation with virtual money only.</p>
+                </div>
+                <span id="bot-status" class="status-badge status-pending">Stopped</span>
+              </div>
+              <p class="muted fine-print">
+                Start Bot analyses the symbol and timeframe chosen in Markets, records explained simulated orders, and stops
+                new entries at the configured session loss limit. No broker connection or real order exists.
+              </p>
+
+              <div class="control-row bot-controls">
+                <button id="bot-start" type="button" class="button">Start Bot</button>
+                <button id="bot-stop" type="button" class="button button-ghost">Stop Bot</button>
+                <label for="bot-max-loss">Maximum session loss
+                  <select id="bot-max-loss">
+                    <option value="1.00">$1.00 virtual</option>
+                    <option value="1.25">$1.25 virtual</option>
+                    <option value="1.50" selected>$1.50 virtual</option>
+                  </select>
+                </label>
+                <label for="bot-stop-policy">At loss limit
+                  <select id="bot-stop-policy">
+                    <option value="close_positions" selected>Close bot positions</option>
+                    <option value="keep_positions">Keep positions open</option>
+                  </select>
+                </label>
+              </div>
+              <p id="bot-feedback" class="muted" role="status"></p>
+              <p id="bot-reason" class="error-text" role="status"></p>
+              <div class="source-strip">
+                <div id="bot-source" class="status-badge source-badge source-unavailable">Bot source: unavailable</div>
+                <p id="bot-source-detail" class="muted fine-print" role="status"></p>
+              </div>
+
+              <div class="bot-summary">
+                <div><span class="muted">Selected symbol</span><strong id="bot-symbol">—</strong></div>
+                <div><span class="muted">Timeframe</span><strong id="bot-interval">—</strong></div>
+                <div><span class="muted">Chart history</span><strong id="bot-range">—</strong></div>
+                <div><span class="muted">Data source</span><strong id="bot-source-label">—</strong></div>
+                <div><span class="muted">Provider status</span><strong id="bot-provider">—</strong></div>
+                <div><span class="muted">Newest candle</span><strong id="bot-candle-state">—</strong></div>
+                <div><span class="muted">Virtual cash</span><strong id="bot-balance">—</strong></div>
+                <div><span class="muted">Session starting equity</span><strong id="bot-session-start">—</strong></div>
+                <div><span class="muted">Bot-attributable P/L</span><strong id="bot-session-pnl">—</strong></div>
+                <div><span class="muted">Whole-account P/L</span><strong id="bot-account-pnl">—</strong></div>
+                <div><span class="muted">Open virtual positions</span><strong id="bot-open-positions">0</strong></div>
+                <div><span class="muted">Completed virtual trades</span><strong id="bot-completed-trades">0</strong></div>
+              </div>
+
+              <div class="tables-grid">
+                <div>
+                  <h3>Bot session exits</h3>
+                  <div id="bot-trades-table" class="table-wrap"></div>
+                </div>
+                <div>
+                  <h3>Account virtual positions</h3>
+                  <div id="bot-positions-table" class="table-wrap"></div>
+                </div>
+              </div>
+
+              <h3>Recent bot activity and explanations</h3>
+              <div id="bot-activity" class="bot-activity" role="log" aria-live="polite">
+                <p class="muted">The bot has not run yet.</p>
+              </div>
+
+              <details class="method-details">
+                <summary>Strategy rules and risk notes</summary>
+                <ul id="bot-risk-notes" class="plain-list"></ul>
+                <p class="fine-print">
+                  The deterministic long-only strategy uses the existing indicators, trend, volume,
+                  volatility, candle patterns, and evidence. It skips missing, stale, invalid, or
+                  conflicting data. Entry requires at least 7 of 9 documented checks, a 60-second
+                  cooldown, no overlapping position, and at most 4 entries per session. Simulated
+                  fills use the latest selected-chart close; fees and slippage are not modelled.
+                  The maximum session loss is not a guarantee: market gaps and simulation assumptions
+                  can change real outcomes. This strategy is not profitable-by-design or suitable
+                  for real-money trading.
+                </p>
+              </details>
+            </section>
+
+            <section class="panel" aria-labelledby="paper-heading">
+              <div class="panel-heading">
+                <div>
+                  <h2 id="paper-heading">Paper trading (virtual funds only)</h2>
+                  <p class="muted fine-print">Manual simulated orders, saved locally.</p>
+                </div>
+                <span id="account-source" class="status-badge status-pending">Last price: demo</span>
+              </div>
+              <div class="account-summary">
+                <div><span class="muted">Virtual cash</span><strong id="account-cash">—</strong></div>
+                <div><span class="muted">Total equity</span><strong id="account-equity">—</strong></div>
+                <div><span class="muted">Realized P/L</span><strong id="account-realized">—</strong></div>
+              </div>
+              <p class="muted fine-print">Virtual balances and trade history are saved locally and restored after a refresh.</p>
+
+              <form id="trade-form" class="control-row trade-form">
+                <label>Symbol
+                  <input id="trade-symbol" type="text" value="AAPL" maxlength="20" autocomplete="off" required />
+                </label>
+                <label>Side
+                  <select id="trade-side">
+                    <option value="buy">Buy (simulated)</option>
+                    <option value="sell">Sell (simulated)</option>
+                  </select>
+                </label>
+                <label>Quantity
+                  <input id="trade-quantity" type="number" min="0.0001" step="0.0001" value="1" required />
+                </label>
+                <label>Price (optional)
+                  <input id="trade-price" type="number" min="0.0001" step="0.0001" placeholder="Latest close" />
+                </label>
+                <button id="trade-submit" type="submit" class="button">Place simulated trade</button>
+                <button id="account-reset" type="button" class="button button-ghost">Reset account</button>
+              </form>
+              <p id="trade-feedback" class="muted" role="status"></p>
+
+              <div class="tables-grid">
+                <div>
+                  <h3>Virtual positions</h3>
+                  <div id="positions-table" class="table-wrap"></div>
+                </div>
+                <div>
+                  <h3>Trade history</h3>
+                  <div id="trades-table" class="table-wrap"></div>
+                </div>
+              </div>
+
+              <h3>Risk-management reminders</h3>
+              <ul id="risk-notes" class="plain-list"></ul>
+            </section>
+          </section>
+
+          <section class="view" id="view-settings" data-view="settings" hidden>
+            <div class="view-heading">
+              <div>
+                <p class="eyebrow">Preferences</p>
+                <h2>Settings</h2>
+              </div>
+              <span class="mini-badge">Saved locally</span>
+            </div>
+
+            <div class="settings-grid">
+              <article class="panel settings-card">
+                <div class="settings-icon" aria-hidden="true">◐</div>
+                <div>
+                  <h3>Appearance</h3>
+                  <p class="muted">Switch between the light analytics theme and the darker focus theme. Your choice is remembered in this browser.</p>
+                  <button id="settings-theme-toggle" type="button" class="button button-ghost">Switch appearance</button>
+                </div>
+              </article>
+
+              <article class="panel settings-card">
+                <div class="settings-icon" aria-hidden="true">▤</div>
+                <div>
+                  <h3>Chart overlays</h3>
+                  <p class="muted">Moving averages, RSI, MACD, volume, ATR, and pattern markers are controlled directly on the chart.</p>
+                  <button type="button" class="button button-ghost" data-view-target="charts">Open chart controls</button>
+                </div>
+              </article>
+
+              <article class="panel settings-card">
+                <div class="settings-icon" aria-hidden="true">◇</div>
+                <div>
+                  <h3>Data and execution</h3>
+                  <p class="muted">Public data is labelled by source. Broker connections are not enabled, and no live order can be placed.</p>
+                  <button type="button" class="button button-ghost" data-view-target="connections">View connections</button>
+                </div>
+              </article>
+
+              <article class="panel settings-card">
+                <div class="settings-icon" aria-hidden="true">▧</div>
+                <div>
+                  <h3>Paper trading</h3>
+                  <p class="muted">Virtual balances and the educational robot remain separate from the trading workspace.</p>
+                  <button type="button" class="button button-ghost" data-view-target="paper">Open paper trading</button>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <section class="panel disclaimer" aria-label="Educational disclaimer">
+            <strong>Educational use only.</strong> Indicators, candlestick shapes, volume, and
+            volatility describe past price behaviour. They are not guaranteed predictions, not
+            financial advice, and no real orders are placed. Volatility readings are specific to the
+            selected timeframe and are not directly comparable across timeframes. Demo data, when
+            shown, is explicitly labelled and is not real market data.
+          </section>
+        </main>
+
+        <button id="floating-start-trade" type="button" class="floating-trade-button" data-view-target="workspace" aria-label="Start Trade — open Trading Workspace. Demo integration pending.">
+          <span class="floating-trade-icon" aria-hidden="true">◈</span>
+          <span class="floating-trade-copy">
+            <strong>Start Trade</strong>
+            <small>Demo pending</small>
+          </span>
+        </button>
       </div>
-      <div class="header-actions">
-        <span id="backend-status" class="status-badge status-pending">Checking backend…</span>
-        <button id="theme-toggle" type="button" class="button button-ghost">Toggle theme</button>
-      </div>
-    </header>
+    </div>
 
-    <main>
-      <section class="panel" aria-labelledby="connection-heading">
-        <div class="panel-heading">
-          <h2 id="connection-heading">Market selection</h2>
-          <span id="data-status" class="status-badge status-pending">Idle</span>
-        </div>
-        <div class="control-row">
-          <label>Symbol
-            <input id="symbol-input" type="text" value="AAPL" maxlength="20" autocomplete="off" />
-          </label>
-          <label>Timeframe
-            <select id="interval-select">
-              <option value="1m">1 minute</option>
-              <option value="5m">5 minutes</option>
-              <option value="15m">15 minutes</option>
-              <option value="30m">30 minutes</option>
-              <option value="1h">1 hour</option>
-              <option value="4h">4 hours</option>
-              <option value="1d" selected>1 day</option>
-              <option value="1wk">1 week</option>
-              <option value="1mo">1 month</option>
-            </select>
-          </label>
-          <label>History
-            <select id="range-select">
-              <option value="1d">1 day</option>
-              <option value="5d">5 days</option>
-              <option value="1mo">1 month</option>
-              <option value="3mo">3 months</option>
-              <option value="6mo" selected>6 months</option>
-              <option value="1y">1 year</option>
-              <option value="2y">2 years</option>
-              <option value="5y">5 years</option>
-            </select>
-          </label>
-          <button id="load-button" type="button" class="button">Load chart</button>
-        </div>
-        <fieldset class="toggle-row">
-          <legend>Overlays &amp; indicator panels</legend>
-          <label><input id="toggle-sma-short" type="checkbox" checked /> Short SMA</label>
-          <label><input id="toggle-sma-long" type="checkbox" checked /> Long SMA</label>
-          <label><input id="toggle-ema" type="checkbox" /> EMA</label>
-          <label><input id="toggle-rsi" type="checkbox" checked /> RSI</label>
-          <label><input id="toggle-macd" type="checkbox" checked /> MACD</label>
-          <label><input id="toggle-volume-panel" type="checkbox" /> Volume panel</label>
-          <label><input id="toggle-atr-panel" type="checkbox" /> ATR panel</label>
-          <label><input id="toggle-pattern-markers" type="checkbox" /> Pattern markers</label>
-        </fieldset>
-        <p id="data-note" class="muted">Waiting for historical data…</p>
-        <div id="data-source" class="status-badge source-badge source-unavailable">Data source: unknown</div>
-        <p id="data-source-detail" class="muted fine-print"></p>
-        <p id="connection-detail" class="muted">Checking backend…</p>
-      </section>
-
-      <section class="panel" aria-labelledby="chart-heading">
-        <div class="panel-heading">
-          <h2 id="chart-heading">Price chart</h2>
-          <span class="muted">Candlesticks, moving averages, and optional pattern markers</span>
-        </div>
-        <p id="chart-error" class="error-text" role="alert"></p>
-        <div id="price-chart" class="chart chart-price"></div>
-        <div id="rsi-panel" class="indicator-block">
-          <h3>RSI (relative strength index)</h3>
-          <div id="rsi-chart" class="chart chart-indicator"></div>
-        </div>
-        <div id="macd-panel" class="indicator-block">
-          <h3>MACD (moving average convergence divergence)</h3>
-          <div id="macd-chart" class="chart chart-indicator"></div>
-        </div>
-        <div id="volume-panel" class="indicator-block" hidden>
-          <h3>Volume with its moving average</h3>
-          <div id="volume-chart" class="chart chart-indicator"></div>
-        </div>
-        <div id="atr-panel" class="indicator-block" hidden>
-          <h3>ATR (average true range)</h3>
-          <div id="atr-chart" class="chart chart-indicator"></div>
-        </div>
-      </section>
-
-      <section class="analysis-grid" aria-label="Analysis results">
-        <div class="panel">
-          <h2>Trend observation</h2>
-          <p id="trend-direction" class="trend-direction">—</p>
-          <p id="trend-detail" class="muted">Loading…</p>
-        </div>
-        <div class="panel">
-          <h2>Potential levels</h2>
-          <ul id="levels-list" class="plain-list">
-            <li class="muted">Loading…</li>
-          </ul>
-          <p class="fine-print">Past swing points are observations, not guaranteed barriers.</p>
-        </div>
-        <div class="panel">
-          <h2>Volume observation</h2>
-          <p id="volume-observation" class="trend-direction trend-direction-small">—</p>
-          <ul id="volume-metrics" class="plain-list">
-            <li class="muted">Loading…</li>
-          </ul>
-          <p id="volume-detail" class="muted">Loading…</p>
-          <details class="method-details">
-            <summary>How volume is measured</summary>
-            <p id="volume-method" class="fine-print">Loading…</p>
-          </details>
-        </div>
-        <div class="panel">
-          <h2>Volatility observation</h2>
-          <p id="volatility-classification" class="trend-direction trend-direction-small">—</p>
-          <ul id="volatility-metrics" class="plain-list">
-            <li class="muted">Loading…</li>
-          </ul>
-          <p id="volatility-detail" class="muted">Loading…</p>
-          <details class="method-details">
-            <summary>How volatility is measured</summary>
-            <p id="volatility-method" class="fine-print">Loading…</p>
-          </details>
-        </div>
-      </section>
-
-      <section class="panel" aria-labelledby="patterns-heading">
-        <div class="panel-heading">
-          <h2 id="patterns-heading">Candlestick patterns</h2>
-          <span id="pattern-count" class="status-badge status-pending">Loading…</span>
-        </div>
-        <div id="pattern-cards" class="pattern-grid">
-          <p class="muted">Loading…</p>
-        </div>
-        <details class="method-details">
-          <summary>Detection rules</summary>
-          <p id="pattern-method" class="fine-print">Loading…</p>
-        </details>
-        <p class="fine-print">Shapes describe past OHLC geometry only; they do not guarantee future price movements.</p>
-      </section>
-
-      <section class="panel" aria-labelledby="synthesis-heading">
-        <h2 id="synthesis-heading">Combined observations</h2>
-        <div class="synthesis-grid">
-          <article class="explanation-card">
-            <h3>Observations</h3>
-            <p id="synthesis-observations">Loading…</p>
-          </article>
-          <article class="explanation-card">
-            <h3>Bullish-leaning evidence</h3>
-            <p id="synthesis-bullish">Loading…</p>
-          </article>
-          <article class="explanation-card">
-            <h3>Bearish-leaning evidence</h3>
-            <p id="synthesis-bearish">Loading…</p>
-          </article>
-          <article class="explanation-card">
-            <h3>Conflicting signals</h3>
-            <p id="synthesis-conflicting">Loading…</p>
-          </article>
-          <article class="explanation-card explanation-summary">
-            <h3>Data quality</h3>
-            <p id="synthesis-data-quality">Loading…</p>
-          </article>
-        </div>
-      </section>
-
-      <section class="panel" aria-labelledby="explanations-heading">
-        <h2 id="explanations-heading">Plain-language explanations</h2>
-        <div id="explanation-cards" class="explanation-grid"></div>
-      </section>
-
-      <section class="panel chat-panel" aria-labelledby="chat-heading">
-        <div class="panel-heading">
-          <h2 id="chat-heading">Educational chart assistant</h2>
-          <span id="chat-status" class="status-badge status-pending">Ready</span>
-        </div>
-        <p class="muted fine-print">
-          Ask about the selected symbol and timeframe, an indicator, a candlestick shape, or a
-          multi-timeframe comparison. Answers are rule-based, local, and never place trades.
-        </p>
-        <div id="chat-messages" class="chat-messages" role="log" aria-live="polite">
-          <article class="chat-message chat-assistant">
-            <strong class="chat-author">Assistant</strong>
-            <p class="chat-text">Ask me about the trend, an indicator, a candlestick pattern, or several timeframes. I use the existing analysis rules and label live or demo data.</p>
-          </article>
-        </div>
-        <form id="chat-form" class="chat-form">
-          <label for="chat-input">Ask a chart question</label>
-          <div class="chat-input-row">
-            <input id="chat-input" type="text" maxlength="1000" autocomplete="off" placeholder="e.g. What is the trend for AAPL?" />
-            <button id="chat-send" type="submit" class="button">Ask</button>
-          </div>
-        </form>
-        <div class="chat-suggestions" aria-label="Suggested questions">
-          <button type="button" class="button button-ghost chat-suggestion" data-chat-question="What is the trend for AAPL?">Trend question</button>
-          <button type="button" class="button button-ghost chat-suggestion" data-chat-question="Explain RSI on the 1h chart">RSI explanation</button>
-          <button type="button" class="button button-ghost chat-suggestion" data-chat-question="Show candlestick patterns for MSFT">Patterns question</button>
-          <button type="button" class="button button-ghost chat-suggestion" data-chat-question="Compare timeframes for AAPL">Multi-timeframe</button>
-        </div>
-        <p id="chat-feedback" class="muted fine-print" role="status"></p>
-        <p class="fine-print">Conversation history stays in this browser session and backend memory only; it is not written to disk.</p>
-      </section>
-
-      <section class="panel bot-panel" aria-labelledby="bot-heading">
-        <div class="panel-heading">
-          <h2 id="bot-heading">Automated paper trading (robot mode)</h2>
-          <span id="bot-status" class="status-badge status-pending">Stopped</span>
-        </div>
-        <p class="muted fine-print">
-          Educational simulation with virtual money only. Start Bot analyses the symbol and
-          timeframe chosen in Market selection, records explained simulated orders, and stops
-          new entries at the configured session loss limit. No broker connection or real order exists.
-        </p>
-
-        <div class="control-row bot-controls">
-          <button id="bot-start" type="button" class="button">Start Bot</button>
-          <button id="bot-stop" type="button" class="button button-ghost">Stop Bot</button>
-          <label for="bot-max-loss">Maximum session loss
-            <select id="bot-max-loss">
-              <option value="1.00">$1.00 virtual</option>
-              <option value="1.25">$1.25 virtual</option>
-              <option value="1.50" selected>$1.50 virtual</option>
-            </select>
-          </label>
-          <label for="bot-stop-policy">At loss limit
-            <select id="bot-stop-policy">
-              <option value="close_positions" selected>Close bot positions</option>
-              <option value="keep_positions">Keep positions open</option>
-            </select>
-          </label>
-        </div>
-        <p id="bot-feedback" class="muted" role="status"></p>
-        <p id="bot-reason" class="error-text" role="status"></p>
-        <div id="bot-source" class="status-badge source-badge source-unavailable">Bot source: unavailable</div>
-        <p id="bot-source-detail" class="muted fine-print" role="status"></p>
-
-        <div class="bot-summary">
-          <div><span class="muted">Selected symbol</span><strong id="bot-symbol">—</strong></div>
-          <div><span class="muted">Timeframe</span><strong id="bot-interval">—</strong></div>
-          <div><span class="muted">Chart history</span><strong id="bot-range">—</strong></div>
-          <div><span class="muted">Data source</span><strong id="bot-source-label">—</strong></div>
-          <div><span class="muted">Provider status</span><strong id="bot-provider">—</strong></div>
-          <div><span class="muted">Newest candle</span><strong id="bot-candle-state">—</strong></div>
-          <div><span class="muted">Virtual cash</span><strong id="bot-balance">—</strong></div>
-          <div><span class="muted">Session starting equity</span><strong id="bot-session-start">—</strong></div>
-          <div><span class="muted">Bot-attributable P/L</span><strong id="bot-session-pnl">—</strong></div>
-          <div><span class="muted">Whole-account P/L</span><strong id="bot-account-pnl">—</strong></div>
-          <div><span class="muted">Open virtual positions</span><strong id="bot-open-positions">0</strong></div>
-          <div><span class="muted">Completed virtual trades</span><strong id="bot-completed-trades">0</strong></div>
-        </div>
-
-        <div class="tables-grid">
-          <div>
-            <h3>Bot session exits</h3>
-            <div id="bot-trades-table" class="table-wrap"></div>
-          </div>
-          <div>
-            <h3>Account virtual positions</h3>
-            <div id="bot-positions-table" class="table-wrap"></div>
-          </div>
-        </div>
-
-        <h3>Recent bot activity and explanations</h3>
-        <div id="bot-activity" class="bot-activity" role="log" aria-live="polite">
-          <p class="muted">The bot has not run yet.</p>
-        </div>
-
-        <details class="method-details">
-          <summary>Strategy rules and risk notes</summary>
-          <ul id="bot-risk-notes" class="plain-list"></ul>
-          <p class="fine-print">
-            The deterministic long-only strategy uses the existing indicators, trend, volume,
-            volatility, candle patterns, and evidence. It skips missing, stale, invalid, or
-            conflicting data. Entry requires at least 7 of 9 documented checks, a 60-second
-            cooldown, no overlapping position, and at most 4 entries per session. Simulated
-            fills use the latest selected-chart close; fees and slippage are not modelled.
-            The maximum session loss is not a guarantee: market gaps and simulation assumptions
-            can change real outcomes. This strategy is not profitable-by-design or suitable
-            for real-money trading.
-          </p>
-        </details>
-      </section>
-
-      <section class="panel" aria-labelledby="paper-heading">
-        <div class="panel-heading">
-          <h2 id="paper-heading">Paper trading (virtual funds only)</h2>
-          <span id="account-source" class="status-badge status-pending">Last price: demo</span>
-        </div>
-        <div class="account-summary">
-          <div><span class="muted">Virtual cash</span><strong id="account-cash">—</strong></div>
-          <div><span class="muted">Total equity</span><strong id="account-equity">—</strong></div>
-          <div><span class="muted">Realized P/L</span><strong id="account-realized">—</strong></div>
-        </div>
-        <p class="muted fine-print">Virtual balances and trade history are saved locally and restored after a refresh.</p>
-
-        <form id="trade-form" class="control-row trade-form">
-          <label>Symbol
-            <input id="trade-symbol" type="text" value="AAPL" maxlength="20" autocomplete="off" required />
-          </label>
-          <label>Side
-            <select id="trade-side">
-              <option value="buy">Buy (simulated)</option>
-              <option value="sell">Sell (simulated)</option>
-            </select>
-          </label>
-          <label>Quantity
-            <input id="trade-quantity" type="number" min="0.0001" step="0.0001" value="1" required />
-          </label>
-          <label>Price (optional)
-            <input id="trade-price" type="number" min="0.0001" step="0.0001" placeholder="Latest close" />
-          </label>
-          <button id="trade-submit" type="submit" class="button">Place simulated trade</button>
-          <button id="account-reset" type="button" class="button button-ghost">Reset account</button>
-        </form>
-        <p id="trade-feedback" class="muted" role="status"></p>
-
-        <div class="tables-grid">
-          <div>
-            <h3>Virtual positions</h3>
-            <div id="positions-table" class="table-wrap"></div>
-          </div>
-          <div>
-            <h3>Trade history</h3>
-            <div id="trades-table" class="table-wrap"></div>
-          </div>
-        </div>
-
-        <h3>Risk-management reminders</h3>
-        <ul id="risk-notes" class="plain-list"></ul>
-      </section>
-
-      <section class="panel disclaimer" aria-label="Educational disclaimer">
-        <strong>Educational use only.</strong> Indicators, candlestick shapes, volume, and
-        volatility describe past price behaviour. They are not guaranteed predictions, not
-        financial advice, and no real orders are placed. Volatility readings are specific to the
-        selected timeframe and are not directly comparable across timeframes. Demo data, when
-        shown, is explicitly labelled and is not real market data.
-      </section>
-    </main>
+    <dialog id="platform-dialog" class="platform-dialog" aria-labelledby="platform-dialog-title">
+      <button id="platform-dialog-close" type="button" class="dialog-close" aria-label="Close platform details">×</button>
+      <div id="platform-details" class="dialog-body"></div>
+    </dialog>
 
     <script src="./vendor/lightweight-charts.standalone.production.js"></script>
     <script type="module" src="./src/main.js"></script>

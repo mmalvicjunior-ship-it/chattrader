@@ -112,3 +112,58 @@ test("API client preserves caller headers while keeping JSON body headers", asyn
     global.fetch = originalFetch;
   }
 });
+
+test("Deriv integration helpers call the read-only status and test endpoints", async () => {
+  const originalFetch = global.fetch;
+  const calls = [];
+  global.fetch = async (url, init) => {
+    calls.push({ url, method: init.method || "GET" });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ provider: "Deriv public market data", status: "not_tested" }),
+    };
+  };
+
+  try {
+    const status = await api.getDerivIntegrationStatus();
+    const tested = await api.testDerivIntegration();
+    assert.equal(status.status, "not_tested");
+    assert.equal(tested.provider, "Deriv public market data");
+    assert.deepEqual(calls, [
+      { url: "http://test.local/api/integrations/deriv", method: "GET" },
+      { url: "http://test.local/api/integrations/deriv/test", method: "POST" },
+    ]);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("provider directory helpers call the generic read-only endpoints", async () => {
+  const originalFetch = global.fetch;
+  const calls = [];
+  global.fetch = async (url, init) => {
+    calls.push({ url, method: init.method || "GET" });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ providers: [], statuses: [], status: "not_tested" }),
+    };
+  };
+
+  try {
+    const directory = await api.getProviderDirectory();
+    const status = await api.getProviderStatus("metatrader-5");
+    const tested = await api.testProvider("metatrader-5");
+    assert.deepEqual(directory.providers, []);
+    assert.equal(status.status, "not_tested");
+    assert.equal(tested.status, "not_tested");
+    assert.deepEqual(calls, [
+      { url: "http://test.local/api/providers", method: "GET" },
+      { url: "http://test.local/api/providers/metatrader-5", method: "GET" },
+      { url: "http://test.local/api/providers/metatrader-5/test", method: "POST" },
+    ]);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

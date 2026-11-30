@@ -1,0 +1,108 @@
+{
+  "checkedAt": "2026-11-29T17:14:30.795Z",
+  "apiBaseUrl": "http://127.0.0.1:8000",
+  "results": [
+    {
+      "viewport": "desktop",
+      "badge": "Live",
+      "badgeClass": "status-badge status-ok",
+      "state": "live",
+      "source": "Deriv public market data · R50 · live tick",
+      "updated": "Latest tick: 2026-11-29 17:13:59 UTC",
+      "detail": "Validated public tick is updating the current candle.",
+      "note": "Deriv candles have no volume, so volume indicators are unavailable. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Deriv tick at 2026-11-29 17:13:59 UTC: 75.88. The newest historical candle is incomplete and is not used for bot decisions. This tick updates only the current chart candle; indicators stay on completed historical candles. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+      "price": "75.88",
+      "chartSource": "Chart: Deriv public market data (live tick)",
+      "overflow": false,
+      "badgeVisible": true,
+      "backendLive": {
+        "active": true,
+        "status": "live",
+        "connections": 1,
+        "last_tick_at": "2026-11-29T17:13:59.916979Z",
+        "last_symbol": "R_50",
+        "last_quote": 75.8759,
+        "last_error": null,
+        "stale_after_seconds": 30
+      },
+      "apiBaseUrl": "http://127.0.0.1:8000"
+    },
+    {
+      "viewport": "tablet",
+      "badge": "Live",
+      "badgeClass": "status-badge status-ok",
+      "state": "live",
+      "source": "Deriv public market data · R50 · live tick",
+      "updated": "Latest tick: 2026-11-29 17:14:08 UTC",
+      "detail": "Validated public tick is updating the current candle.",
+      "note": "Deriv candles have no volume, so volume indicators are unavailable. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Deriv tick at 2026-11-29 17:14:08 UTC: 75.90. The newest historical candle is incomplete and is not used for bot decisions. This tick updates only the current chart candle; indicators stay on completed historical candles. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+      "price": "75.90",
+      "chartSource": "Chart: Deriv public market data (live tick)",
+      "overflow": false,
+      "badgeVisible": true,
+      "backendLive": {
+        "active": true,
+        "status": "live",
+        "connections": 1,
+        "last_tick_at": "2026-11-29T17:14:08.076737Z",
+        "last_symbol": "R_50",
+        "last_quote": 75.895,
+        "last_error": null,
+        "stale_after_seconds": 30
+      },
+      "apiBaseUrl": "http://127.0.0.1:8000"
+    },
+    {
+      "viewport": "mobile",
+      "badge": "Live",
+      "badgeClass": "status-badge status-ok",
+      "state": "live",
+      "source": "Deriv public market data · R50 · live tick",
+      "updated": "Latest tick: 2026-11-29 17:14:21 UTC",
+      "detail": "Validated public tick is updating the current candle.",
+      "note": "Deriv candles have no volume, so volume indicators are unavailable. The newest chart candle may still be in progress; bot decisions use completed candles only. Validated Deriv tick at 2026-11-29 17:14:21 UTC: 75.90. The newest historical candle is incomplete and is not used for bot decisions. This tick updates only the current chart candle; indicators stay on completed historical candles. These readings summarise historical price behaviour only, including volume, volatility and candlestick shapes. They may help you ask better questions and manage risk, but they are not guaranteed predictions and are not financial advice.",
+      "price": "75.90",
+      "chartSource": "Chart: Deriv public market data (live tick)",
+      "overflow": false,
+      "badgeVisible": true,
+      "backendLive": {
+        "active": true,
+        "status": "live",
+        "connections": 1,
+        "last_tick_at": "2026-11-29T17:14:21.169071Z",
+        "last_symbol": "R_50",
+        "last_quote": 75.8965,
+        "last_error": null,
+        "stale_after_seconds": 30
+      },
+      "apiBaseUrl": "http://127.0.0.1:8000"
+    }
+  ],
+  "lifecycle": {
+    "inactive": {
+      "active": false,
+      "status": "inactive",
+      "connections": 0,
+      "last_tick_at": "2026-11-29T17:14:27.895625Z",
+      "last_symbol": "R_50",
+      "last_quote": 75.9,
+      "last_error": null,
+      "stale_after_seconds": 30
+    },
+    "resumed": {
+      "live": {
+        "active": true,
+        "status": "live",
+        "connections": 1,
+        "last_tick_at": "2026-11-29T17:14:30.669757Z",
+        "last_symbol": "R_50",
+        "last_quote": 75.9139,
+        "last_error": null,
+        "stale_after_seconds": 30
+      },
+      "badge": "Live"
+    }
+  },
+  "problems": [],
+  "consoleMessages": []
+}

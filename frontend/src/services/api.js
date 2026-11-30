@@ -110,6 +110,32 @@ export function getAnalysis(params, options = {}) {
   return requestJson(`/api/analysis?${query(params)}`, options);
 }
 
+export function getDerivIntegrationStatus(options = {}) {
+  return requestJson("/api/integrations/deriv", options);
+}
+
+export function testDerivIntegration(options = {}) {
+  return requestJson("/api/integrations/deriv/test", {
+    ...options,
+    method: "POST",
+  });
+}
+
+export function getProviderDirectory(options = {}) {
+  return requestJson("/api/providers", options);
+}
+
+export function getProviderStatus(providerId, options = {}) {
+  return requestJson(`/api/providers/${encodeURIComponent(providerId)}`, options);
+}
+
+export function testProvider(providerId, options = {}) {
+  return requestJson(`/api/providers/${encodeURIComponent(providerId)}/test`, {
+    ...options,
+    method: "POST",
+  });
+}
+
 export function sendChatMessage(payload, options = {}) {
   return requestJson("/api/chat", { method: "POST", body: payload, ...options });
 }

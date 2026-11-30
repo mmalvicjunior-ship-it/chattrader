@@ -12,6 +12,8 @@ from app.api import analysis as analysis_api
 from app.api import bot as bot_api
 from app.api import chat as chat_api
 from app.api import health as health_api
+from app.api import integrations as integrations_api
+from app.api import live as live_api
 from app.api import market as market_api
 from app.api import paper as paper_api
 
@@ -38,6 +40,8 @@ app.add_middleware(
 )
 
 app.include_router(health_api.router)
+app.include_router(integrations_api.router)
+app.include_router(live_api.router)
 app.include_router(market_api.router)
 app.include_router(analysis_api.router)
 app.include_router(chat_api.router)

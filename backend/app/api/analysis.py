@@ -14,11 +14,12 @@ def analysis(
     symbol: str = Query(default="AAPL", max_length=20),
     interval: str = Query(default="1d"),
     range_: str = Query(default="6mo", alias="range"),
+    provider: str = Query(default="deriv", max_length=32),
 ) -> AnalysisResponse:
     """Return technical observations with plain-language, non-predictive explanations."""
     try:
         validated_interval = validate_interval(interval)
-        data = get_ohlcv(symbol, validated_interval, range_)
+        data = get_ohlcv(symbol, validated_interval, range_, provider=provider)
     except MarketDataError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -28,6 +29,7 @@ def analysis(
         interval=validated_interval,
         range=range_.strip().lower(),
         source=data.source,  # type: ignore[arg-type]
+        provider=data.provider,
         provider_status=data.provider_status,  # type: ignore[arg-type]
         provider_error=data.provider_error,
         latest_candle_complete=(
@@ -35,5 +37,9 @@ def analysis(
             if data.completeness_known
             else None
         ),
+        fetched_at=data.fetched_at_iso,
+        freshness_seconds=data.freshness_seconds,
+        data_mode=data.data_mode,
+        connection_type=data.connection_type,
         **result,
     )

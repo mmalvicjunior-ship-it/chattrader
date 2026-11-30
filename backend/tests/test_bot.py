@@ -394,7 +394,11 @@ def test_session_pl_includes_unrealized_mark_to_market(service, monkeypatch):
     assert wait_until(lambda: service.status().session.entries == 1)
     entry_price = holder["frame"]["close"].iloc[-1]
     holder["frame"] = lower_close(holder["frame"], 0.005)
-    time.sleep(0.08)
+    def mark_to_market_refreshed() -> bool:
+        current = service.status().unrealized_pnl
+        return current is not None and pytest.approx(-0.5, abs=0.05) == current
+
+    assert wait_until(mark_to_market_refreshed, timeout=1.0)
 
     status = service.status()
     assert status.status == "Running"

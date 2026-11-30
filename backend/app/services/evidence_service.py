@@ -7,6 +7,7 @@ not invent signals, predict prices, or recommend trades.
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 from typing import Any
 
 from app.models.schemas import (
@@ -22,10 +23,37 @@ from app.models.schemas import (
 def source_label(source: str) -> str:
     """Return an explicit human-readable provenance label."""
     return (
-        "Live public chart data; values may be delayed."
+        "Historical public chart snapshot; values may be delayed. Live ticks are "
+        "shown separately on the chart."
         if source == "live"
         else "Simulated demo data (offline fallback); not real market prices."
     )
+
+
+def normalize_fetched_at(fetched_at: Any) -> str | None:
+    """Return an ISO string for API responses regardless of adapter timestamp type."""
+    if fetched_at is None:
+        return None
+    if isinstance(fetched_at, datetime):
+        value = fetched_at
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    text = str(fetched_at).strip()
+    return text or None
+
+
+def freshness_seconds(fetched_at: str | None) -> float | None:
+    """Compute a non-negative snapshot age without trusting future timestamps."""
+    if not fetched_at:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(fetched_at).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - parsed).total_seconds())
 
 
 def _last_value(points: list[dict[str, Any]] | None) -> float | None:
@@ -375,8 +403,13 @@ def build_structured_report(
     range_: str,
     source: str,
     *,
+    provider: str = "Yahoo Finance",
     provider_status: str = "ok",
     provider_error: str | None = None,
+    fetched_at: str | None = None,
+    data_mode: str = "historical_snapshot",
+    connection_type: str = "public_https",
+    latest_candle_complete: bool | None = None,
 ) -> StructuredAnalysisReport:
     """Attach provenance, uncertainty, data quality, and evidence to an analysis."""
     evidence = build_evidence_items(analysis, interval)
@@ -384,13 +417,21 @@ def build_structured_report(
 
     if source != "live":
         notes.append("The current reading uses simulated demo data, not real market prices.")
+    else:
+        notes.append(
+            "Indicators use the historical snapshot; public live ticks update only "
+            "the chart's current candle."
+        )
+    if latest_candle_complete is False:
+        notes.append("The newest candle is incomplete and is not used for bot decisions.")
     if provider_status == "fallback":
         notes.append(
-            "The public data provider failed; demo fallback was used. "
+            f"The primary provider failed; {provider} supplied the available data. "
             f"Reason: {provider_error or 'unspecified problem'}."
         )
-
     volume = analysis.get("volume") or {}
+    if provider == "Deriv public market data" and volume.get("observation") != "unavailable":
+        notes.append("Deriv candles do not include volume, so volume readings are unavailable.")
     if volume.get("observation") == "unavailable":
         notes.append("Volume metrics are unavailable for this sample.")
 
@@ -429,18 +470,25 @@ def build_structured_report(
     else:
         data_quality = "complete"
 
+    fetched_at_text = normalize_fetched_at(fetched_at)
     return StructuredAnalysisReport(
         symbol=symbol,
         interval=interval,
         range=range_,
         source="live" if source == "live" else "demo",
         source_label=source_label(source),
+        provider=provider,
         evidence=evidence,
         uncertainty=uncertainty,
         data_quality=data_quality,
         data_notes=notes,
         provider_status="fallback" if provider_status == "fallback" else "ok",
         provider_error=provider_error,
+        fetched_at=fetched_at_text,
+        freshness_seconds=freshness_seconds(fetched_at_text),
+        data_mode=data_mode,
+        connection_type=connection_type,
+        latest_candle_complete=latest_candle_complete,
         disclaimer=EDUCATIONAL_DISCLAIMER,
     )
 

@@ -1,10 +1,15 @@
 """Free OHLCV data access.
 
-Primary source: Yahoo Finance's public chart endpoint (no key, no subscription).
-Fallback: deterministic simulated demo data, always labelled as such.
+Read-only live providers:
+  * Deriv public WebSocket market data for approved Deriv symbols (no key/account).
+  * Kraken public REST OHLC for curated crypto pairs, with public v2 trade ticks.
+  * Yahoo Finance public chart endpoint for stocks, forex and other existing symbols.
 
-The fallback exists so the educational UI and calculations keep working offline.
-It is never presented as real market data.
+Deriv remains the default so Phase 4 behaviour is unchanged; Kraken is opt-in via
+an explicit provider selection. Yahoo Finance remains the fallback for default
+Deriv symbols that support it; otherwise deterministic simulated demo data is
+used and is always labelled as such. Demo data is never presented as real market
+prices.
 """
 
 from __future__ import annotations
@@ -25,8 +30,55 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 
+from . import deriv_client, kraken_client
+
 VALID_INTERVALS = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk", "1mo")
 VALID_RANGES = ("1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y")
+
+DERIV_PROVIDER = "Deriv public market data"
+KRAKEN_PROVIDER = "Kraken public market data"
+YAHOO_PROVIDER = "Yahoo Finance"
+DEMO_PROVIDER = "Demo data"
+
+PROVIDER_IDS = ("deriv", "kraken")
+
+PROVIDER_CONNECTION_TYPES = {
+    DERIV_PROVIDER: "public_websocket",
+    KRAKEN_PROVIDER: "public_https",
+    YAHOO_PROVIDER: "public_https",
+    DEMO_PROVIDER: "local_simulation",
+}
+
+# Chattrader-facing Kraken symbols map to the documented v2 WebSocket pair names.
+# Kraken REST uses a different pair code for BTC, kept inside kraken_client.
+KRAKEN_SYMBOLS: dict[str, str] = dict(kraken_client.KRAKEN_WS_SYMBOLS)
+KRAKEN_HISTORICAL_INTERVALS = tuple(kraken_client.SUPPORTED_INTERVALS)
+KRAKEN_LIVE_INTERVALS = tuple(kraken_client.LIVE_TICK_INTERVALS)
+
+# Chattrader-facing symbols are deliberately explicit. Existing stock and forex
+# symbols keep their established Yahoo behaviour; only these curated symbols use
+# Deriv's public WebSocket feed. Values are Deriv ``underlying_symbol`` codes.
+DERIV_SYMBOLS: dict[str, str] = {
+    "R25": "R_25",
+    "R50": "R_50",
+    "R75": "R_75",
+    "R100": "R_100",
+    "BOOM500": "BOOM500",
+    "CRASH500": "CRASH500",
+    "XAUUSD": "frxXAUUSD",
+    "BTCUSD": "cryBTCUSD",
+    "ETHUSD": "cryETHUSD",
+    "DJI": "OTC_DJI",
+}
+
+# Yahoo can cover some of the same asset classes, but these instruments are not
+# identical contracts. Fallback notes always say which provider supplied the data.
+DERIV_YAHOO_FALLBACK: dict[str, str] = {
+    "XAUUSD": "GC=F",
+    "BTCUSD": "BTC-USD",
+    "ETHUSD": "ETH-USD",
+    "DJI": "^DJI",
+}
 
 # Application-facing forex symbols intentionally omit Yahoo's ``=X`` suffix.
 # The display symbol stays stable in API responses and the UI; only the provider
@@ -61,8 +113,8 @@ _CANDLE_DURATIONS = {
 # Short-lived in-process cache shared by the market and analysis endpoints.
 # Entries expire quickly so the UI stays consistent without retaining stale data.
 MARKET_DATA_CACHE_SECONDS = 10.0
-_market_cache: dict[tuple[str, str, str], tuple[float, "MarketData"]] = {}
-_cache_inflight: dict[tuple[str, str, str], threading.Event] = {}
+_market_cache: dict[tuple[str, str, str, str], tuple[float, "MarketData"]] = {}
+_cache_inflight: dict[tuple[str, str, str, str], threading.Event] = {}
 _cache_lock = threading.Lock()
 _now = time.monotonic
 
@@ -84,26 +136,55 @@ class MarketDataError(ValueError):
     """Raised for invalid symbol/interval/range inputs."""
 
 
+def _utc_timestamp() -> datetime:
+    """Return an aware UTC timestamp for provenance fields."""
+    return datetime.now(timezone.utc)
+
+
 @dataclass(frozen=True)
 class MarketData:
     """A frame of candles plus explicit provenance and provider-status metadata."""
 
     frame: pd.DataFrame
     source: str  # "live" or "demo"
+    provider: str = YAHOO_PROVIDER
     symbol: str = ""
     provider_symbol: str = ""
     provider_status: str = "ok"  # "ok" or "fallback"
     provider_error: str | None = None
     completeness_known: bool = False
     note: str = ""
+    fetched_at: datetime | None = None
+    data_mode: str = "historical_snapshot"
+    connection_type: str = "public_https"
 
     @property
     def latest_close(self) -> float:
         return float(self.frame["close"].iloc[-1])
 
+    @property
+    def fetched_at_iso(self) -> str | None:
+        if self.fetched_at is None:
+            return None
+        value = self.fetched_at
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    @property
+    def freshness_seconds(self) -> float | None:
+        if self.fetched_at is None:
+            return None
+        value = self.fetched_at
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return max(0.0, (_utc_timestamp() - value).total_seconds())
+
 
 def sanitize_provider_error(error: BaseException) -> str:
     """Return a short, non-sensitive reason suitable for API responses."""
+    if isinstance(error, (deriv_client.DerivError, kraken_client.KrakenError)):
+        return str(error)
     if isinstance(error, urllib.error.HTTPError):
         code = getattr(error, "code", None)
         if code == 429:
@@ -171,6 +252,16 @@ def validate_range(range_: str) -> str:
     if value not in VALID_RANGES:
         raise MarketDataError(f"Range must be one of: {', '.join(VALID_RANGES)}.")
     return value
+
+
+def normalize_provider(provider: str | None) -> str:
+    """Return an explicit provider id. Deriv stays the default for compatibility."""
+    value = (provider or "").strip().lower()
+    if value in {"", "deriv"}:
+        return "deriv"
+    if value == "kraken":
+        return "kraken"
+    raise MarketDataError(f"Provider must be one of: {', '.join(PROVIDER_IDS)}.")
 
 
 def _timeout() -> float:
@@ -281,7 +372,7 @@ def latest_candle_is_complete(
 ) -> bool:
     """Conservatively check whether the newest candle can be treated as closed.
 
-    Yahoo does not provide an explicit completion flag. This helper uses a
+    Public candle providers do not provide an explicit completion flag. This helper uses a
     nominal duration from the candle's start timestamp plus a small tolerance.
     When in doubt it returns ``False`` so bot evaluation waits rather than
     assuming an in-progress candle is confirmed.
@@ -438,8 +529,27 @@ def four_hour_note(
     return note
 
 
-def _cache_key(symbol: str, interval: str, range_: str) -> tuple[str, str, str]:
-    return symbol.strip().upper(), interval.strip().lower(), range_.strip().lower()
+def _cache_key(
+    provider_id: str, symbol: str, interval: str, range_: str
+) -> tuple[str, str, str, str]:
+    return (
+        provider_id,
+        symbol.strip().upper(),
+        interval.strip().lower(),
+        range_.strip().lower(),
+    )
+
+
+@dataclass(frozen=True)
+class _ProviderFrame:
+    """Intermediate provider result before cache-facing MarketData is built."""
+
+    frame: pd.DataFrame
+    provider: str
+    status: str
+    error: str | None
+    note: str
+    completeness_known: bool
 
 
 def _isolated_copy(data: MarketData) -> MarketData:
@@ -447,12 +557,231 @@ def _isolated_copy(data: MarketData) -> MarketData:
     return MarketData(
         frame=data.frame.copy(deep=True),
         source=data.source,
+        provider=data.provider,
         symbol=data.symbol,
         provider_symbol=data.provider_symbol,
         provider_status=data.provider_status,
         provider_error=data.provider_error,
         completeness_known=data.completeness_known,
         note=data.note,
+        fetched_at=data.fetched_at,
+        data_mode=data.data_mode,
+        connection_type=data.connection_type,
+    )
+
+
+def _market_data_from_result(
+    display_symbol: str,
+    provider_symbol: str,
+    result: _ProviderFrame,
+) -> MarketData:
+    return MarketData(
+        frame=result.frame,
+        source="live" if result.provider != DEMO_PROVIDER else "demo",
+        provider=result.provider,
+        symbol=display_symbol,
+        provider_symbol=provider_symbol,
+        provider_status=result.status,
+        provider_error=result.error,
+        completeness_known=result.completeness_known,
+        note=result.note,
+        fetched_at=_utc_timestamp(),
+        data_mode="demo" if result.provider == DEMO_PROVIDER else "historical_snapshot",
+        connection_type=PROVIDER_CONNECTION_TYPES.get(
+            result.provider, "public_https"
+        ),
+    )
+
+
+def _demo_result(
+    display_symbol: str,
+    interval: str,
+    range_: str,
+    reason: str,
+) -> _ProviderFrame:
+    return _ProviderFrame(
+        frame=generate_demo_data(display_symbol, interval, range_),
+        provider=DEMO_PROVIDER,
+        status="fallback",
+        error=reason,
+        note=(
+            "Public market data was unavailable; showing labelled demo data. "
+            f"Reason: {reason} Not real market prices."
+        ),
+        completeness_known=False,
+    )
+
+
+def _load_yahoo_chain(
+    display_symbol: str,
+    provider_symbol: str,
+    interval: str,
+    range_: str,
+    *,
+    allow_demo: bool,
+    primary_provider: str | None = None,
+    primary_error: str | None = None,
+) -> _ProviderFrame:
+    """Use Yahoo as a primary source or as a fallback after Deriv fails."""
+    try:
+        frame = _fetch_yahoo(provider_symbol, interval, range_)
+    except Exception as error:  # network/provider problems must not break the learning UI
+        reason = sanitize_provider_error(error)
+        if primary_error:
+            reason = f"{primary_error} {YAHOO_PROVIDER}: {reason}"
+        if not allow_demo:
+            raise MarketDataError(f"Market data unavailable: {reason}") from error
+        return _demo_result(display_symbol, interval, range_, reason)
+
+    if primary_error:
+        return _ProviderFrame(
+            frame=frame,
+            provider=YAHOO_PROVIDER,
+            status="fallback",
+            error=primary_error,
+            note=(
+                f"{primary_provider or 'Public provider'} was unavailable "
+                f"({primary_error}); showing {YAHOO_PROVIDER} public market data fallback. "
+                "Values may be delayed."
+            ),
+            completeness_known=True,
+        )
+    return _ProviderFrame(
+        frame=frame,
+        provider=YAHOO_PROVIDER,
+        status="ok",
+        error=None,
+        note=f"Public market data from {YAHOO_PROVIDER}; values may be delayed.",
+        completeness_known=True,
+    )
+
+
+def _aggregate_deriv_daily(frame: pd.DataFrame, interval: str) -> pd.DataFrame:
+    """Aggregate complete Deriv daily candles into local weekly/monthly bars."""
+    frequency = "W" if interval == "1wk" else "MS"
+    completed = completed_candle_frame(frame, "1d")
+    if completed.empty:
+        raise deriv_client.DerivError("Provider returned no candles.")
+    aggregated = completed.resample(frequency).agg(
+        {
+            "open": "first",
+            "high": "max",
+            "low": "min",
+            "close": "last",
+            "volume": "sum",
+        }
+    )
+    aggregated = aggregated.dropna(subset=["open", "high", "low", "close"])
+    if aggregated.empty:
+        raise deriv_client.DerivError("Provider returned no candles.")
+    aggregated["volume"] = 0.0
+    aggregated.index.name = "time"
+    return aggregated.sort_index()
+
+
+def _load_deriv_chain(
+    display_symbol: str,
+    deriv_symbol: str,
+    interval: str,
+    range_: str,
+    *,
+    allow_demo: bool,
+) -> _ProviderFrame:
+    """Try Deriv public data first, then Yahoo (where compatible), then demo."""
+    aggregate = interval in {"1wk", "1mo"}
+    fetch_interval = "1d" if aggregate else interval
+    fallback_symbol = DERIV_YAHOO_FALLBACK.get(display_symbol)
+
+    try:
+        result = deriv_client.request_candles(deriv_symbol, fetch_interval, range_)
+        if aggregate:
+            frame = _aggregate_deriv_daily(result.frame, interval)
+            note = (
+                f"{interval} candles are aggregated locally from complete daily "
+                f"{DERIV_PROVIDER} candles. Completeness is verified locally, not "
+                "provider-confirmed. Deriv candles do not include volume, so volume-based "
+                "indicators are unavailable."
+            )
+            completeness_known = False
+        else:
+            frame = result.frame
+            note = (
+                f"Public market data from {DERIV_PROVIDER}; values may be delayed. "
+                "Deriv candles do not include volume, so volume-based indicators are unavailable."
+            )
+            completeness_known = True
+    except Exception as error:  # noqa: BLE001 - every failure becomes a labelled fallback
+        reason = deriv_client.safe_error(error)
+        deriv_client.record_error(error)
+        if fallback_symbol:
+            return _load_yahoo_chain(
+                display_symbol,
+                fallback_symbol,
+                interval,
+                range_,
+                allow_demo=allow_demo,
+                primary_provider=DERIV_PROVIDER,
+                primary_error=reason,
+            )
+        if not allow_demo:
+            raise MarketDataError(f"Market data unavailable: {reason}") from error
+        return _demo_result(display_symbol, interval, range_, reason)
+
+    return _ProviderFrame(
+        frame=frame,
+        provider=DERIV_PROVIDER,
+        status="ok",
+        error=None,
+        note=note,
+        completeness_known=completeness_known,
+    )
+
+
+def _load_kraken_chain(
+    display_symbol: str,
+    interval: str,
+    range_: str,
+) -> _ProviderFrame:
+    """Use Kraken's public REST OHLC endpoint only for curated crypto pairs."""
+    if interval not in KRAKEN_HISTORICAL_INTERVALS:
+        if interval == "1mo":
+            reason = (
+                "Kraken does not offer calendar-month candles; choose 1wk or shorter."
+            )
+        else:
+            reason = f"Kraken does not support the {interval} timeframe."
+        raise MarketDataError(reason)
+    if display_symbol not in KRAKEN_SYMBOLS:
+        raise MarketDataError(
+            "Kraken adapter supports only curated symbols: "
+            + ", ".join(KRAKEN_SYMBOLS)
+            + "."
+        )
+
+    try:
+        result = kraken_client.request_candles(display_symbol, interval, range_)
+    except Exception as error:  # noqa: BLE001 - explicit Kraken never silently substitutes
+        reason = kraken_client.safe_error(error)
+        kraken_client.record_error(error)
+        raise MarketDataError(f"Kraken market data unavailable: {reason}") from error
+
+    note = (
+        f"Public market data from {KRAKEN_PROVIDER}; values may be delayed. "
+        f"{result.history_note}"
+    )
+    if interval == "1wk":
+        note += (
+            " Kraken's 1wk candle is a rolling 10080-minute interval, not a "
+            "calendar-aligned week."
+        )
+    note += " Volume is supplied by Kraken."
+    return _ProviderFrame(
+        frame=result.frame,
+        provider=KRAKEN_PROVIDER,
+        status="ok",
+        error=None,
+        note=note,
+        completeness_known=True,
     )
 
 
@@ -463,37 +792,38 @@ def _load_market_data(
     range_: str,
     *,
     allow_demo: bool,
+    provider_id: str = "deriv",
 ) -> MarketData:
-    try:
-        frame = _fetch_yahoo(provider_symbol, interval, range_)
-    except Exception as error:  # network/provider problems must not break the learning UI
-        reason = sanitize_provider_error(error)
-        if not allow_demo:
-            raise MarketDataError(f"Market data unavailable: {reason}") from error
-        return MarketData(
-            frame=generate_demo_data(display_symbol, interval, range_),
-            source="demo",
-            symbol=display_symbol,
-            provider_symbol=provider_symbol,
-            provider_status="fallback",
-            provider_error=reason,
-            completeness_known=False,
-            note=(
-                "Public market data was unavailable; showing labelled demo data. "
-                f"Reason: {reason}"
-            ),
+    if provider_id == "kraken":
+        result = _load_kraken_chain(display_symbol, interval, range_)
+        return _market_data_from_result(
+            display_symbol, KRAKEN_SYMBOLS[display_symbol], result
         )
 
-    return MarketData(
-        frame=frame,
-        source="live",
-        symbol=display_symbol,
-        provider_symbol=provider_symbol,
-        provider_status="ok",
-        provider_error=None,
-        completeness_known=True,
-        note="Public market data from Yahoo Finance; values may be delayed.",
+    deriv_symbol = DERIV_SYMBOLS.get(display_symbol)
+    if deriv_symbol:
+        result = _load_deriv_chain(
+            display_symbol,
+            deriv_symbol,
+            interval,
+            range_,
+            allow_demo=allow_demo,
+        )
+        result_provider_symbol = (
+            DERIV_YAHOO_FALLBACK.get(display_symbol, deriv_symbol)
+            if result.provider == YAHOO_PROVIDER
+            else deriv_symbol
+        )
+        return _market_data_from_result(display_symbol, result_provider_symbol, result)
+
+    result = _load_yahoo_chain(
+        display_symbol,
+        provider_symbol,
+        interval,
+        range_,
+        allow_demo=allow_demo,
     )
+    return _market_data_from_result(display_symbol, provider_symbol, result)
 
 
 def _aggregated_four_hour_data(
@@ -501,6 +831,7 @@ def _aggregated_four_hour_data(
     range_: str,
     *,
     allow_demo: bool,
+    provider_id: str = "deriv",
 ) -> MarketData:
     """Build confirmed 4h candles with the existing local 1h aggregation.
 
@@ -510,7 +841,9 @@ def _aggregated_four_hour_data(
     ``completeness_known=False`` still records that completion was verified
     locally rather than by the provider.
     """
-    base = get_ohlcv(display_symbol, "1h", range_, allow_demo=allow_demo)
+    base = get_ohlcv(
+        display_symbol, "1h", range_, allow_demo=allow_demo, provider=provider_id
+    )
     # Drop every in-progress/future 1h candle before bucketing; otherwise a
     # trailing row could complete an otherwise-partial 4h bucket.
     hourly = completed_candle_frame(base.frame, "1h")
@@ -519,12 +852,16 @@ def _aggregated_four_hour_data(
     return MarketData(
         frame=completed,
         source=base.source,
+        provider=base.provider,
         symbol=base.symbol,
         provider_symbol=base.provider_symbol,
         provider_status=base.provider_status,
         provider_error=base.provider_error,
         completeness_known=False,
         note=four_hour_note(base.note, len(completed), len(all_buckets)),
+        fetched_at=base.fetched_at,
+        data_mode=base.data_mode,
+        connection_type=base.connection_type,
     )
 
 
@@ -534,21 +871,35 @@ def get_ohlcv(
     range_: str = "6mo",
     *,
     allow_demo: bool = True,
+    provider: str = "deriv",
 ) -> MarketData:
     """Return validated OHLCV data from a short-lived shared cache.
 
-    The cache key is normalized after validation. Concurrent identical requests
-    share one provider load, while every caller receives an isolated DataFrame
-    copy. Both live and demo results are cached for ``MARKET_DATA_CACHE_SECONDS``.
+    The cache key includes the explicit provider id after validation. Concurrent
+    identical requests share one provider load, while every caller receives an
+    isolated DataFrame copy. Deriv remains the default; Kraken is opt-in and is
+    never substituted silently for another provider.
     """
+    normalized_provider = normalize_provider(provider)
     display_symbol, provider_symbol = resolve_provider_symbol(symbol)
     validated_interval = validate_interval(interval)
     validated_range = validate_range(range_)
-    if validated_interval == "4h":
+    # Deriv and Kraken issue native 4h candles. Yahoo does not, so existing
+    # default-provider symbols keep the established local 1h aggregation path.
+    if (
+        validated_interval == "4h"
+        and normalized_provider == "deriv"
+        and display_symbol not in DERIV_SYMBOLS
+    ):
         return _aggregated_four_hour_data(
-            display_symbol, validated_range, allow_demo=allow_demo
+            display_symbol,
+            validated_range,
+            allow_demo=allow_demo,
+            provider_id=normalized_provider,
         )
-    key = _cache_key(display_symbol, validated_interval, validated_range)
+    key = _cache_key(
+        normalized_provider, display_symbol, validated_interval, validated_range
+    )
 
     while True:
         with _cache_lock:
@@ -578,6 +929,7 @@ def get_ohlcv(
                 validated_interval,
                 validated_range,
                 allow_demo=allow_demo,
+                provider_id=normalized_provider,
             )
             with _cache_lock:
                 _market_cache[key] = (_now(), data)

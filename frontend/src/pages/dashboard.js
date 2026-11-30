@@ -7,7 +7,9 @@ import {
   createCharts,
   renderAllCharts,
   resizeCharts,
+  updateLiveCandle,
 } from "../services/chart.js";
+import { createLiveTickClient } from "../services/live.js";
 import {
   appendChatMessage,
   formatMoney,
@@ -23,6 +25,45 @@ import {
   updateChatMessage,
 } from "../components/ui.js";
 
+const DERIV_PROVIDER_NAME = "Deriv public market data";
+const KRAKEN_PROVIDER_NAME = "Kraken public market data";
+const DERIV_NATIVE_SYMBOLS = {
+  R25: "R_25",
+  R50: "R_50",
+  R75: "R_75",
+  R100: "R_100",
+  BOOM500: "BOOM500",
+  CRASH500: "CRASH500",
+  XAUUSD: "frxXAUUSD",
+  BTCUSD: "cryBTCUSD",
+  ETHUSD: "cryETHUSD",
+  DJI: "OTC_DJI",
+};
+const DERIV_LIVE_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h", "4h", "1d"]);
+const KRAKEN_LIVE_SYMBOLS = {
+  BTCUSD: "BTC/USD",
+  ETHUSD: "ETH/USD",
+  SOLUSD: "SOL/USD",
+  ADAUSD: "ADA/USD",
+  XRPUSD: "XRP/USD",
+  LTCUSD: "LTC/USD",
+  DOTUSD: "DOT/USD",
+  LINKUSD: "LINK/USD",
+};
+const KRAKEN_LIVE_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h", "4h", "1d"]);
+const LIVE_PROVIDERS = {
+  [DERIV_PROVIDER_NAME]: {
+    id: "deriv",
+    symbols: DERIV_NATIVE_SYMBOLS,
+    intervals: DERIV_LIVE_INTERVALS,
+  },
+  [KRAKEN_PROVIDER_NAME]: {
+    id: "kraken",
+    symbols: KRAKEN_LIVE_SYMBOLS,
+    intervals: KRAKEN_LIVE_INTERVALS,
+  },
+};
+
 const state = {
   charts: null,
   market: null,
@@ -35,6 +76,10 @@ const state = {
   botRefreshController: null,
   botPolling: null,
   botStatus: null,
+  recentActivity: [],
+  liveClient: null,
+  liveTick: null,
+  liveStatus: "historical",
 };
 
 let loadSequence = 0;
@@ -54,7 +99,9 @@ function formatSignedMoney(value) {
 }
 
 function currentParams() {
+  const provider = document.getElementById("provider-select");
   return {
+    provider: provider ? provider.value : "deriv",
     symbol: document.getElementById("symbol-input").value.trim() || "AAPL",
     interval: document.getElementById("interval-select").value,
     range: document.getElementById("range-select").value,
@@ -203,12 +250,174 @@ function showAnalysisError(message) {
   renderExplanationCards("explanation-cards", { summary: message });
 }
 
+function liveTarget(market) {
+  if (!market || market.source !== "live" || market.provider_status !== "ok") {
+    return null;
+  }
+  const config = LIVE_PROVIDERS[market.provider];
+  if (!config) return null;
+  const providerSymbol = config.symbols[market.symbol];
+  if (!providerSymbol || !config.intervals.has(market.interval)) return null;
+  return {
+    symbol: market.symbol,
+    providerSymbol,
+    interval: market.interval,
+    provider: market.provider,
+    providerId: config.id,
+    baseUrl: api.backendBaseUrl,
+  };
+}
+
+function renderLiveStatus(status, detail = {}) {
+  const labels = {
+    connecting: "Connecting",
+    live: "Live",
+    historical: "Historical",
+    reconnecting: "Reconnecting",
+    stale: "Stale",
+    disconnected: "Disconnected",
+    unavailable: "Unavailable",
+  };
+  const kinds = {
+    live: "ok",
+    connecting: "pending",
+    reconnecting: "pending",
+    historical: "pending",
+    disconnected: "pending",
+    stale: "error",
+    unavailable: "error",
+  };
+  state.liveStatus = status;
+  setBadge("live-status-badge", labels[status] || "Unavailable", kinds[status] || "error");
+  const panel = document.getElementById("live-status");
+  if (panel) panel.dataset.state = status;
+
+  const target = liveTarget(state.market);
+  const provider = detail.provider || target?.provider || state.market?.provider || "Data unavailable";
+  const symbol = detail.symbol || target?.symbol || state.market?.symbol || "—";
+  const mode = status === "live" ? "live tick" : "historical snapshot";
+  setText("live-status-source", `${provider} · ${symbol} · ${mode}`);
+  const latest = detail.lastTickAt || state.liveTick?.received_at;
+  setText(
+    "live-status-updated",
+    latest ? `Latest tick: ${formatUtcShort(latest)}` : (
+      state.market?.fetched_at
+        ? `Snapshot: ${formatUtcShort(state.market.fetched_at)}`
+        : "Latest update: —"
+    )
+  );
+  const fallback = status === "historical"
+    ? "Indicators and reports use completed historical candles only."
+    : status === "unavailable"
+      ? "Live ticks are unavailable for this symbol or timeframe."
+      : status === "stale"
+        ? "The chart keeps the last validated tick and is clearly marked stale."
+        : detail.message || "Waiting for validated public market data.";
+  setText("live-status-detail", detail.message || fallback);
+}
+
+function setMarketStatusBadge(kind) {
+  if (!state.market) return;
+  const suffix = kind === "ok" ? " · Live tick" : "";
+  setBadge(
+    "data-status",
+    `${state.market.symbol} · ${state.market.interval}${suffix}`,
+    kind === "error" ? "error" : kind === "ok" ? "ok" : "pending"
+  );
+}
+
+function handleLiveStatus(frame) {
+  const status = frame.status || "disconnected";
+  renderLiveStatus(status, frame);
+  setMarketStatusBadge(
+    status === "live" ? "ok" : ["stale", "unavailable"].includes(status) ? "error" : "pending"
+  );
+}
+
+function liveDataNote(tick) {
+  const parts = [sourceNote(state.market || {})];
+  const provider = tick.provider || state.market?.provider || DERIV_PROVIDER_NAME;
+  parts.push(`Validated ${providerLabel(provider)} tick at ${formatUtcShort(tick.received_at)}: ${formatNumber(tick.quote, 2)}.`);
+  if (state.market?.latest_candle_complete === false) {
+    parts.push("The newest historical candle is incomplete and is not used for bot decisions.");
+  }
+  parts.push("This tick updates only the current chart candle; indicators stay on completed historical candles.");
+  if (state.analysis?.summary) parts.push(state.analysis.summary);
+  return parts.join(" ");
+}
+
+function handleLiveTick(frame) {
+  if (!state.market || frame.symbol !== state.market.symbol || frame.interval !== state.interval) return;
+  if (frame.provider && state.market.provider && frame.provider !== state.market.provider) return;
+  const updated = state.charts ? updateLiveCandle(state.charts, frame, state.interval) : false;
+  if (!updated) return;
+  state.liveTick = frame;
+  setText("overview-price", formatNumber(frame.quote, 2));
+  const liveProvider = frame.provider || state.market.provider;
+  setSourceBadge(
+    "data-source",
+    `Chart: ${providerLabel(liveProvider)} (live tick)`,
+    "live"
+  );
+  setText("data-source-detail", liveDataNote(frame));
+  setText("data-note", liveDataNote(frame));
+  renderLiveStatus("live", {
+    provider: liveProvider,
+    message: "Validated public tick is updating the current candle.",
+    lastTickAt: frame.received_at,
+  });
+  setMarketStatusBadge("ok");
+}
+
+function startLiveStream(market) {
+  stopLiveStream({ render: false });
+  const target = liveTarget(market);
+  if (!target) {
+    const unavailable = Boolean(market) && (
+      market.source !== "demo"
+      && market.provider_status !== "ok"
+    );
+    renderLiveStatus(unavailable ? "unavailable" : "historical", {
+      message: unavailable
+        ? "The historical provider was unavailable, so no live tick stream is started."
+        : "Live ticks are not available for this provider, instrument, or locally aggregated timeframe.",
+    });
+    setMarketStatusBadge(unavailable ? "error" : "pending");
+    return;
+  }
+  if (!state.liveClient) {
+    state.liveClient = createLiveTickClient({
+      onTick: handleLiveTick,
+      onStatus: handleLiveStatus,
+    });
+  }
+  state.liveClient.start(target);
+}
+
+function stopLiveStream({ render = true } = {}) {
+  if (state.liveClient) state.liveClient.stop();
+  if (render && state.market) {
+    renderLiveStatus("historical", {
+      message: "Live ticks stopped. Indicators and reports use completed historical candles only.",
+    });
+    setMarketStatusBadge("pending");
+  }
+}
+
+function resumeLiveStream() {
+  if (state.market && state.charts) startLiveStream(state.market);
+}
+
 async function loadMarketAndAnalysis() {
   const requestId = ++loadSequence;
+  stopLiveStream({ render: false });
   state.market = null;
   state.analysis = null;
   state.interval = null;
+  state.liveTick = null;
   if (state.charts) clearAllCharts(state.charts);
+  renderLiveStatus("connecting", { message: "Loading historical candles…" });
+  renderOverview();
 
   setBadge("data-status", "Loading…", "pending");
   setSourceBadge("data-source", "Chart: checking source…", "unavailable");
@@ -233,7 +442,7 @@ async function loadMarketAndAnalysis() {
     );
     setSourceBadge(
       "data-source",
-      `Chart: ${sourceLabel(market.source, market.provider_status)}`,
+      `Chart: ${sourceLabel(market.source, market.provider_status, market.provider)}`,
       sourceKind(market.source)
     );
     setText("data-source-detail", sourceNote(market));
@@ -242,14 +451,23 @@ async function loadMarketAndAnalysis() {
       `${market.note} ${market.candles.length} candles loaded. ${analysis.summary}`
     );
     renderAnalysis(analysis, state.interval);
+    pushRecentActivity(`Loaded ${market.symbol} · ${market.interval} (${sourceLabel(market.source, market.provider_status, market.provider)})`);
+    renderOverview();
+    syncWorkspaceContext();
     redrawCharts();
+    startLiveStream(market);
   } catch (error) {
     if (requestId !== loadSequence) return;
     setBadge("data-status", "Request failed", "error");
     setSourceBadge("data-source", "Chart: unavailable", "unavailable");
     setText("data-source-detail", "The chart source could not be verified.");
     setText("data-note", error.message);
+    renderLiveStatus("unavailable", {
+      message: "Historical data could not be loaded; no live tick stream was started.",
+    });
     showAnalysisError("Analysis could not be loaded: " + error.message);
+    pushRecentActivity("Market analysis could not be loaded.");
+    renderOverview();
   }
 }
 
@@ -259,11 +477,18 @@ function sourceKind(source) {
   return "unavailable";
 }
 
-function sourceLabel(source, providerStatus) {
+function providerLabel(provider) {
+  if (provider === DERIV_PROVIDER_NAME) return DERIV_PROVIDER_NAME;
+  if (provider === KRAKEN_PROVIDER_NAME) return KRAKEN_PROVIDER_NAME;
+  if (provider === "Yahoo Finance") return "Public market data (Yahoo Finance)";
+  if (provider === "Demo data") return "Demo/simulated data";
+  return provider || "Public market data";
+}
+
+function sourceLabel(source, providerStatus, provider) {
   if (source === "live") {
-    return providerStatus === "fallback"
-      ? "Public data unavailable · demo fallback"
-      : "Public market data (Yahoo Finance)";
+    const label = providerLabel(provider);
+    return providerStatus === "fallback" ? `${label} (fallback)` : label;
   }
   if (source === "demo") {
     return providerStatus === "fallback"
@@ -273,8 +498,8 @@ function sourceLabel(source, providerStatus) {
   return "Data unavailable";
 }
 
-function humanSource(source, providerStatus) {
-  return sourceLabel(source, providerStatus);
+function humanSource(source, providerStatus, provider) {
+  return sourceLabel(source, providerStatus, provider);
 }
 
 function formatUtcShort(value) {
@@ -293,6 +518,12 @@ function sourceNote(data) {
   if (data.provider_status === "fallback" && data.provider_error) {
     parts.push(`Provider failure: ${data.provider_error}.`);
   }
+  if (data.provider === DERIV_PROVIDER_NAME) {
+    parts.push("Deriv candles have no volume, so volume indicators are unavailable.");
+  }
+  if (data.provider === KRAKEN_PROVIDER_NAME) {
+    parts.push("Kraken supplies volume; the newest daily or shorter candle is not yet committed.");
+  }
   if (data.latest_candle_complete === false) {
     parts.push("The newest chart candle may still be in progress; bot decisions use completed candles only.");
   } else if (data.latest_candle_complete === true) {
@@ -303,6 +534,71 @@ function sourceNote(data) {
     parts.push("Simulated data is not real market prices.");
   }
   return parts.join(" ");
+}
+
+function pushRecentActivity(message) {
+  state.recentActivity.unshift({ time: new Date().toISOString(), message });
+  state.recentActivity = state.recentActivity.slice(0, 6);
+}
+
+function renderOverview() {
+  const market = state.market;
+  const analysis = state.analysis;
+  const latest = market?.candles?.length ? market.candles[market.candles.length - 1] : null;
+
+  setText(
+    "overview-headline",
+    market ? `${market.symbol} · ${market.interval}` : "Waiting for market data…"
+  );
+  setText(
+    "overview-description",
+    market
+      ? `${market.note} ${analysis?.summary || ""}`.trim()
+      : "Choose a symbol, timeframe, and history window to build the briefing."
+  );
+  setText(
+    "overview-price",
+    state.liveTick ? formatNumber(state.liveTick.quote, 2) : latest ? formatNumber(latest.close, 2) : "—"
+  );
+  setText(
+    "overview-source",
+    state.liveTick && state.liveStatus === "live"
+      ? `${providerLabel(state.liveTick.provider || market?.provider || DERIV_PROVIDER_NAME)} (live tick)`
+      : market ? sourceLabel(market.source, market.provider_status, market.provider) : "Data source pending"
+  );
+  setText("overview-market-candles", market ? `${market.candles.length} candles` : "—");
+  setText(
+    "overview-updated",
+    state.recentActivity.length ? formatUtcShort(state.recentActivity[0].time) : "Not loaded yet"
+  );
+  setText(
+    "overview-trend",
+    analysis ? humanize(analysis.trend?.direction, "unavailable").toUpperCase() : "—"
+  );
+  setText(
+    "overview-patterns",
+    analysis
+      ? `${Number.isFinite(analysis.patterns?.count) ? analysis.patterns.count : (analysis.patterns?.patterns || []).length} found`
+      : "—"
+  );
+  setText(
+    "overview-volatility",
+    analysis ? humanize(analysis.volatility?.classification, "insufficient") : "—"
+  );
+  setText("overview-trend-detail", analysis ? display(analysis.explanations?.observations, "Unavailable.") : "—");
+  setText("overview-volume-detail", analysis ? display(analysis.explanations?.volume, "Unavailable.") : "—");
+  setText("overview-quality-detail", analysis ? display(analysis.explanations?.data_quality, "Unavailable.") : "—");
+  renderList(
+    "overview-recent",
+    state.recentActivity.map((item) => `${formatUtcShort(item.time)} · ${item.message}`),
+    "No activity yet."
+  );
+}
+
+function syncWorkspaceContext() {
+  const params = currentParams();
+  setText("workspace-symbol", params.symbol);
+  setText("workspace-interval", params.interval);
 }
 
 // Ordinary question words must never be promoted to ticker symbols. The selected
@@ -461,11 +757,24 @@ export function chatMetaFromResponse(response) {
   const providerStatus = response.provider_status
     || report?.provider_status
     || (response.source === "demo" ? "fallback" : "ok");
-  meta.push(humanSource(response.source, providerStatus));
+  const provider = response.provider || report?.provider || multi?.provider || null;
+  const sourceText = humanSource(response.source, providerStatus, provider);
+  meta.push(response.source === "live" ? `${sourceText} (historical snapshot)` : sourceText);
   const providerError = response.provider_error || report?.provider_error;
   if (providerStatus === "fallback" && providerError) {
     meta.push(`Provider failure: ${providerError}`);
   }
+  const snapshotTime = report?.fetched_at
+    || response.multi_timeframe?.timeframe_reports?.[0]?.report?.fetched_at;
+  if (snapshotTime) meta.push(`Snapshot: ${formatUtcShort(snapshotTime)}`);
+  const freshness = report?.freshness_seconds
+    ?? response.multi_timeframe?.timeframe_reports?.[0]?.report?.freshness_seconds;
+  if (Number.isFinite(Number(freshness))) {
+    meta.push(`freshness: ${Math.max(0, Math.round(Number(freshness)))}s ago`);
+  }
+  const dataMode = report?.data_mode
+    || response.multi_timeframe?.timeframe_reports?.[0]?.report?.data_mode;
+  if (dataMode) meta.push(`data mode: ${humanize(dataMode)}`);
   if (report) {
     meta.push(`uncertainty: ${report.uncertainty}`);
     meta.push(`data quality: ${report.data_quality}`);
@@ -658,6 +967,8 @@ async function handleTrade(event) {
   try {
     const account = await api.placePaperTrade(payload);
     renderAccount(account);
+    pushRecentActivity(`Simulated ${payload.side} recorded for ${payload.symbol}.`);
+    renderOverview();
     setText(
       "trade-feedback",
       `Simulated ${payload.side} recorded at ${priceValue ? formatMoney(payload.price) : "the latest close"} and saved locally. No real order was placed.`
@@ -857,6 +1168,8 @@ async function handleBotStart() {
     const status = await api.startBot({ ...params, ...botSettingsPayload() });
     renderBotStatus(status);
     scheduleBotPolling(status.status);
+    pushRecentActivity("Educational paper-trading bot started.");
+    renderOverview();
     setText(
       "bot-feedback",
       "Bot started. It analyses one selected-chart candle at a time; all orders are simulated."
@@ -884,6 +1197,8 @@ async function handleBotStop() {
     const status = await api.stopBot();
     renderBotStatus(status);
     scheduleBotPolling(status.status);
+    pushRecentActivity("Educational paper-trading bot stopped.");
+    renderOverview();
     setText("bot-feedback", "Bot stopped. No further simulated orders will be submitted.");
   } catch (error) {
     setText("bot-feedback", error.message);
@@ -947,7 +1262,7 @@ function applyTheme(theme) {
 }
 
 function setupThemeToggle() {
-  applyTheme(savedTheme() || "dark");
+  applyTheme(savedTheme() || "light");
   const button = document.getElementById("theme-toggle");
   button.addEventListener("click", () => {
     const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
@@ -962,8 +1277,114 @@ function setupThemeToggle() {
   });
 }
 
+const VIEW_META = {
+  overview: ["Overview", "A clear view of the market you are studying."],
+  markets: ["Markets", "Select the symbol, timeframe, and history behind every reading."],
+  charts: ["Charts", "Interactive candlesticks and optional technical panels."],
+  analysis: ["Market Analysis", "Evidence, patterns, and plain-language observations."],
+  workspace: ["Trading Workspace", "Plan a future demo trade. No order is placed here."],
+  connections: ["Connections", "Platform linking is a future capability, not an active integration."],
+  paper: ["Paper Trading", "Virtual funds and the educational robot, kept separate."],
+  settings: ["Settings", "Appearance and workspace preferences."],
+};
+
+const CHART_SLOTS = {
+  overview: "overview-chart-slot",
+  charts: "charts-chart-slot",
+  workspace: "workspace-chart-slot",
+};
+
+function showView(view, scrollToTop = false) {
+  const target = Object.prototype.hasOwnProperty.call(VIEW_META, view) ? view : "overview";
+  document.querySelectorAll("[data-view]").forEach((section) => {
+    section.hidden = section.dataset.view !== target;
+  });
+  document.querySelectorAll(".nav-item[data-view-target]").forEach((button) => {
+    const active = button.dataset.viewTarget === target;
+    button.classList.toggle("is-active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+
+  const chart = document.getElementById("chart-section");
+  const slotId = CHART_SLOTS[target];
+  const slot = slotId ? document.getElementById(slotId) : null;
+  if (chart && slot && chart.parentElement !== slot) slot.appendChild(chart);
+  if (state.charts) {
+    requestAnimationFrame(() => resizeCharts(state.charts));
+  }
+
+  if (slot) {
+    if (!["connecting", "live", "reconnecting", "stale"].includes(state.liveStatus)) {
+      resumeLiveStream();
+    }
+  } else {
+    stopLiveStream();
+  }
+
+  const title = document.getElementById("page-title");
+  const subtitle = document.getElementById("page-subtitle");
+  if (title) setText("page-title", VIEW_META[target][0]);
+  if (subtitle) setText("page-subtitle", VIEW_META[target][1]);
+  if (scrollToTop) window.scrollTo({ top: 0, behavior: "smooth" });
+  if (window.history?.replaceState) window.history.replaceState(null, "", `#${target}`);
+}
+
+function setupNavigation() {
+  document.querySelectorAll("[data-view-target]").forEach((button) => {
+    button.addEventListener("click", () => showView(button.dataset.viewTarget, true));
+  });
+  const initial = window.location.hash.replace(/^#/, "");
+  showView(Object.prototype.hasOwnProperty.call(VIEW_META, initial) ? initial : "overview");
+}
+
+function setupWatchlist() {
+  document.querySelectorAll("[data-watch-symbol]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const symbol = button.dataset.watchSymbol;
+      if (!symbol) return;
+      document.getElementById("symbol-input").value = symbol;
+      document.getElementById("trade-symbol").value = symbol;
+      document.querySelectorAll("[data-watch-symbol]").forEach((item) => {
+        item.classList.toggle("is-selected", item === button);
+      });
+      syncWorkspaceContext();
+      showView("overview");
+      loadMarketAndAnalysis();
+    });
+  });
+}
+
+function setupWorkspaceContext() {
+  syncWorkspaceContext();
+  ["symbol-input", "interval-select"].forEach((id) => {
+    const element = document.getElementById(id);
+    element.addEventListener("input", syncWorkspaceContext);
+    element.addEventListener("change", syncWorkspaceContext);
+  });
+  document.getElementById("settings-theme-toggle").addEventListener("click", () => {
+    document.getElementById("theme-toggle").click();
+  });
+}
+
+function setupLiveLifecycle() {
+  window.addEventListener("pagehide", () => stopLiveStream({ render: false }));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopLiveStream({ render: false });
+      return;
+    }
+    const visible = [...document.querySelectorAll("[data-view]")].find((section) => !section.hidden);
+    if (visible && CHART_SLOTS[visible.dataset.view]) resumeLiveStream();
+  });
+}
+
 function setupEvents() {
   document.getElementById("load-button").addEventListener("click", loadMarketAndAnalysis);
+  const providerSelect = document.getElementById("provider-select");
+  if (providerSelect) {
+    providerSelect.addEventListener("change", () => loadMarketAndAnalysis());
+  }
   document.getElementById("trade-form").addEventListener("submit", handleTrade);
   document.getElementById("account-reset").addEventListener("click", handleReset);
   setupAccountRefresh();
@@ -980,10 +1401,16 @@ function setupEvents() {
     "toggle-pattern-markers",
   ].forEach((id) => document.getElementById(id).addEventListener("change", redrawCharts));
   setupThemeToggle();
+  setupWorkspaceContext();
+  setupWatchlist();
+  setupNavigation();
+  setupLiveLifecycle();
 }
 
 export function initDashboard() {
   setupEvents();
+  renderLiveStatus("historical");
+  renderOverview();
   try {
     state.charts = createCharts({
       priceElement: document.getElementById("price-chart"),

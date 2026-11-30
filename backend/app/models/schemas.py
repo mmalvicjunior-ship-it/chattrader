@@ -5,7 +5,7 @@ All responses include an explicit educational disclaimer where interpretation is
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -30,11 +30,16 @@ class MarketDataResponse(BaseModel):
     interval: str
     range: str
     source: Literal["live", "demo"]
+    provider: str = "Yahoo Finance"
     candles: list[Candle]
     note: str
     provider_status: Literal["ok", "fallback"] = "ok"
     provider_error: str | None = None
     latest_candle_complete: bool | None = None
+    fetched_at: str | None = None
+    freshness_seconds: float | None = None
+    data_mode: str = "historical_snapshot"
+    connection_type: str = "public_https"
 
 
 class SeriesPoint(BaseModel):
@@ -108,6 +113,7 @@ class AnalysisResponse(BaseModel):
     interval: str
     range: str
     source: Literal["live", "demo"]
+    provider: str = "Yahoo Finance"
     moving_averages: dict[str, list[SeriesPoint]]
     rsi: list[SeriesPoint]
     macd: MacdData
@@ -126,6 +132,10 @@ class AnalysisResponse(BaseModel):
     provider_status: Literal["ok", "fallback"] = "ok"
     provider_error: str | None = None
     latest_candle_complete: bool | None = None
+    fetched_at: str | None = None
+    freshness_seconds: float | None = None
+    data_mode: str = "historical_snapshot"
+    connection_type: str = "public_https"
 
 
 ChatRole = Literal["user", "assistant"]
@@ -167,12 +177,18 @@ class StructuredAnalysisReport(BaseModel):
     range: str
     source: Literal["live", "demo"]
     source_label: str
+    provider: str = "Yahoo Finance"
     evidence: list[EvidenceItem]
     uncertainty: UncertaintyLevel
     data_quality: DataQualityLabel
     data_notes: list[str]
     provider_status: Literal["ok", "fallback"] = "ok"
     provider_error: str | None = None
+    fetched_at: str | None = None
+    freshness_seconds: float | None = None
+    data_mode: str = "historical_snapshot"
+    connection_type: str = "public_https"
+    latest_candle_complete: bool | None = None
     disclaimer: str = Field(default=EDUCATIONAL_DISCLAIMER)
 
 
@@ -186,6 +202,7 @@ class MultiTimeframeReport(BaseModel):
     symbol: str
     range: str
     source: Literal["live", "demo"]
+    provider: str = "Yahoo Finance"
     intervals: list[str]
     timeframe_reports: list[TimeframeReport]
     agreement: AgreementLabel
@@ -198,6 +215,7 @@ class ChatResponse(BaseModel):
     answer: str
     intent: str
     source: DataSourceLabel
+    provider: str | None = None
     needs_clarification: bool = False
     follow_up_questions: list[str] = Field(default_factory=list)
     report: StructuredAnalysisReport | None = None
@@ -207,6 +225,99 @@ class ChatResponse(BaseModel):
     resolved_range: str | None = None
     context_inferred: bool = False
     disclaimer: str = Field(default=EDUCATIONAL_DISCLAIMER)
+
+
+class DerivIntegrationStatus(BaseModel):
+    """Live status of the read-only Deriv public market-data integration."""
+
+    provider: str
+    status: Literal["not_tested", "connected", "unavailable"]
+    detail: str
+    last_success_at: str | None = None
+    last_error: str | None = None
+    last_symbol: str | None = None
+    last_candle_count: int = 0
+    success_count: int = 0
+    authentication_required: bool = False
+    markets: list[str] = Field(default_factory=list)
+    timeframes: list[str] = Field(default_factory=list)
+    max_candles: int = 0
+    rate_limit_note: str = ""
+    live_stream: dict[str, Any] = Field(default_factory=dict)
+    documentation: str = ""
+
+
+ProviderCapability = Literal[
+    "historical_candles",
+    "live_ticks",
+    "account_info",
+    "demo_account_documented",
+    "order_placement",
+]
+
+
+class ProviderCapabilities(BaseModel):
+    historical_candles: bool = False
+    live_ticks: bool = False
+    account_info: bool = False
+    demo_account_documented: bool = False
+    order_placement: bool = False
+
+
+class ProviderDescriptor(BaseModel):
+    """Static, documented provider metadata exposed to the Connections page."""
+
+    id: str
+    name: str
+    logo: str = ""
+    readiness: str
+    role: str = "external"
+    visible: bool = True
+    connection_type: str
+    capabilities: ProviderCapabilities
+    markets: list[str] = Field(default_factory=list)
+    timeframes: list[str] = Field(default_factory=list)
+    instruments: list[str] = Field(default_factory=list)
+    credentials: str
+    cost: str
+    documentation: str
+    note: str
+
+
+class ProviderStatusResponse(BaseModel):
+    """Current connection state for one provider. Never assumes success."""
+
+    provider_id: str
+    provider: str
+    status: Literal[
+        "connected", "not_tested", "requires_credentials", "planned", "unavailable"
+    ]
+    detail: str
+    readiness: str
+    role: str = "external"
+    visible: bool = True
+    connection_type: str
+    implemented: bool
+    capabilities: ProviderCapabilities
+    last_success_at: str | None = None
+    last_error: str | None = None
+    last_symbol: str | None = None
+    last_candle_count: int = 0
+    success_count: int = 0
+    data_freshness_seconds: float | None = None
+    markets: list[str] = Field(default_factory=list)
+    timeframes: list[str] = Field(default_factory=list)
+    instruments: list[str] = Field(default_factory=list)
+    rate_limit_note: str = ""
+    streaming: dict[str, Any] = Field(default_factory=dict)
+    documentation: str = ""
+    credentials: str = ""
+    cost: str = ""
+
+
+class ProviderDirectoryResponse(BaseModel):
+    providers: list[ProviderDescriptor] = Field(default_factory=list)
+    statuses: list[ProviderStatusResponse] = Field(default_factory=list)
 
 
 PAPER_DISCLAIMER = (

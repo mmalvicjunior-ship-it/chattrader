@@ -30,6 +30,7 @@ function textOf(element) {
 
 test("source display IDs exist in the dashboard markup", () => {
   for (const id of [
+    "provider-select",
     "data-source",
     "data-source-detail",
     "bot-source",
@@ -46,11 +47,29 @@ test("source display IDs exist in the dashboard markup", () => {
 
 test("dashboard labels live, demo, fallback, and unavailable sources safely", () => {
   assert.ok(dashboard.includes("Public market data (Yahoo Finance)"));
+  assert.ok(dashboard.includes("Deriv public market data"));
   assert.ok(dashboard.includes("Demo/simulated data (provider fallback)"));
   assert.ok(dashboard.includes("Data unavailable"));
   assert.ok(dashboard.includes("values may be delayed"));
+  assert.ok(dashboard.includes("Deriv candles have no volume"));
+  assert.ok(dashboard.includes("Kraken public market data"));
+  assert.ok(dashboard.includes("Kraken supplies volume"));
+  assert.ok(dashboard.includes("LIVE_PROVIDERS"));
+  assert.ok(dashboard.includes("provider-select"));
+  assert.ok(!dashboard.includes("Validated Deriv tick at"));
+  assert.ok(!dashboard.includes("Public data unavailable · demo fallback"));
   assert.ok(!/guaranteed real[- ]time/i.test(dashboard));
   assert.ok(!dashboard.includes("innerHTML"));
+});
+
+test("provider selector defaults to Deriv and offers Kraken opt-in", () => {
+  const selector = index.match(/<select id="provider-select">([\s\S]*?)<\/select>/);
+  assert.ok(selector, "provider selector is missing from index.html");
+  assert.match(selector[1], /<option value="deriv" selected>/);
+  assert.match(selector[1], /<option value="kraken">/);
+  assert.ok(index.includes("Deriv is the default; Kraken supports curated crypto pairs."));
+  assert.ok(dashboard.includes('provider: provider ? provider.value : "deriv"'));
+  assert.ok(dashboard.includes("providerSelect.addEventListener(\"change\", () => loadMarketAndAnalysis())"));
 });
 
 test("timeframe selector offers the backend-supported 4h aggregation", () => {

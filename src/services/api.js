@@ -1,0 +1,370 @@
+// Backend API client. Override the base URL with window.CHART_APP_API_BASE_URL
+// before the module scripts load (see README).
+export const backendBaseUrl =
+  (typeof window !== "undefined" && window.CHART_APP_API_BASE_URL) ||
+  "http://127.0.0.1:8000";
+
+export const API_TIMEOUT_MS = 8000;
+// Explorer and comparison requests can fetch several independent public
+// snapshots. They need a longer budget than a single chart request.
+export const MARKET_INTELLIGENCE_TIMEOUT_MS = 60000;
+
+function normalizeHeaders(headers) {
+  if (!headers) return {};
+  if (typeof headers.entries === "function") {
+    return Object.fromEntries(headers.entries());
+  }
+  return headers;
+}
+
+function readCookie(name) {
+  if (typeof document === "undefined" || !document.cookie) return "";
+  const prefix = `${name}=`;
+  for (const part of document.cookie.split(";")) {
+    const value = part.trim();
+    if (value.startsWith(prefix)) {
+      return decodeURIComponent(value.slice(prefix.length));
+    }
+  }
+  return "";
+}
+
+function readableDetail(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(readableDetail).filter(Boolean).join("; ");
+  if (value && typeof value === "object") {
+    return Object.entries(value)
+      .map(([key, item]) => `${key}: ${readableDetail(item)}`)
+      .filter(Boolean)
+      .join("; ");
+  }
+  return value === null || value === undefined ? "" : String(value);
+}
+
+async function requestJson(path, options = {}) {
+  const {
+    body,
+    timeoutMs = API_TIMEOUT_MS,
+    signal,
+    headers: callerHeaders,
+    ...rest
+  } = options;
+  const controller = new AbortController();
+  const limit = Math.max(1, Number(timeoutMs) || API_TIMEOUT_MS);
+  let timedOut = false;
+  let forwardAbort = null;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("timeout"));
+  }, limit);
+
+  if (signal) {
+    forwardAbort = () => controller.abort(signal.reason);
+    if (signal.aborted) forwardAbort();
+    else signal.addEventListener("abort", forwardAbort, { once: true });
+  }
+
+  let response;
+  let text;
+  try {
+    const method = String(rest.method || "GET").toUpperCase();
+    const csrfToken =
+      method === "GET" || method === "HEAD" || method === "OPTIONS"
+        ? ""
+        : readCookie("chattrader_csrf");
+    response = await fetch(`${backendBaseUrl}${path}`, {
+      ...rest,
+      credentials: "include",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        ...(csrfToken ? { "X-CSRF-Token": csrfToken } : {}),
+        ...normalizeHeaders(callerHeaders),
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    text = await response.text();
+  } catch (error) {
+    if (timedOut) {
+      throw new Error(
+        `The backend did not respond within ${limit} ms. Check the connection and try again.`
+      );
+    }
+    if (signal && signal.aborted) {
+      throw new Error("The request was cancelled.");
+    }
+    throw new Error(`Cannot reach backend at ${backendBaseUrl}: ${error.message}`);
+  } finally {
+    clearTimeout(timeoutId);
+    if (signal && forwardAbort) {
+      signal.removeEventListener("abort", forwardAbort);
+    }
+  }
+
+  let payload;
+  try {
+    payload = text ? JSON.parse(text) : {};
+  } catch {
+    payload = { detail: text };
+  }
+  if (!response.ok) {
+    const error = new Error(
+      readableDetail(payload.detail) || payload.message || `API error ${response.status}`
+    );
+    error.status = response.status;
+    error.payload = payload;
+    if (
+      response.status === 401 &&
+      typeof window !== "undefined" &&
+      typeof window.dispatchEvent === "function" &&
+      !path.startsWith("/api/auth/")
+    ) {
+      window.dispatchEvent(new CustomEvent("chattrader:unauthorized"));
+    }
+    throw error;
+  }
+  return payload;
+}
+
+function query(params) {
+  return new URLSearchParams(params).toString();
+}
+
+function validateMarketDataResponse(market, params) {
+  const providerLabels = {
+    deriv: "Deriv",
+    kraken: "Kraken",
+    "yahoo-finance": "Yahoo Finance",
+  };
+  const provider = providerLabels[String(params?.provider || "deriv").toLowerCase()]
+    || "Selected provider";
+  const symbol = String(params?.symbol || "").trim().toUpperCase();
+  const fail = (reason) => {
+    throw new Error(
+      `${provider} historical data${symbol ? ` for ${symbol}` : ""}: ${reason}`
+    );
+  };
+
+  if (!market || typeof market !== "object" || Array.isArray(market)) {
+    fail("the backend returned an invalid response.");
+  }
+  if (String(market.symbol || "").toUpperCase() !== symbol) {
+    fail(`the backend returned an unexpected symbol (${market.symbol || "missing"}).`);
+  }
+  if (String(market.interval || "").toLowerCase() !== String(params?.interval || "").toLowerCase()) {
+    fail(`the backend returned an unexpected timeframe (${market.interval || "missing"}).`);
+  }
+  if (!["live", "demo"].includes(market.source)) {
+    fail("the response did not identify a valid historical-data source.");
+  }
+  if (!Array.isArray(market.candles) || market.candles.length === 0) {
+    fail("the provider returned no historical candles.");
+  }
+  if (market.source === "demo" &&
+      (market.provider !== "Demo data" || market.provider_status !== "fallback")) {
+    fail("simulated data was not identified as a labelled fallback.");
+  }
+  if (market.source === "live" &&
+      (!market.provider || market.provider === "Demo data" ||
+        !["ok", "fallback"].includes(market.provider_status))) {
+    fail("the live source could not be verified.");
+  }
+  if (String(params?.provider || "").toLowerCase() === "kraken" &&
+      (market.source !== "live" || market.provider !== "Kraken public market data")) {
+    fail("the response did not come from the selected Kraken market.");
+  }
+
+  let previousTime = -Infinity;
+  for (const candle of market.candles) {
+    const time = typeof candle?.time === "number"
+      ? candle.time * 1000
+      : Date.parse(String(candle?.time || ""));
+    const open = Number(candle?.open);
+    const high = Number(candle?.high);
+    const low = Number(candle?.low);
+    const close = Number(candle?.close);
+    const volume = Number(candle?.volume);
+    if (!Number.isFinite(time) || time <= previousTime ||
+        ![open, high, low, close].every((price) => Number.isFinite(price) && price > 0) ||
+        !Number.isFinite(volume) || volume < 0 ||
+        high < Math.max(open, low, close) || low > Math.min(open, high, close)) {
+      fail("the backend returned invalid or unordered OHLC candles.");
+    }
+    previousTime = time;
+  }
+
+  return market;
+}
+
+export function checkHealth(options = {}) {
+  return requestJson("/api/health", options);
+}
+
+export function getMarketData(params, options = {}) {
+  return requestJson(`/api/market/data?${query(params)}`, options)
+    .then((market) => validateMarketDataResponse(market, params));
+}
+
+export function getAnalysis(params, options = {}) {
+  return requestJson(`/api/analysis?${query(params)}`, options);
+}
+
+export function getDerivIntegrationStatus(options = {}) {
+  return requestJson("/api/integrations/deriv", options);
+}
+
+export function testDerivIntegration(options = {}) {
+  return requestJson("/api/integrations/deriv/test", {
+    ...options,
+    method: "POST",
+  });
+}
+
+export function getProviderDirectory(options = {}) {
+  return requestJson("/api/providers", options);
+}
+
+// Market intelligence uses the registry-owned catalogue and the existing
+// historical provider chain. These calls may load several markets, so they use
+// the longer dedicated timeout instead of the single-chart budget.
+export function getMarketCatalog(options = {}) {
+  return requestJson("/api/market/catalog", {
+    ...options,
+    timeoutMs: options.timeoutMs ?? MARKET_INTELLIGENCE_TIMEOUT_MS,
+  });
+}
+
+export function exploreMarkets(payload, options = {}) {
+  return requestJson("/api/market/explorer", {
+    ...options,
+    method: "POST",
+    body: payload,
+    timeoutMs: options.timeoutMs ?? MARKET_INTELLIGENCE_TIMEOUT_MS,
+  });
+}
+
+export function compareMarkets(payload, options = {}) {
+  return requestJson("/api/market/compare", {
+    ...options,
+    method: "POST",
+    body: payload,
+    timeoutMs: options.timeoutMs ?? MARKET_INTELLIGENCE_TIMEOUT_MS,
+  });
+}
+
+export function getProviderStatus(providerId, options = {}) {
+  return requestJson(`/api/providers/${encodeURIComponent(providerId)}`, options);
+}
+
+export function testProvider(providerId, options = {}) {
+  return requestJson(`/api/providers/${encodeURIComponent(providerId)}/test`, {
+    ...options,
+    method: "POST",
+  });
+}
+
+export function sendChatMessage(payload, options = {}) {
+  return requestJson("/api/chat", {
+    method: "POST",
+    body: payload,
+    // A question with selected markets fetches several independent snapshots.
+    // It needs the market-intelligence budget, not the single-chart budget.
+    timeoutMs:
+      options.timeoutMs
+      ?? (Array.isArray(payload?.markets) && payload.markets.length
+        ? MARKET_INTELLIGENCE_TIMEOUT_MS
+        : API_TIMEOUT_MS),
+    ...options,
+  });
+}
+
+export function getPaperAccount(options = {}) {
+  return requestJson("/api/paper/account", options);
+}
+
+// Mark-to-market is an explicit read-only overlay. The backend never writes the
+// current price to SQLite, so failed lookups can fall back to the last fill.
+export function getMarkedPaperAccount(options = {}) {
+  return requestJson(`/api/paper/account?${query({ mark_prices: "true" })}`, options);
+}
+
+export function placePaperTrade(trade, options = {}) {
+  return requestJson("/api/paper/trade", { method: "POST", body: trade, ...options });
+}
+
+export function resetPaperAccount(options = {}) {
+  return requestJson("/api/paper/reset", { method: "POST", ...options });
+}
+
+export function getBotStatus(options = {}) {
+  return requestJson("/api/bot/status", options);
+}
+
+export function getBotSession(options = {}) {
+  return requestJson("/api/bot/session", options);
+}
+
+export function getBotHistory(options = {}) {
+  return requestJson("/api/bot/history", options);
+}
+
+export function startBot(payload, options = {}) {
+  return requestJson("/api/bot/start", { method: "POST", body: payload, ...options });
+}
+
+export function stopBot(options = {}) {
+  return requestJson("/api/bot/stop", { method: "POST", ...options });
+}
+
+export function updateBotSettings(settings, options = {}) {
+  return requestJson("/api/bot/settings", { method: "POST", body: settings, ...options });
+}
+
+// Isolated Demo Simulation Mode. These endpoints use a separate demo-only
+// account and deterministic offline prices; they never touch live paper trading.
+export function getDemoStatus(options = {}) {
+  return requestJson("/api/demo/status", options);
+}
+
+export function startDemo(options = {}) {
+  return requestJson("/api/demo/start", { method: "POST", ...options });
+}
+
+export function pauseDemo(options = {}) {
+  return requestJson("/api/demo/pause", { method: "POST", ...options });
+}
+
+export function resumeDemo(options = {}) {
+  return requestJson("/api/demo/resume", { method: "POST", ...options });
+}
+
+export function resetDemo(options = {}) {
+  return requestJson("/api/demo/reset", { method: "POST", ...options });
+}
+
+// Authentication. The backend sets an HttpOnly session cookie and a readable
+// CSRF cookie; no session token is ever returned in JSON.
+export function getCurrentUser(options = {}) {
+  return requestJson("/api/auth/me", options);
+}
+
+export function registerAccount(credentials, options = {}) {
+  return requestJson("/api/auth/register", {
+    ...options,
+    method: "POST",
+    body: credentials,
+  });
+}
+
+export function loginAccount(credentials, options = {}) {
+  return requestJson("/api/auth/login", {
+    ...options,
+    method: "POST",
+    body: credentials,
+  });
+}
+
+export function logoutAccount(options = {}) {
+  return requestJson("/api/auth/logout", { ...options, method: "POST" });
+}

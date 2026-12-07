@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Kraken">
+  <rect width="64" height="64" rx="14" fill="#5741d9"/>
+  <path d="M17 44V20h6l9 14 9-14h6v24h-7V31l-8 12h-1l-8-12v13z" fill="#fff"/>
+  <circle cx="17" cy="17" r="4" fill="#8ee8e0"/>
+  <circle cx="47" cy="17" r="4" fill="#8ee8e0"/>
+</svg>

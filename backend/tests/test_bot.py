@@ -11,6 +11,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -87,9 +88,11 @@ def install_market(
         "provider_status": provider_status,
         "provider_error": provider_error,
         "completeness_known": completeness_known,
+        "providers": [],
     }
 
-    def fake_get_ohlcv(symbol, interval, range_, *, allow_demo=True):
+    def fake_get_ohlcv(symbol, interval, range_, *, allow_demo=True, provider="deriv"):
+        holder["providers"].append(provider)
         return MarketData(
             frame=holder["frame"].copy(deep=True),
             source=holder["source"],
@@ -104,13 +107,42 @@ def install_market(
     return holder
 
 
+def install_noop_thread(monkeypatch):
+    """Track bot thread creation without running a market-data worker."""
+    created = []
+
+    class NoopThread:
+        def __init__(self, *args, **kwargs):
+            self.name = kwargs.get("name")
+            self.started = False
+            created.append(self)
+
+        def start(self):
+            self.started = True
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(
+        bot_service,
+        "threading",
+        SimpleNamespace(
+            Event=threading.Event,
+            Thread=NoopThread,
+            current_thread=threading.current_thread,
+        ),
+    )
+    return created
+
+
 def install_blocking_market(monkeypatch):
     """Market data that can be deterministically blocked and released."""
     entered = threading.Event()
     release = threading.Event()
     holder = install_market(monkeypatch)
 
-    def blocking_get_ohlcv(symbol, interval, range_, *, allow_demo=True):
+    def blocking_get_ohlcv(symbol, interval, range_, *, allow_demo=True, provider="deriv"):
+        holder["providers"].append(provider)
         entered.set()
         assert release.wait(timeout=2.0), "blocked market data was never released"
         return MarketData(
@@ -129,7 +161,7 @@ def install_blocking_market(monkeypatch):
 def start_and_trade(service, monkeypatch):
     holder = install_market(monkeypatch)
     install_bullish(monkeypatch)
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.entries == 1)
     return holder
 
@@ -288,7 +320,7 @@ def test_start_and_stop_lifecycle(service, monkeypatch):
 
     started = client.post(
         "/api/bot/start",
-        json={"symbol": "AAPL", "interval": "1d", "range": "6mo"},
+        json={"symbol": "AAPL", "interval": "1d", "range": "6mo", "provider": "yahoo-finance"},
     )
     assert started.status_code == 200
     assert started.json()["status"] in ("Starting", "Running")
@@ -301,10 +333,32 @@ def test_start_and_stop_lifecycle(service, monkeypatch):
     assert any(item["type"] == "stop" for item in stopped.json()["activity"])
 
 
+def test_bot_stays_starting_until_fresh_market_evaluation_succeeds(service, monkeypatch):
+    _, entered, release = install_blocking_market(monkeypatch)
+    install_bullish(monkeypatch)
+
+    service.start(
+        symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance"
+    )
+    assert entered.wait(1.0)
+    starting = service.status()
+    assert starting.status == "Starting"
+    assert starting.session.last_evaluated_at is None
+    assert starting.session.last_signal is None
+
+    release.set()
+    assert wait_until(lambda: service.status().status == "Running")
+    evaluated = service.status().session
+    assert evaluated.last_evaluated_at
+    assert evaluated.last_signal is not None
+    assert evaluated.last_signal.action == "buy"
+    assert evaluated.last_signal.score >= 7
+
+
 def test_duplicate_start_is_rejected(service, monkeypatch):
     install_market(monkeypatch)
     install_bullish(monkeypatch)
-    payload = {"symbol": "MSFT", "interval": "1d", "range": "6mo"}
+    payload = {"symbol": "MSFT", "interval": "1d", "range": "6mo", "provider": "yahoo-finance"}
 
     first = client.post("/api/bot/start", json=payload)
     second = client.post("/api/bot/start", json=payload)
@@ -313,10 +367,100 @@ def test_duplicate_start_is_rejected(service, monkeypatch):
     assert "already" in second.json()["detail"]
 
 
+def test_start_uses_explicit_provider_for_data_and_status(service, monkeypatch):
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+
+    response = client.post(
+        "/api/bot/start",
+        json={
+            "symbol": "BTCUSD",
+            "interval": "1d",
+            "range": "6mo",
+            "provider": "kraken",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["current_provider"] == "kraken"
+    assert body["session"]["provider"] == "kraken"
+    assert body["session"]["symbol"] == "BTCUSD"
+    assert wait_until(lambda: service.status().session.entries == 1)
+    assert holder["providers"]
+    assert all(provider == "kraken" for provider in holder["providers"])
+
+
+def test_start_rejects_unknown_provider_without_opening_session(service):
+    response = client.post(
+        "/api/bot/start",
+        json={"symbol": "AAPL", "interval": "1d", "range": "6mo", "provider": "binance"},
+    )
+
+    assert response.status_code == 400
+    assert "provider" in response.json()["detail"].lower()
+    assert client.get("/api/bot/status").json()["status"] == "Stopped"
+
+
+def test_unsupported_market_is_rejected_before_session_or_thread(service, monkeypatch):
+    threads = install_noop_thread(monkeypatch)
+
+    with pytest.raises(BotValidationError) as excinfo:
+        service.start(symbol="AAPL", provider="kraken")
+
+    detail = str(excinfo.value)
+    assert "Kraken" in detail
+    assert "AAPL" in detail
+    assert "curated market list" in detail
+    assert "BTCUSD" in detail
+    assert threads == []
+    assert service._worker is None
+    assert service.status().session is None
+    assert service.status().status == "Stopped"
+
+
+def test_api_returns_actionable_detail_for_unsupported_market(service):
+    response = client.post(
+        "/api/bot/start",
+        json={"symbol": "AAPL", "interval": "1d", "range": "6mo", "provider": "kraken"},
+    )
+
+    detail = response.json()["detail"]
+    assert response.status_code == 400
+    assert "Kraken" in detail
+    assert "AAPL" in detail
+    assert "curated market list" in detail
+    assert client.get("/api/bot/status").json()["status"] == "Stopped"
+    assert service._session is None
+    assert service._worker is None
+
+
+@pytest.mark.parametrize(
+    ("symbol", "provider"),
+    [
+        ("R50", "deriv"),
+        ("BTCUSD", "kraken"),
+        ("LINKUSD", "kraken"),
+        ("AAPL", "yahoo-finance"),
+        ("MSFT", "yahoo-finance"),
+    ],
+)
+def test_supported_markets_are_accepted(service, monkeypatch, symbol, provider):
+    threads = install_noop_thread(monkeypatch)
+
+    response = service.start(symbol=symbol, interval="1d", range_="6mo", provider=provider)
+
+    assert response.current_provider == provider
+    assert response.session.symbol == symbol
+    assert response.session.provider == provider
+    assert len(threads) == 1
+    assert threads[0].started is True
+
+
 def test_concurrent_start_requests_create_one_session(service, monkeypatch):
     install_market(monkeypatch)
     install_bullish(monkeypatch)
-    payload = {"symbol": "AAPL", "interval": "1d", "range": "6mo"}
+    payload = {"symbol": "AAPL", "interval": "1d", "range": "6mo", "provider": "yahoo-finance"}
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         responses = list(executor.map(lambda _: client.post("/api/bot/start", json=payload), range(4)))
@@ -330,7 +474,7 @@ def test_valid_signal_creates_explained_virtual_buy(service, monkeypatch):
     install_market(monkeypatch)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.entries == 1)
 
     status = service.status()
@@ -353,44 +497,89 @@ def test_conflicting_signal_is_skipped_with_explanation(service, monkeypatch):
         lambda analysis, interval: conflicting_evidence(),
     )
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
-    assert wait_until(lambda: any(item.type == "rejection" for item in service.status().activity))
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(
+        lambda: any(item.type == "analysis" for item in service.status().activity)
+    )
 
     status = service.status()
     assert status.session.entries == 0
-    rejection_messages = " ".join(
+    decision_messages = " ".join(
         item.message + " " + " ".join(item.reasons)
         for item in status.activity
-        if item.type == "rejection"
+        if item.type in ("analysis", "rejection")
     )
-    assert "conflicting" in rejection_messages.lower()
+    assert "conflicting" in decision_messages.lower()
     assert not any(trade["side"] == "buy" for trade in service.account.snapshot()["trades"])
+    # One visible strategy decision per candle: no second rejection row for the
+    # same HOLD evaluation.
+    candle_time = status.session.last_candle_time
+    decision_rows = [
+        item
+        for item in status.activity
+        if item.candle_time == candle_time and item.type in ("analysis", "rejection")
+    ]
+    assert len(decision_rows) == 1
 
 
 def test_duplicate_candle_cannot_create_another_order(service, monkeypatch):
     install_market(monkeypatch)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.entries == 1)
     time.sleep(0.15)  # several background cycles on the same candle
 
     status = service.status()
     assert status.session.entries == 1
     assert sum(1 for trade in status.account.trades if trade.side == "buy") == 1
+    # Repeated processing of the same candle must not create misleading
+    # "duplicate rejected" rejection rows.
     duplicates = [
         item
         for item in status.activity
         if item.type == "rejection" and "already evaluated" in item.message
     ]
-    assert duplicates
+    assert not duplicates
+
+
+def test_duplicate_candle_does_not_duplicate_activity_entries(service, monkeypatch):
+    """One visible strategy decision per candle; extra polling cycles do not add
+    duplicate activity entries or rejection rows."""
+    install_market(monkeypatch)
+    install_bullish(monkeypatch)
+
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.entries == 1)
+    time.sleep(0.25)  # many background cycles on the same completed candle
+
+    status = service.status()
+    analyzed_candles = [
+        item.candle_time
+        for item in status.activity
+        if item.type == "analysis" and item.candle_time
+    ]
+    # Exactly one analysis evaluation recorded for the evaluated candle even though
+    # the polling loop re-fetched the same completed candle many times.
+    assert len(analyzed_candles) == len(set(analyzed_candles))
+    replaced_c_node = [c for c in analyzed_candles if c == status.session.last_candle_time]
+    assert len(replaced_c_node) == 1
+    # No duplicate same-candle rejection rows were added by repeated attempts.
+    same_candle_rejections = [
+        item
+        for item in status.activity
+        if item.type == "rejection"
+        and item.candle_time == status.session.last_candle_time
+        and "already evaluated" in item.message
+    ]
+    assert not same_candle_rejections
 
 
 def test_session_pl_includes_unrealized_mark_to_market(service, monkeypatch):
     holder = install_market(monkeypatch)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.entries == 1)
     entry_price = holder["frame"]["close"].iloc[-1]
     holder["frame"] = lower_close(holder["frame"], 0.005)
@@ -408,11 +597,43 @@ def test_session_pl_includes_unrealized_mark_to_market(service, monkeypatch):
     assert entry_price > 0
 
 
+def test_status_account_uses_the_bot_evaluation_mark(service, monkeypatch):
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.entries == 1)
+    holder["frame"] = lower_close(holder["frame"], 0.005)
+
+    def marked_loss_visible() -> bool:
+        current = service.status().unrealized_pnl
+        return current is not None and pytest.approx(-0.5, abs=0.05) == current
+
+    assert wait_until(marked_loss_visible, timeout=1.0)
+
+    status = service.status()
+    position = next(item for item in status.account.positions if item.symbol == "AAPL")
+    assert position.valuation_status == "bot_mark"
+    assert position.current_price == pytest.approx(status.session.last_price)
+    assert position.current_price_source == "live"
+    assert status.account.valuation_status == "bot_mark"
+    assert status.account.total_unrealized_pnl == pytest.approx(
+        status.unrealized_pnl, abs=0.05
+    )
+    assert status.account.total_pnl == pytest.approx(
+        status.account.total_realized_pnl + status.account.total_unrealized_pnl,
+        abs=0.05,
+    )
+    # Bot status must not paint last-fill equity over the marked account that the
+    # browser already fetched from /api/paper/account?mark_prices=true.
+    assert status.account.total_equity == pytest.approx(status.current_equity, abs=0.05)
+
+
 def test_realized_exit_is_recorded_with_explanation(service, monkeypatch):
     holder = install_market(monkeypatch)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.entries == 1)
     install_bearish(monkeypatch)
     holder["frame"] = next_candle(holder["frame"], 0.01)
@@ -431,7 +652,7 @@ def test_max_loss_stops_bot_and_closes_bot_positions(service, monkeypatch):
     holder = install_market(monkeypatch)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo", max_session_loss=1.0)
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance", max_session_loss=1.0)
     assert wait_until(lambda: service.status().session.entries == 1)
     holder["frame"] = lower_close(holder["frame"], 0.02)
     assert wait_until(lambda: service.status().status == "Risk Limit Reached")
@@ -450,6 +671,7 @@ def test_keep_positions_policy_leaves_virtual_position_open(service, monkeypatch
 
     service.start(
         symbol="AAPL",
+        provider="yahoo-finance",
         interval="1d",
         range_="6mo",
         max_session_loss=1.0,
@@ -469,14 +691,14 @@ def test_risk_latch_does_not_restart_without_manual_start(service, monkeypatch):
     holder = install_market(monkeypatch)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo", max_session_loss=1.0)
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance", max_session_loss=1.0)
     assert wait_until(lambda: service.status().session.entries == 1)
     holder["frame"] = lower_close(holder["frame"], 0.02)
     assert wait_until(lambda: service.status().status == "Risk Limit Reached")
 
     time.sleep(0.1)
     assert service.status().status == "Risk Limit Reached"
-    restarted = service.start(symbol="AAPL", interval="1d", range_="6mo", max_session_loss=1.0)
+    restarted = service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance", max_session_loss=1.0)
     assert restarted.status in ("Starting", "Running")
     assert restarted.session.id != "bot-session-1"
 
@@ -486,7 +708,7 @@ def test_existing_virtual_position_prevents_overlap(service, monkeypatch):
     install_bullish(monkeypatch)
     service.account.buy("AAPL", 1.0, price=100.0)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.rejections >= 1)
 
     status = service.status()
@@ -502,7 +724,7 @@ def test_market_data_failure_pauses_without_trading(service, monkeypatch):
         raise RuntimeError("provider offline")
 
     monkeypatch.setattr(bot_service, "get_ohlcv", failing)
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().status == "Paused")
 
     status = service.status()
@@ -523,7 +745,7 @@ def test_backend_restart_does_not_resume_session(tmp_path, monkeypatch):
     first = AutomatedPaperTradingService(account, poll_seconds=0.01)
     holder = install_market(monkeypatch)
     install_bullish(monkeypatch)
-    first.start(symbol="AAPL", interval="1d", range_="6mo")
+    first.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: first.status().session.entries == 1)
     first.stop()
     trades_before = account.snapshot()["trades"]
@@ -540,7 +762,7 @@ def test_backend_restart_does_not_resume_session(tmp_path, monkeypatch):
 def test_history_records_completed_sessions(service, monkeypatch):
     install_market(monkeypatch)
     install_bullish(monkeypatch)
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.entries == 1)
     service.stop()
 
@@ -645,27 +867,31 @@ def test_stop_after_account_reset(service, monkeypatch):
 def test_stop_then_immediate_start_while_market_data_is_blocked(service, monkeypatch):
     _, entered, release = install_blocking_market(monkeypatch)
     install_bullish(monkeypatch)
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert entered.wait(1.0)
     try:
         stopped = service.stop()
-        assert stopped.status == "Stopped"
+        # A blocked worker cannot be joined immediately; the honest state is
+        # Stopping until the loop exits, never a silent return to Running.
+        assert stopped.status == "Stopping"
+        assert stopped.error and "still stopping" in stopped.error
         session_number = service._next_session_number
 
         with pytest.raises(BotStateError, match="previous worker"):
-            service.start(symbol="AAPL", interval="1d", range_="6mo")
+            service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
         assert service._next_session_number == session_number
         assert service._worker is not None and service._worker.thread is not None
         assert service._worker.thread.is_alive()
     finally:
         release.set()
     assert wait_until(lambda: not service._worker.thread.is_alive())
+    assert wait_until(lambda: service.status().status == "Stopped")
 
 
 def test_old_worker_cannot_operate_on_new_session(service, monkeypatch):
     _, entered, release = install_blocking_market(monkeypatch)
     install_bullish(monkeypatch)
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert entered.wait(1.0)
     service.stop()
     trades_before = service.account.snapshot()["trades"]
@@ -734,7 +960,7 @@ def test_risk_threshold_boundary_conditions(
 ):
     holder = install_market(monkeypatch)
     install_bullish(monkeypatch)
-    service.start(symbol="AAPL", interval="1d", range_="6mo", max_session_loss=limit)
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance", max_session_loss=limit)
     assert wait_until(lambda: service.status().session.entries == 1)
 
     holder["frame"] = lower_close(holder["frame"], loss_fraction)
@@ -786,6 +1012,7 @@ def test_archived_risk_stop_sessions_remain_unchanged(service, monkeypatch):
     install_bullish(monkeypatch)
     service.start(
         symbol="AAPL",
+        provider="yahoo-finance",
         interval="1d",
         range_="6mo",
         max_session_loss=1.0,
@@ -810,7 +1037,7 @@ def test_reset_detection_without_trade_ids(service, monkeypatch):
         "build_evidence_items",
         lambda analysis, interval: conflicting_evidence(),
     )
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().status == "Running")
     assert service.account.snapshot()["trades"] == []
 
@@ -909,7 +1136,7 @@ def test_bot_skips_in_progress_candle_and_uses_completed_candle(service, monkeyp
     install_market(monkeypatch, in_progress)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.entries == 1)
 
     status = service.status()
@@ -925,7 +1152,7 @@ def test_bot_accepts_a_completed_newest_candle(service, monkeypatch):
     holder = install_market(monkeypatch, frame)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.entries == 1)
 
     status = service.status()
@@ -940,7 +1167,7 @@ def test_bot_accepts_locally_completed_four_hour_data(service, monkeypatch):
     install_market(monkeypatch, frame, completeness_known=False)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="4h", range_="6mo")
+    service.start(symbol="AAPL", interval="4h", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().session.entries == 1)
 
     status = service.status()
@@ -948,19 +1175,19 @@ def test_bot_accepts_locally_completed_four_hour_data(service, monkeypatch):
     assert status.latest_candle_complete is True
 
 
-def test_bot_waits_for_unconfirmed_four_hour_data(service, monkeypatch):
-    frame = generate_demo_data("AAPL", "4h", "6mo", count=60)
-    frame.index = frame.index - pd.Timedelta(hours=5)
+def test_bot_waits_for_unconfirmed_nonaggregated_data(service, monkeypatch):
+    frame = generate_demo_data("AAPL", "1h", "6mo", count=60)
+    frame.index = frame.index - pd.Timedelta(hours=2)
     install_market(
         monkeypatch,
         frame,
-        source="demo",
+        source="live",
         provider_status="ok",
         completeness_known=False,
     )
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="4h", range_="6mo")
+    service.start(symbol="AAPL", interval="1h", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().status == "Paused")
 
     status = service.status()
@@ -987,7 +1214,7 @@ def test_bot_waits_when_completeness_is_unknown(service, monkeypatch):
     install_market(monkeypatch, completeness_known=False)
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().status == "Paused")
 
     status = service.status()
@@ -996,7 +1223,7 @@ def test_bot_waits_when_completeness_is_unknown(service, monkeypatch):
 
 
 def test_initial_demo_fallback_pauses_without_entering(service, monkeypatch):
-    install_market(
+    holder = install_market(
         monkeypatch,
         source="demo",
         provider_status="fallback",
@@ -1004,7 +1231,7 @@ def test_initial_demo_fallback_pauses_without_entering(service, monkeypatch):
     )
     install_bullish(monkeypatch)
 
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().status == "Paused")
 
     status = service.status()
@@ -1013,12 +1240,18 @@ def test_initial_demo_fallback_pauses_without_entering(service, monkeypatch):
     assert status.provider_status == "fallback"
     assert "HTTP 429" in (status.provider_error or "")
     assert any(item.type == "source" for item in status.activity)
+    assert status.session.entries == 0
+
+    holder.update(source="live", provider_status="ok", provider_error=None)
+    assert wait_until(lambda: service.status().status == "Running")
+    assert service.status().data_source == "live"
+    assert service.status().provider_status == "ok"
 
 
-def test_live_to_demo_transition_pauses_and_requires_manual_restart(service, monkeypatch):
+def test_live_to_demo_transition_pauses_and_recovers_without_trading_demo(service, monkeypatch):
     holder = install_market(monkeypatch, source="live")
     install_bullish(monkeypatch)
-    service.start(symbol="AAPL", interval="1d", range_="6mo", max_session_loss=1.0)
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance", max_session_loss=1.0)
     assert wait_until(lambda: service.status().session.entries == 1)
     entries_before = service.status().session.entries
     positions_before = service.account.snapshot()["positions"]
@@ -1049,19 +1282,13 @@ def test_live_to_demo_transition_pauses_and_requires_manual_restart(service, mon
         item["symbol"] for item in positions_before
     ]
 
-    # No automatic retry: the paused session must not resume on later polls.
-    time.sleep(0.1)
-    assert service.status().status == "Paused"
-    assert service.status().session.entries == entries_before
-
-    with pytest.raises(BotStateError, match="already paused"):
-        service.start(symbol="AAPL", interval="1d", range_="6mo")
-
+    entries_before = status.session.entries
     holder.update(source="live", provider_status="ok", provider_error=None)
-    service.stop()
-    restarted = service.start(symbol="AAPL", interval="1d", range_="6mo")
-    assert restarted.status in ("Starting", "Running")
     assert wait_until(lambda: service.status().status == "Running")
+    assert service.status().status == "Running"
+    assert service.status().session.entries == entries_before
+    assert service.status().data_source == "live"
+    assert service.status().provider_status == "ok"
 
 
 def test_newest_first_pattern_list_blocks_on_recent_bearish_candle():
@@ -1115,7 +1342,7 @@ def test_buy_validation_failure_is_logged_without_pausing(service, monkeypatch):
         raise bot_service.PaperTradingError("virtual buy validation failed")
 
     monkeypatch.setattr(service.account, "buy", reject_buy)
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
 
     assert wait_until(
         lambda: any(
@@ -1137,7 +1364,7 @@ def test_failed_entry_bookkeeping_reconciles_and_keeps_ownership(service, monkey
         raise sqlite3.OperationalError("trade capture unavailable")
 
     monkeypatch.setattr(service, "_capture_new_trades_locked", broken_capture)
-    service.start(symbol="AAPL", interval="1d", range_="6mo")
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
 
     assert wait_until(lambda: service.status().session.entries == 1)
     status = service.status()
@@ -1177,6 +1404,7 @@ def test_archived_risk_stop_has_final_marked_metrics(service, monkeypatch):
     install_bullish(monkeypatch)
     service.start(
         symbol="AAPL",
+        provider="yahoo-finance",
         interval="1d",
         range_="6mo",
         max_session_loss=1.0,
@@ -1190,3 +1418,231 @@ def test_archived_risk_stop_has_final_marked_metrics(service, monkeypatch):
     assert abs(archived["unrealized_pnl"] or 0.0) < 1e-6
     assert (archived["realized_pnl"] or 0.0) < 0
     assert abs((archived["session_pnl"] or 0.0) - archived["realized_pnl"]) < 1e-6
+
+# ---------------------------------------------------------------------------
+# Live-bot diagnostics and unavailable-volume scoring regressions
+# ---------------------------------------------------------------------------
+
+
+def test_unavailable_volume_is_excluded_from_score_denominator():
+    frame = demo_frame()
+    analysis = bullish_analysis(frame)
+    analysis["rsi"] = [{"time": "now", "value": 70.0}]
+    analysis["macd"]["histogram"] = [{"time": "now", "value": -0.5}]
+    analysis["volume"] = {
+        "observation": "below_average",
+        "relative_volume": 0.5,
+        "price_relation": "Price rose on below-average volume.",
+    }
+    with_volume = evaluate_signal(analysis, bullish_evidence(), float(frame["close"].iloc[-1]))
+    assert with_volume.available_checks == 9
+    assert with_volume.required_score == 7
+    assert with_volume.action == "hold"
+    assert with_volume.score == 6
+
+    analysis["volume"] = {
+        "observation": "unavailable",
+        "relative_volume": None,
+        "volume_ma": None,
+        "price_relation": "Volume is unavailable from this provider.",
+    }
+    without_volume = evaluate_signal(analysis, bullish_evidence(), float(frame["close"].iloc[-1]))
+    assert without_volume.available_checks == 8
+    assert without_volume.required_score == 6
+    assert without_volume.score == 6
+    assert without_volume.action == "buy"
+    assert any("excluded" in note.lower() for note in without_volume.notes)
+
+
+def test_bot_records_hold_diagnostics_and_analysis_activity(service, monkeypatch):
+    install_market(monkeypatch)
+    install_bearish(monkeypatch)
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.last_signal is not None)
+
+    status = service.status()
+    signal = status.session.last_signal
+    assert signal.action == "hold"
+    assert signal.available_checks == 9
+    assert signal.required_score == 7
+    assert signal.checks
+    assert signal.blockers
+    assert signal.order_result and "No order" in signal.order_result
+    assert signal.provider == "yahoo-finance"
+    assert signal.candle_complete is True
+    assert status.session.recent_signals
+    assert status.recent_signals
+    assert signal.hard_blockers
+    assert signal.decision_reason.startswith("HOLD:")
+    # One visible strategy decision per candle for a HOLD: a single analysis row
+    # and no duplicate rejection row for the same candle.
+    decision_rows = [
+        item
+        for item in status.activity
+        if item.candle_time == signal.candle_time
+        and item.type in ("analysis", "rejection")
+    ]
+    assert len(decision_rows) == 1
+    assert decision_rows[0].type == "analysis"
+    assert "HOLD" in decision_rows[0].message
+    assert "No simulated entry" in decision_rows[0].message
+
+
+def test_live_mark_updates_unrealized_pnl_without_new_candle(service, monkeypatch):
+    frame = demo_frame()
+    base_price = float(frame["close"].iloc[-1])
+    holder = {"mark_price": base_price}
+
+    def fake_get_ohlcv(symbol, interval, range_, *, allow_demo=True, provider="deriv"):
+        changed = frame.copy(deep=True)
+        if interval == "1m":
+            last = changed.iloc[-1].copy()
+            last["close"] = holder["mark_price"]
+            last["high"] = max(float(last["high"]), holder["mark_price"])
+            last["low"] = min(float(last["low"]), holder["mark_price"])
+            changed.iloc[-1] = last
+        return MarketData(
+            frame=changed,
+            source="live",
+            symbol=symbol,
+            provider_symbol=symbol,
+            provider_status="ok",
+            completeness_known=True,
+        )
+
+    monkeypatch.setattr(bot_service, "get_ohlcv", fake_get_ohlcv)
+    install_bullish(monkeypatch)
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.entries == 1)
+    before = service.status()
+    candle_time = before.session.last_candle_time
+
+    holder["mark_price"] = base_price * 1.02
+    assert wait_until(
+        lambda: service.status().session.last_mark_price is not None
+        and abs(service.status().session.last_mark_price - holder["mark_price"]) < 1e-6
+    )
+    after = service.status()
+    assert after.session.last_mark_source == "live"
+    assert after.session.last_mark_at
+    assert after.session.last_mark_error is None
+    assert after.session.last_candle_time == candle_time
+    assert after.session.entries == 1
+    assert after.account.total_unrealized_pnl > 0
+    position = after.account.positions[0]
+    expected = (holder["mark_price"] - position.average_entry_price) * position.quantity
+    assert abs(position.unrealized_pnl - expected) < 1e-4
+
+# ---------------------------------------------------------------------------
+# Hard-blocker vs informational-signal reporting regressions
+# ---------------------------------------------------------------------------
+
+
+def test_informational_deductions_do_not_pretend_to_be_hard_blockers():
+    frame = demo_frame()
+    analysis = bullish_analysis(frame)
+    analysis["rsi"] = [{"time": "now", "value": 72.0}]
+    analysis["macd"]["histogram"] = [{"time": "now", "value": -0.5}]
+    analysis["volume"] = {
+        "observation": "below_average",
+        "relative_volume": 0.5,
+        "price_relation": "Price rose on below-average volume.",
+    }
+    evidence = [
+        EvidenceItem(
+            category="bullish",
+            label="Trend",
+            detail="Up.",
+            source_field="trend",
+        )
+    ]
+
+    decision = evaluate_signal(analysis, evidence, float(frame["close"].iloc[-1]))
+
+    assert decision.action == "hold"
+    assert decision.score < decision.required_score
+    assert decision.hard_blockers == []
+    joined = " ".join(decision.informational_signals).lower()
+    assert "rsi" in joined
+    assert "macd" in joined
+    assert "volume" in joined
+    assert "evidence" in joined
+    assert decision.volume_status == "not_confirmed"
+    assert "below the required" in decision.decision_reason.lower()
+    assert "no hard safety blocker" in decision.decision_reason.lower()
+
+
+def test_high_volatility_is_a_hard_blocker_even_with_a_high_score():
+    frame = demo_frame()
+    analysis = bullish_analysis(frame)
+    analysis["volatility"] = {"classification": "high"}
+
+    decision = evaluate_signal(analysis, bullish_evidence(), float(frame["close"].iloc[-1]))
+
+    assert decision.score >= decision.required_score
+    assert decision.action == "hold"
+    assert any("volatility" in reason.lower() for reason in decision.hard_blockers)
+    assert not any("volatility" in reason.lower() for reason in decision.informational_signals)
+    assert "hard safety blocker" in decision.decision_reason.lower()
+
+
+def test_missing_indicator_values_are_hard_blockers():
+    frame = demo_frame()
+    analysis = bullish_analysis(frame)
+    analysis["moving_averages"] = {}
+    analysis["rsi"] = []
+    analysis["macd"]["histogram"] = []
+
+    decision = evaluate_signal(analysis, bullish_evidence(), float(frame["close"].iloc[-1]))
+
+    assert decision.action == "hold"
+    joined = " ".join(decision.hard_blockers).lower()
+    assert "moving-average" in joined
+    assert "rsi" in joined
+    assert "macd" in joined
+
+
+def test_conflicting_evidence_is_a_hard_blocker_not_just_a_score_deduction():
+    frame = demo_frame()
+
+    decision = evaluate_signal(
+        bullish_analysis(frame), conflicting_evidence(), float(frame["close"].iloc[-1])
+    )
+
+    assert decision.action == "hold"
+    assert any("conflicting" in reason.lower() for reason in decision.hard_blockers)
+    assert not any("conflicting" in reason.lower() for reason in decision.informational_signals)
+
+
+def test_valid_entry_reports_buy_reason_and_confirmed_volume():
+    frame = demo_frame()
+
+    decision = evaluate_signal(
+        bullish_analysis(frame), bullish_evidence(), float(frame["close"].iloc[-1])
+    )
+
+    assert decision.action == "buy"
+    assert decision.hard_blockers == []
+    assert decision.volume_status == "confirmed"
+    assert decision.decision_reason.startswith("BUY:")
+    assert "no hard safety blocker" in decision.decision_reason.lower()
+
+
+def test_unavailable_volume_is_labelled_unavailable_not_confirmed():
+    frame = demo_frame()
+    analysis = bullish_analysis(frame)
+    analysis["volume"] = {
+        "observation": "unavailable",
+        "relative_volume": None,
+        "volume_ma": None,
+        "price_relation": "Volume is unavailable from this provider.",
+    }
+
+    decision = evaluate_signal(analysis, bullish_evidence(), float(frame["close"].iloc[-1]))
+
+    assert decision.volume_status == "unavailable"
+    assert decision.available_checks == 8
+    assert decision.required_score == 6
+    assert any("unavailable" in note.lower() for note in decision.notes)
+    assert any("not treated as confirmed" in note.lower() for note in decision.notes)
+    assert "not treated as confirmed" in decision.decision_reason.lower()

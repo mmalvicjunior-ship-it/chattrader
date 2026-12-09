@@ -57,6 +57,44 @@ def test_database_path_environment_override(tmp_path, monkeypatch):
     assert resolve_db_path() == (BACKEND_DIR / "relative" / "paper.sqlite3").resolve()
 
 
+def test_connect_postgres_closes_connection_when_schema_setup_fails(monkeypatch):
+    """A failed search_path setup must not leak the open psycopg connection."""
+    psycopg = pytest.importorskip("psycopg")
+    from app.services import database
+
+    closed: list[bool] = []
+
+    class FailingCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def execute(self, _sql):
+            raise RuntimeError("schema setup failed")
+
+    class FakeConnection:
+        def cursor(self):
+            return FailingCursor()
+
+        def commit(self):  # pragma: no cover - must not run after a failure
+            raise AssertionError("connection must not commit after schema failure")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://user:pass@db.example.invalid/app"
+    )
+    monkeypatch.setenv("DATABASE_SCHEMA", "chattrader_test")
+    monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: FakeConnection())
+
+    with pytest.raises(RuntimeError, match="schema setup failed"):
+        database.connect_postgres()
+    assert closed == [True]
+
+
 def test_initialize_creates_schema_and_version(db_path):
     connection = open_db(db_path)
     initialize_database(connection)

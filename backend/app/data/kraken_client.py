@@ -64,11 +64,17 @@ KRAKEN_REST_PAIRS: dict[str, str] = {
     "DOTUSD": "DOTUSD",
     "LINKUSD": "LINKUSD",
 }
+# Explicit v2 trade-channel pairs. The native names are provider metadata, not
+# a substring of the Chattrader symbol (LINKUSD is LINK/USD, not LIN/USD).
 KRAKEN_WS_SYMBOLS: dict[str, str] = {
-    symbol: (
-        "BTC/USD" if symbol == "BTCUSD" else f"{symbol[:3]}/USD"
-    )
-    for symbol in KRAKEN_REST_PAIRS
+    "BTCUSD": "BTC/USD",
+    "ETHUSD": "ETH/USD",
+    "SOLUSD": "SOL/USD",
+    "ADAUSD": "ADA/USD",
+    "XRPUSD": "XRP/USD",
+    "LTCUSD": "LTC/USD",
+    "DOTUSD": "DOT/USD",
+    "LINKUSD": "LINK/USD",
 }
 
 RANGE_SECONDS = {
@@ -117,6 +123,7 @@ class LiveTick:
     ask: float | None
     received_at: str
     trade_id: int | None = None
+    volume: float | None = None
 
 
 def _timeout() -> float:
@@ -213,6 +220,7 @@ def record_live_tick(tick: LiveTick) -> None:
         _live_state["last_tick_at"] = tick.received_at
         _live_state["last_symbol"] = tick.symbol
         _live_state["last_quote"] = tick.quote
+        _live_state["last_error"] = None
 
 
 def record_live_error(error: BaseException) -> None:
@@ -503,48 +511,59 @@ class KrakenTickStream:
         self._transport: Any | None = None
         self._seen: deque[Any] = deque(maxlen=MAX_SEEN_TRADES)
         self._seen_set: set[Any] = set()
+        # One v2 trade message can contain many trades. read_tick() returns a
+        # single validated tick, so the rest of the batch is queued here instead
+        # of being silently discarded.
+        self._pending: deque[LiveTick] = deque()
 
     def open(self) -> "KrakenTickStream":
         self.close()
+        self._pending.clear()
         transport = self._factory()
-        connect = getattr(transport, "connect", None)
-        if callable(connect):
-            connect()
-        transport.send_json(
-            {
-                "method": "subscribe",
-                "params": {
-                    "channel": "trade",
-                    "symbol": [self.ws_symbol],
-                    "snapshot": False,
-                },
-            }
-        )
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            text = transport.receive_text()
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError as error:
-                raise KrakenError("Provider response could not be parsed.") from error
-            if not isinstance(parsed, dict):
-                raise KrakenError("Provider response could not be parsed.")
-            if parsed.get("success") is False or parsed.get("error"):
-                raise KrakenError("Provider rejected the subscription.")
-            if parsed.get("method") == "subscribe":
-                result = parsed.get("result")
-                if isinstance(result, dict) and result.get("channel") == "trade":
-                    if result.get("symbol", self.ws_symbol) != self.ws_symbol:
-                        continue
-                    if result.get("success") is False or result.get("error"):
-                        raise KrakenError("Provider rejected the subscription.")
-                    self._transport = transport
-                    return self
-        raise KrakenError("Provider request timed out.")
+        self._transport = transport
+        try:
+            connect = getattr(transport, "connect", None)
+            if callable(connect):
+                connect()
+            transport.send_json(
+                {
+                    "method": "subscribe",
+                    "params": {
+                        "channel": "trade",
+                        "symbol": [self.ws_symbol],
+                        "snapshot": False,
+                    },
+                }
+            )
+            deadline = time.monotonic() + self.timeout
+            while time.monotonic() < deadline:
+                text = transport.receive_text()
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError as error:
+                    raise KrakenError("Provider response could not be parsed.") from error
+                if not isinstance(parsed, dict):
+                    raise KrakenError("Provider response could not be parsed.")
+                if parsed.get("success") is False or parsed.get("error"):
+                    raise KrakenError("Provider rejected the subscription.")
+                if parsed.get("method") == "subscribe":
+                    result = parsed.get("result")
+                    if isinstance(result, dict) and result.get("channel") == "trade":
+                        if result.get("symbol", self.ws_symbol) != self.ws_symbol:
+                            continue
+                        if result.get("success") is False or result.get("error"):
+                            raise KrakenError("Provider rejected the subscription.")
+                        return self
+            raise KrakenError("Provider request timed out.")
+        except Exception:
+            self.close()
+            raise
 
     def read_tick(self) -> LiveTick:
         if self._transport is None:
             raise KrakenError("Live stream is not open.")
+        if self._pending:
+            return self._pending.popleft()
         while True:
             text = self._transport.receive_text()
             try:
@@ -566,6 +585,7 @@ class KrakenTickStream:
             if not isinstance(data, list):
                 continue
 
+            batch: list[LiveTick] = []
             for item in data:
                 if not isinstance(item, dict):
                     continue
@@ -584,6 +604,15 @@ class KrakenTickStream:
                     trade_id = int(raw_trade_id) if raw_trade_id is not None else None
                 except (TypeError, ValueError):
                     trade_id = None
+
+                raw_volume = item.get("qty")
+                try:
+                    volume = float(raw_volume) if raw_volume is not None else None
+                except (TypeError, ValueError) as error:
+                    raise KrakenError("Live trade volume was invalid.") from error
+                if volume is not None and (not math.isfinite(volume) or volume < 0):
+                    raise KrakenError("Live trade volume was invalid.")
+
                 key: Any = trade_id if trade_id is not None else (epoch, quote)
                 if key in self._seen_set:
                     continue
@@ -594,21 +623,30 @@ class KrakenTickStream:
                     self._seen_set.discard(self._seen.popleft())
                 self._seen.append(key)
                 self._seen_set.add(key)
-                return LiveTick(
-                    symbol=self.symbol,
-                    epoch=epoch,
-                    quote=quote,
-                    bid=None,
-                    ask=None,
-                    received_at=_timestamp(),
-                    trade_id=trade_id,
+                batch.append(
+                    LiveTick(
+                        symbol=self.symbol,
+                        epoch=epoch,
+                        quote=quote,
+                        bid=None,
+                        ask=None,
+                        received_at=_timestamp(),
+                        trade_id=trade_id,
+                        volume=volume,
+                    )
                 )
+
+            if not batch:
+                continue
+            self._pending.extend(batch[1:])
+            return batch[0]
 
     def reconnect(self) -> "KrakenTickStream":
         """Close and reopen without clearing the de-duplication window."""
         return self.open()
 
     def close(self) -> None:
+        self._pending.clear()
         transport, self._transport = self._transport, None
         if transport is not None:
             try:

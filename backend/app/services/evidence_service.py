@@ -20,8 +20,13 @@ from app.models.schemas import (
 )
 
 
-def source_label(source: str) -> str:
+def source_label(source: str, *, data_stale: bool = False) -> str:
     """Return an explicit human-readable provenance label."""
+    if source == "live" and data_stale:
+        return (
+            "Stale historical public chart snapshot; not current market data. "
+            "Live ticks are shown separately on the chart."
+        )
     return (
         "Historical public chart snapshot; values may be delayed. Live ticks are "
         "shown separately on the chart."
@@ -43,12 +48,12 @@ def normalize_fetched_at(fetched_at: Any) -> str | None:
     return text or None
 
 
-def freshness_seconds(fetched_at: str | None) -> float | None:
-    """Compute a non-negative snapshot age without trusting future timestamps."""
-    if not fetched_at:
+def freshness_seconds(observed_at: str | None) -> float | None:
+    """Compute candle observation age without trusting future timestamps."""
+    if not observed_at:
         return None
     try:
-        parsed = datetime.fromisoformat(str(fetched_at).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(observed_at).replace("Z", "+00:00"))
     except (TypeError, ValueError):
         return None
     if parsed.tzinfo is None:
@@ -407,6 +412,8 @@ def build_structured_report(
     provider_status: str = "ok",
     provider_error: str | None = None,
     fetched_at: str | None = None,
+    latest_candle_time: str | None = None,
+    data_stale: bool = False,
     data_mode: str = "historical_snapshot",
     connection_type: str = "public_https",
     latest_candle_complete: bool | None = None,
@@ -421,6 +428,10 @@ def build_structured_report(
         notes.append(
             "Indicators use the historical snapshot; public live ticks update only "
             "the chart's current candle."
+        )
+    if data_stale:
+        notes.append(
+            "The latest historical candle is stale; this analysis is not a current market observation."
         )
     if latest_candle_complete is False:
         notes.append("The newest candle is incomplete and is not used for bot decisions.")
@@ -456,14 +467,16 @@ def build_structured_report(
         for note in notes
         if "unavailable" in note or "unclassified" in note or "short price history" in note
     )
-    if source != "live" or gap_count >= 2:
+    if data_stale or source != "live" or gap_count >= 2:
         uncertainty = "high"
     elif gap_count == 1:
         uncertainty = "moderate"
     else:
         uncertainty = "low"
 
-    if gap_count >= 2:
+    if data_stale:
+        data_quality = "limited"
+    elif gap_count >= 2:
         data_quality = "unavailable"
     elif gap_count == 1 or source != "live":
         data_quality = "limited"
@@ -471,12 +484,13 @@ def build_structured_report(
         data_quality = "complete"
 
     fetched_at_text = normalize_fetched_at(fetched_at)
+    latest_candle_time_text = normalize_fetched_at(latest_candle_time)
     return StructuredAnalysisReport(
         symbol=symbol,
         interval=interval,
         range=range_,
         source="live" if source == "live" else "demo",
-        source_label=source_label(source),
+        source_label=source_label(source, data_stale=data_stale),
         provider=provider,
         evidence=evidence,
         uncertainty=uncertainty,
@@ -485,7 +499,8 @@ def build_structured_report(
         provider_status="fallback" if provider_status == "fallback" else "ok",
         provider_error=provider_error,
         fetched_at=fetched_at_text,
-        freshness_seconds=freshness_seconds(fetched_at_text),
+        freshness_seconds=freshness_seconds(latest_candle_time_text or fetched_at_text),
+        data_stale=data_stale,
         data_mode=data_mode,
         connection_type=connection_type,
         latest_candle_complete=latest_candle_complete,

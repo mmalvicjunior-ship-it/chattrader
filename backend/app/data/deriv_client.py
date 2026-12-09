@@ -62,6 +62,15 @@ MIN_REQUEST_INTERVAL_SECONDS = 0.4
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 LIVE_STALE_AFTER_SECONDS = 30
 MAX_SEEN_TICKS = 1000
+MAX_REQUEST_ATTEMPTS = 2
+REQUEST_RETRY_BACKOFF_SECONDS = 0.2
+RETRYABLE_REQUEST_ERRORS = frozenset(
+    {
+        "Provider request timed out.",
+        "Provider network error.",
+        "Provider connection closed.",
+    }
+)
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 SUPPORTED_MARKETS = [
@@ -351,12 +360,16 @@ _live_state: dict[str, Any] = {
 }
 
 
-def _pace_requests() -> None:
+def _pace_requests(deadline: float | None = None) -> None:
     global _last_request_at
     with _request_lock:
         wait = MIN_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _last_request_at)
+        if deadline is not None and time.monotonic() + max(0.0, wait) >= deadline:
+            raise DerivError("Provider request timed out.")
         if wait > 0:
             time.sleep(wait)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DerivError("Provider request timed out.")
         _last_request_at = time.monotonic()
 
 
@@ -392,6 +405,7 @@ def record_live_tick(tick: LiveTick) -> None:
         _live_state["last_tick_at"] = tick.received_at
         _live_state["last_symbol"] = tick.symbol
         _live_state["last_quote"] = tick.quote
+        _live_state["last_error"] = None
 
 
 def record_live_error(error: BaseException) -> None:
@@ -493,15 +507,17 @@ def range_candle_count(interval: str, range_: str) -> int:
     return max(MIN_CANDLE_COUNT, min(MAX_CANDLES, needed))
 
 
-def _request(payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+def _request_once(payload: dict[str, Any], deadline: float) -> dict[str, Any]:
     global _next_request_id
-    _pace_requests()
+    _pace_requests(deadline)
     with _request_lock:
         request_id = _next_request_id
         _next_request_id += 1
     message = dict(payload)
     message["req_id"] = request_id
-    limit = timeout or _timeout()
+    limit = deadline - time.monotonic()
+    if limit <= 0:
+        raise DerivError("Provider request timed out.")
 
     with _MiniWebSocket(DERIV_PUBLIC_WS_URL, limit) as client:
         client.send_json(message)
@@ -522,6 +538,36 @@ def _request(payload: dict[str, Any], timeout: float | None = None) -> dict[str,
                 raise DerivError(_error_message(parsed))
             if parsed.get("req_id") == request_id:
                 return parsed
+
+
+def _request(payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+    """Retry one transient public-transport failure inside the original deadline."""
+    limit = timeout or _timeout()
+    deadline = time.monotonic() + max(0.05, limit)
+
+    for attempt in range(MAX_REQUEST_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DerivError("Provider request timed out.")
+        retry_window = min(REQUEST_RETRY_BACKOFF_SECONDS, remaining * 0.05)
+        attempt_deadline = deadline
+        if attempt == 0 and remaining > 1.0:
+            attempt_deadline = time.monotonic() + max(
+                0.25, (remaining - retry_window) / 2.0
+            )
+        try:
+            return _request_once(payload, attempt_deadline)
+        except DerivError as error:
+            can_retry = (
+                attempt + 1 < MAX_REQUEST_ATTEMPTS
+                and str(error) in RETRYABLE_REQUEST_ERRORS
+                and time.monotonic() + retry_window + 0.05 < deadline
+            )
+            if not can_retry:
+                raise
+            time.sleep(retry_window)
+
+    raise DerivError("Provider request failed.")
 
 
 def candles_to_frame(candles: Any, granularity: int) -> pd.DataFrame:
@@ -621,9 +667,15 @@ class DerivTickStream:
         self.symbol = symbol
         self.timeout = timeout or _timeout()
         self.stale_after = max(1.0, float(stale_after))
+        # A persistent public subscription must not be killed by the short generic
+        # request timeout while the instrument is merely quiet. The idle read window
+        # for a live subscription is the staleness window, so a healthy-but-quiet Deriv
+        # stream is not reported as "Provider request timed out." before staleness.
         self._factory = transport_factory or (
             lambda: _MiniWebSocket(
-                DERIV_PUBLIC_WS_URL, self.timeout, persistent=True
+                DERIV_PUBLIC_WS_URL,
+                max(self.timeout, self.stale_after),
+                persistent=True,
             )
         )
         self._transport: Any | None = None
@@ -634,12 +686,16 @@ class DerivTickStream:
         self.close()
         _pace_requests()
         transport = self._factory()
-        connect = getattr(transport, "connect", None)
-        if callable(connect):
-            connect()
-        transport.send_json({"ticks": self.symbol, "subscribe": 1})
         self._transport = transport
-        return self
+        try:
+            connect = getattr(transport, "connect", None)
+            if callable(connect):
+                connect()
+            transport.send_json({"ticks": self.symbol, "subscribe": 1})
+            return self
+        except Exception:
+            self.close()
+            raise
 
     def read_tick(self) -> LiveTick:
         if self._transport is None:

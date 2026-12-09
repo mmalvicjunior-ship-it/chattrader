@@ -8,6 +8,7 @@ from app.data import (
     MarketDataError,
     get_ohlcv,
     latest_candle_is_complete,
+    latest_candle_is_stale,
     validate_interval,
 )
 from app.models.schemas import Candle, MarketDataResponse
@@ -62,6 +63,9 @@ def market_data(
             f"Provider failure: {data.provider_error or 'unspecified problem'}. "
             "Not real market prices."
         )
+    data_stale = latest_candle_is_stale(data.frame, validated_interval)
+    if data_stale:
+        note += " The latest historical candle is stale; it is not a current market observation."
     return MarketDataResponse(
         symbol=data.symbol or symbol.strip().upper(),
         interval=validated_interval,
@@ -77,6 +81,7 @@ def market_data(
             if data.completeness_known
             else None
         ),
+        data_stale=data_stale,
         fetched_at=data.fetched_at_iso,
         freshness_seconds=data.freshness_seconds,
         data_mode=data.data_mode,

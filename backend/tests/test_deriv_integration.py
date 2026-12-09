@@ -88,6 +88,47 @@ def test_deriv_request_validates_and_normalises_candles(monkeypatch):
     assert deriv_client.status_snapshot()["status"] == "connected"
 
 
+def test_deriv_request_retries_transient_transport_failure_within_deadline(monkeypatch):
+    calls = []
+    clock = {"now": 100.0}
+
+    def sleep(seconds):
+        clock["now"] += seconds
+
+    def fail_once(payload, deadline):
+        calls.append((payload, deadline))
+        if len(calls) == 1:
+            clock["now"] = deadline
+            raise deriv_client.DerivError("Provider request timed out.")
+        return {"candles": sample_candles(30)}
+
+    monkeypatch.setattr(deriv_client.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(deriv_client.time, "sleep", sleep)
+    monkeypatch.setattr(deriv_client, "_request_once", fail_once)
+
+    result = deriv_client.request_candles("R_50", "1d", "1d", timeout=2.0)
+
+    assert len(result.frame) == 30
+    assert len(calls) == 2
+    assert calls[0][1] < calls[1][1] <= 102.0
+
+
+def test_deriv_request_does_not_retry_provider_rejections(monkeypatch):
+    calls = []
+
+    def reject(payload, deadline):
+        calls.append(payload)
+        raise deriv_client.DerivError("Provider rate limit reached.")
+
+    monkeypatch.setattr(deriv_client, "_request_once", reject)
+    monkeypatch.setattr(deriv_client.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(deriv_client.DerivError, match="rate limit"):
+        deriv_client.request_candles("R_50", "1d", "1d", timeout=2.0)
+
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize(
     "candles",
     [
@@ -146,6 +187,19 @@ def test_deriv_probe_uses_a_small_daily_request(monkeypatch):
     assert payloads[0]["count"] <= 100
     assert status["status"] == "connected"
     assert status["last_candle_count"] == 30
+
+
+def test_deriv_persistent_stream_idle_window_covers_stale_after():
+    """A quiet-but-healthy Deriv subscription must not be killed by the short idle timeout.
+
+    The live ``ticks`` subscription is persistent; its idle read window must cover
+    the provider staleness window so a healthy-but-quiet stream is not reported as
+    ``Provider request timed out.`` before staleness would ever be judged.
+    """
+    stream = deriv_client.DerivTickStream("R_50")
+    transport = stream._factory()
+    assert getattr(transport, "persistent", False) is True
+    assert float(getattr(transport, "timeout", 0)) >= stream.stale_after
 
 
 def test_deriv_is_primary_provider_for_curated_symbols(monkeypatch):

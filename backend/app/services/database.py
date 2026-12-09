@@ -1,0 +1,265 @@
+"""Backend-neutral database access.
+
+SQLite remains the default and needs no configuration. When ``DATABASE_URL`` is
+set to a PostgreSQL DSN the existing business logic runs against PostgreSQL
+instead. This module deliberately owns only connection plumbing, dialect
+translation, transaction semantics, and configuration validation; the storage
+modules keep owning their own schemas and queries.
+
+Nothing here is used unless a PostgreSQL DSN is configured, so a fresh clone
+continues to work with the zero-configuration SQLite default.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+from typing import Any, Iterator
+from urllib.parse import urlsplit
+
+_SQL_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+try:  # PostgreSQL is optional; SQLite needs nothing beyond the stdlib.
+    import psycopg
+    from psycopg import errors as pg_errors
+    from psycopg.rows import dict_row
+
+    PSYCOPG_AVAILABLE = True
+    PostgresError: type[BaseException] = pg_errors.Error
+    PostgresIntegrityError: tuple[type[BaseException], ...] = (
+        pg_errors.IntegrityError,
+    )
+    PostgresLockNotAvailable: type[BaseException] | None = pg_errors.LockNotAvailable
+    # Row-lock contention is expected under concurrency and is safe to retry.
+    LOCK_ERRORS: tuple[type[BaseException], ...] = (
+        pg_errors.LockNotAvailable,
+        pg_errors.DeadlockDetected,
+    )
+except Exception:  # pragma: no cover - exercised only when psycopg is absent
+    psycopg = None  # type: ignore[assignment]
+    pg_errors = None  # type: ignore[assignment]
+    dict_row = None  # type: ignore[assignment]
+    PSYCOPG_AVAILABLE = False
+    PostgresError = RuntimeError  # type: ignore[assignment,misc]
+    PostgresIntegrityError = (RuntimeError,)
+    PostgresLockNotAvailable = None
+    LOCK_ERRORS = ()
+
+# A psycopg connection-level failure should be treated like a storage error.
+STORAGE_ERRORS: tuple[type[BaseException], ...] = (PostgresError,)
+
+# Transient PostgreSQL connection-establishment failures (for example Neon
+# reporting "Network is unreachable" or dropping the socket during handshake)
+# are safe to retry: a connection that failed never opened a transaction, so a
+# bounded retry cannot duplicate or half-commit work. Transaction-level retry
+# policy (row locks) remains owned by the storage layer.
+CONNECT_RETRY_ATTEMPTS = 3
+CONNECT_RETRY_BACKOFF_SECONDS = 0.5
+
+
+def connect_postgres_with_retries(url: str) -> Any:
+    """Open a PostgreSQL connection, retrying bounded transient failures."""
+    last_error: BaseException | None = None
+    for attempt in range(1, CONNECT_RETRY_ATTEMPTS + 1):
+        try:
+            return psycopg.connect(url, row_factory=dict_row)
+        except pg_errors.OperationalError as error:  # connection-level failure
+            last_error = error
+            if attempt < CONNECT_RETRY_ATTEMPTS:
+                time.sleep(CONNECT_RETRY_BACKOFF_SECONDS * attempt)
+    raise last_error  # type: ignore[misc]
+
+
+def database_url() -> str | None:
+    """Return the configured PostgreSQL DSN, or None for the SQLite default."""
+    raw = (os.getenv("DATABASE_URL") or "").strip()
+    return raw or None
+
+
+def using_postgres() -> bool:
+    return database_url() is not None
+
+
+def database_schema() -> str | None:
+    """Optional schema used to isolate tests or tenants.
+
+    Only a plain SQL identifier is accepted, because it is interpolated into
+    ``SET search_path``. Anything else is rejected rather than escaped.
+    """
+    raw = (os.getenv("DATABASE_SCHEMA") or "").strip()
+    return raw or None
+
+
+def database_key() -> tuple[Any, ...]:
+    """Cache key that changes when the target database or schema changes."""
+    if using_postgres():
+        return ("postgres", database_url(), database_schema())
+    return ("sqlite",)
+
+
+def _require_psycopg() -> None:
+    if not PSYCOPG_AVAILABLE:
+        raise RuntimeError(
+            "DATABASE_URL is set but psycopg is not installed. Install "
+            "backend/requirements-postgres.txt before using PostgreSQL."
+        )
+
+
+def validate_database_url(url: str | None = None, *, production: bool = False) -> str:
+    """Validate a PostgreSQL DSN before any connection is attempted.
+
+    Remote production databases must opt into TLS. Local loopback databases may
+    omit it so a disposable test server works without certificates.
+    """
+    raw = (url if url is not None else database_url() or "").strip()
+    if not raw:
+        raise RuntimeError("DATABASE_URL must not be empty when PostgreSQL is enabled.")
+    parsed = urlsplit(raw)
+    if parsed.scheme not in {"postgres", "postgresql"}:
+        raise RuntimeError("DATABASE_URL must be a postgres:// or postgresql:// URL.")
+    if not parsed.hostname:
+        raise RuntimeError("DATABASE_URL must include a database host.")
+    schema = database_schema()
+    if schema is not None and not _SQL_IDENTIFIER.fullmatch(schema):
+        raise RuntimeError("DATABASE_SCHEMA must be a plain SQL identifier.")
+    if production and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        query = parsed.query.lower()
+        tls = any(
+            part in query
+            for part in (
+                "sslmode=require",
+                "sslmode=verify-ca",
+                "sslmode=verify-full",
+            )
+        )
+        if not tls:
+            raise RuntimeError(
+                "DATABASE_URL must use sslmode=require (or stronger) for a remote "
+                "production database."
+            )
+    return raw
+
+
+class PgCursor:
+    """Small cursor shim so storage code can stay backend-agnostic."""
+
+    def __init__(self, cursor: Any, *, rowcount: int = -1) -> None:
+        self._cursor = cursor
+        self.rowcount = rowcount
+        self.lastrowid = None
+
+    def fetchone(self) -> Any:
+        if self._cursor is None:
+            return None
+        return self._cursor.fetchone()
+
+    def fetchall(self) -> list[Any]:
+        if self._cursor is None:
+            return []
+        return self._cursor.fetchall()
+
+    def __iter__(self) -> Iterator[Any]:
+        if self._cursor is None:
+            return iter(())
+        return iter(self._cursor)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+
+class PgConnection:
+    """Connection shim that mimics the sqlite3 context-manager semantics.
+
+    * ``execute`` accepts the same ``?`` placeholders used by the SQLite code.
+    * ``PRAGMA`` and ``BEGIN IMMEDIATE`` are no-ops (PostgreSQL already opens a
+      transaction implicitly and has no PRAGMA).
+    * ``with connection:`` commits once the outermost block exits, so nested
+      ``with`` blocks cannot accidentally commit a half-finished fill.
+    """
+
+    def __init__(self, connection: Any) -> None:
+        self._raw = connection
+        self._depth = 0
+
+    def execute(self, sql: str, params: Any = None) -> PgCursor:
+        stripped = sql.strip()
+        if not stripped:
+            return PgCursor(None)
+        upper = stripped.upper()
+        if upper.startswith("PRAGMA") or upper == "BEGIN IMMEDIATE":
+            return PgCursor(None)
+        cursor = self._raw.cursor()
+        cursor.execute(stripped.replace("?", "%s"), params)
+        return PgCursor(cursor, rowcount=cursor.rowcount)
+
+    def cursor(self) -> Any:
+        return self._raw.cursor()
+
+    def commit(self) -> None:
+        self._raw.commit()
+
+    def rollback(self) -> None:
+        self._raw.rollback()
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def __enter__(self) -> "PgConnection":
+        self._depth += 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self._depth -= 1
+        if self._depth <= 0:
+            self._depth = 0
+            if exc_type is None:
+                self._raw.commit()
+            else:
+                self._raw.rollback()
+        return False
+
+
+def connect_postgres() -> PgConnection:
+    """Open one PostgreSQL connection with the optional search_path applied."""
+    _require_psycopg()
+    url = validate_database_url()
+    connection = connect_postgres_with_retries(url)
+    schema = database_schema()
+    if schema:
+        try:
+            if not _SQL_IDENTIFIER.fullmatch(schema):
+                raise RuntimeError("DATABASE_SCHEMA must be a plain SQL identifier.")
+            with connection.cursor() as cursor:
+                # The schema is a validated identifier, so quoting is sufficient.
+                cursor.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+                cursor.execute(f'SET search_path TO "{schema}"')
+            connection.commit()
+        except Exception:
+            # Never leak a half-configured connection if schema setup fails.
+            connection.close()
+            raise
+    return PgConnection(connection)
+
+
+class SchemaInitializer:
+    """Run idempotent DDL once per process/database/schema."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._done: set[tuple[Any, ...]] = set()
+
+    def ensure(self, statements: tuple[str, ...], connection: PgConnection) -> None:
+        key = database_key()
+        with self._lock:
+            if key in self._done:
+                return
+            for statement in statements:
+                connection.execute(statement)
+            connection.commit()
+            self._done.add(key)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._done.clear()

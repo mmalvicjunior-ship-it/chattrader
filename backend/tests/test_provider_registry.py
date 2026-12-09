@@ -15,6 +15,8 @@ from app.data import (
     DEMO_PROVIDER,
     DERIV_PROVIDER,
     KRAKEN_PROVIDER,
+    MT4_PROVIDER,
+    MT5_PROVIDER,
     YAHOO_PROVIDER,
     deriv_client,
     kraken_client,
@@ -121,10 +123,47 @@ def tick_message(symbol: str, epoch: int, quote: float) -> str:
     )
 
 
+def _unavailable_terminal_status(provider: str) -> dict:
+    return {
+        "provider": provider,
+        "status": "unavailable",
+        "detail": "No local terminal is available for this test.",
+        "last_success_at": None,
+        "last_error": None,
+        "last_symbol": None,
+        "last_candle_count": 0,
+        "success_count": 0,
+        "timeframes": [],
+        "rate_limit_note": "",
+        "streaming": {},
+    }
+
+
+def _patch_terminal_clients(monkeypatch):
+    empty_catalog = {"symbols": {}, "asset_classes": {}}
+    for provider_id, name in (
+        ("metatrader-5", MT5_PROVIDER),
+        ("metatrader-4", MT4_PROVIDER),
+    ):
+        adapter = provider_registry.PROVIDERS[provider_id]
+        monkeypatch.setattr(
+            adapter.client,
+            "status_snapshot",
+            lambda name=name: _unavailable_terminal_status(name),
+        )
+        monkeypatch.setattr(
+            adapter.client,
+            "symbol_catalog",
+            lambda force=False: dict(empty_catalog),
+        )
+        adapter.refresh(force=True)
+
+
 def test_provider_directory_is_honest_and_complete(monkeypatch):
     monkeypatch.setattr(
         provider_registry.deriv_client, "status_snapshot", lambda: deriv_status("not_tested")
     )
+    _patch_terminal_clients(monkeypatch)
     response = client.get("/api/providers")
     assert response.status_code == 200
 
@@ -138,12 +177,23 @@ def test_provider_directory_is_honest_and_complete(monkeypatch):
     assert by_id["kraken"]["readiness"] == "supported"
     assert by_id["kraken"]["logo"].startswith("./assets/platforms/")
     assert by_id["kraken"]["capabilities"]["live_ticks"] is True
-    assert by_id["yahoo-finance"]["role"] == "fallback"
-    assert by_id["yahoo-finance"]["visible"] is False
+    assert by_id["yahoo-finance"]["role"] == "public_chart"
+    assert by_id["yahoo-finance"]["visible"] is True
+    assert by_id["yahoo-finance"]["implemented"] is True
+    assert by_id["yahoo-finance"]["capabilities"]["live_ticks"] is False
+    assert by_id["deriv"]["asset_classes"]["R50"] == "Synthetic indices"
+    assert by_id["kraken"]["asset_classes"]["BTCUSD"] == "Crypto"
+    assert by_id["yahoo-finance"]["asset_classes"]["AAPL"] == "Stocks"
     assert statuses["deriv"]["status"] == "not_tested"
     assert statuses["kraken"]["status"] in {"not_tested", "unavailable"}
     assert statuses["kraken"]["capabilities"]["order_placement"] is False
-    assert statuses["metatrader-5"]["status"] == "requires_credentials"
+    for provider_id in ("metatrader-5", "metatrader-4"):
+        assert by_id[provider_id]["implemented"] is True
+        assert by_id[provider_id]["role"] == "local_terminal"
+        assert by_id[provider_id]["capabilities"]["live_ticks"] is False
+        assert statuses[provider_id]["status"] == "unavailable"
+        assert statuses[provider_id]["implemented"] is True
+        assert "terminal" in statuses[provider_id]["detail"].lower()
     assert statuses["tradingview"]["status"] == "unavailable"
     assert not any(item["status"] == "connected" for item in payload["statuses"])
 
@@ -158,6 +208,8 @@ def test_provider_directory_is_honest_and_complete(monkeypatch):
             "deriv",
             "kraken",
             "yahoo-finance",
+            "metatrader-4",
+            "metatrader-5",
         }
 
 
@@ -380,6 +432,25 @@ def test_live_tick_validation_deduplication_and_freshness(monkeypatch):
     assert transport.closed == 1
 
 
+def test_deriv_tick_stream_closes_transport_when_subscription_open_fails(monkeypatch):
+    monkeypatch.setattr(deriv_client, "_pace_requests", lambda: None)
+
+    class FailedSubscription(FakeTransport):
+        def send_json(self, payload: dict) -> None:
+            super().send_json(payload)
+            raise RuntimeError("subscription failed")
+
+    transport = FailedSubscription([])
+    stream = deriv_client.DerivTickStream(
+        "R_50", transport_factory=lambda: transport
+    )
+    with pytest.raises(RuntimeError, match="subscription failed"):
+        stream.open()
+
+    assert transport.closed == 1
+    assert stream._transport is None
+
+
 def test_live_tick_rejects_stale_and_malformed_data(monkeypatch):
     monkeypatch.setattr(deriv_client, "_pace_requests", lambda: None)
 
@@ -465,4 +536,84 @@ def test_demo_fallback_provenance_is_labelled_and_safe(monkeypatch):
     assert data.connection_type == "local_simulation"
     assert data.fetched_at is not None
     assert "secret-value" not in data.note
+    market_data._market_cache.clear()
+
+
+def test_provider_registry_publishes_live_market_defaults(monkeypatch):
+    _patch_terminal_clients(monkeypatch)
+    directory = provider_registry.get_directory()
+    descriptors = {item["id"]: item for item in directory["providers"]}
+    statuses = {item["provider_id"]: item for item in directory["statuses"]}
+
+    deriv = descriptors["deriv"]
+    assert deriv["implemented"] is True
+    assert deriv["default_symbol"] == "R50"
+    assert deriv["default_native_symbol"] == "R_50"
+    assert deriv["default_interval"] == "1m"
+    assert deriv["supported_symbols"]["R50"] == "R_50"
+    assert "1m" in deriv["live_intervals"]
+
+    kraken = descriptors["kraken"]
+    assert kraken["implemented"] is True
+    assert kraken["default_symbol"] == "BTCUSD"
+    assert kraken["default_native_symbol"] == "BTC/USD"
+    assert kraken["default_interval"] == "1m"
+    assert kraken["supported_symbols"]["BTCUSD"] == "BTC/USD"
+    assert "1m" in kraken["live_intervals"]
+
+    # Statuses expose the same registry facts so one endpoint can drive both
+    # the provider cards and the chart's provider switching.
+    assert statuses["deriv"]["supported_symbols"] == deriv["supported_symbols"]
+    assert statuses["kraken"]["default_native_symbol"] == "BTC/USD"
+    assert statuses["kraken"]["live_intervals"] == kraken["live_intervals"]
+
+    # MT4/MT5 are implemented adapters, but with no local terminal they must
+    # honestly publish no discovered symbols and no default instrument.
+    for provider_id in ("metatrader-4", "metatrader-5"):
+        assert descriptors[provider_id]["implemented"] is True
+        assert statuses[provider_id]["implemented"] is True
+        assert descriptors[provider_id]["role"] == "local_terminal"
+        assert descriptors[provider_id]["default_symbol"] is None
+        assert descriptors[provider_id]["supported_symbols"] == {}
+        assert statuses[provider_id]["status"] == "unavailable"
+        assert "terminal" in statuses[provider_id]["detail"].lower()
+
+
+def test_registry_resolves_display_and_native_symbols_without_substitution():
+    assert provider_registry.resolve_market_symbol("deriv", "R50") == {
+        "symbol": "R50",
+        "native_symbol": "R_50",
+    }
+    assert provider_registry.resolve_market_symbol("deriv", "r_50") == {
+        "symbol": "R50",
+        "native_symbol": "R_50",
+    }
+    assert provider_registry.resolve_market_symbol("kraken", "BTCUSD") == {
+        "symbol": "BTCUSD",
+        "native_symbol": "BTC/USD",
+    }
+    assert provider_registry.resolve_market_symbol("kraken", "btc/usd") == {
+        "symbol": "BTCUSD",
+        "native_symbol": "BTC/USD",
+    }
+    assert provider_registry.resolve_market_symbol("kraken", "LINKUSD") == {
+        "symbol": "LINKUSD",
+        "native_symbol": "LINK/USD",
+    }
+
+    assert provider_registry.resolve_market_symbol("deriv", "BTCUSD")["native_symbol"] == "cryBTCUSD"
+    assert provider_registry.resolve_market_symbol("deriv", "AAPL") is None
+    assert provider_registry.resolve_market_symbol("kraken", "AAPL") is None
+    assert provider_registry.resolve_market_symbol("metatrader-5", "R50") is None
+    assert provider_registry.resolve_market_symbol("not-a-provider", "R50") is None
+
+
+def test_market_endpoint_rejects_symbol_unsupported_by_selected_provider():
+    market_data._market_cache.clear()
+    response = client.get(
+        "/api/market/data?symbol=AAPL&interval=1m&range=1d&provider=kraken"
+    )
+    assert response.status_code == 400
+    assert "curated symbols" in response.json()["detail"]
+    assert "AAPL" not in response.json().get("symbol", "")
     market_data._market_cache.clear()

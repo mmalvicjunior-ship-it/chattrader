@@ -21,6 +21,7 @@ from app.models.schemas import (
     ChatResponse,
 )
 from app.services.evidence_service import summarize_evidence
+from app.services.market_intelligence_service import build_comparison_from_contexts
 from app.services.multi_timeframe_service import (
     MULTI_TIMEFRAME_INTERVALS,
     build_multi_timeframe_report,
@@ -778,6 +779,68 @@ def _multi_answer(report) -> str:
     )
 
 
+def _comparison_answer(comparison) -> str:
+    """Ground a multi-market answer in each row's own provider and timestamp."""
+    if not comparison.items and not comparison.failures:
+        return (
+            "I could not use the selected markets. No values were invented. "
+            + EDUCATIONAL_DISCLAIMER
+        )
+
+    rows: list[str] = []
+    for item in comparison.items:
+        timestamp = item.candle_time or "no candle timestamp available"
+        fetched = item.fetched_at or "no fetch timestamp available"
+        price = (
+            f"{item.close:,.6g}" if item.close is not None else "no price available"
+        )
+        change = (
+            f"{item.change_percent:+.2f}%"
+            if item.change_percent is not None
+            else "change unavailable"
+        )
+        evidence = f" Evidence: {item.evidence_summary}" if item.evidence_summary else ""
+        rows.append(
+            f"{item.symbol} ({item.asset_class}) via {item.provider} "
+            f"[{item.provider_id}]: {price} on {item.interval} candles, snapshot {timestamp}, "
+            f"fetched {fetched}, source {item.source}, provider status "
+            f"{item.provider_status}; historical change {change}.{evidence}"
+        )
+
+    failures = [f"{item.provider_id}/{item.symbol}: {item.reason}" for item in comparison.failures]
+    failure_text = (
+        "Unavailable markets: " + "; ".join(failures) + ". These are missing data, not "
+        "neutral signals, and no substitute price was used."
+        if failures
+        else "Every requested market returned data; no substitute was used."
+    )
+
+    difference_text = ""
+    if comparison.differences:
+        gap = comparison.differences[0]
+        difference_text = (
+            f"Independent price gap for {gap.symbol}: {gap.provider_a} {gap.price_a:,.6g} "
+            f"versus {gap.provider_b} {gap.price_b:,.6g} "
+            f"({gap.absolute_difference:+,.6g}, {gap.percent_difference:+.2f}%). "
+            "Those snapshots have their own timestamps above and were not blended."
+        )
+
+    return " ".join(
+        part
+        for part in (
+            f"Short answer: {comparison.summary}",
+            "What the selected markets show: " + " | ".join(rows) if rows else "",
+            difference_text,
+            failure_text,
+            "Method: " + comparison.methodology,
+            "What to monitor next: recheck the stated timestamps and provider statuses; "
+            "delayed historical snapshots are not live quotes and do not forecast prices.",
+            EDUCATIONAL_DISCLAIMER,
+        )
+        if part
+    )
+
+
 def _response(
     *,
     conversation_id: str,
@@ -788,6 +851,7 @@ def _response(
     follow_up_questions: list[str] | None = None,
     report=None,
     multi=None,
+    market_comparison=None,
     resolved_symbol: str | None = None,
     resolved_interval: str | None = None,
     resolved_range: str | None = None,
@@ -799,11 +863,21 @@ def _response(
         answer=answer,
         intent=intent,
         source=source,  # type: ignore[arg-type]
-        provider=provider or getattr(report, "provider", None) or getattr(multi, "provider", None),
+        provider=(
+            provider
+            or getattr(report, "provider", None)
+            or getattr(multi, "provider", None)
+            or (
+                getattr(market_comparison, "items", [None])[0].provider
+                if getattr(market_comparison, "items", None)
+                else None
+            )
+        ),
         needs_clarification=needs_clarification,
         follow_up_questions=follow_up_questions or [],
         report=report,
         multi_timeframe=multi,
+        market_comparison=market_comparison,
         resolved_symbol=resolved_symbol,
         resolved_interval=resolved_interval,
         resolved_range=resolved_range,
@@ -835,6 +909,7 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
         candidates = re.findall(r"\b[A-Za-z]{6}\b", request.message)
         if request.symbol:
             candidates.append(request.symbol)
+        candidates.extend(item.symbol for item in (request.markets or []))
         checked: set[str] = set()
         for raw_token in candidates:
             token = raw_token.strip().upper()
@@ -955,6 +1030,52 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
                 follow_up_questions=["Ask for a grounded indicator explanation on this chart."],
             )
         )
+
+    # Explorer/comparison selections are explicit market data contexts. They take
+    # priority over the remembered single chart and keep every provider separate.
+    if request.markets:
+        try:
+            comparison = build_comparison_from_contexts(request.markets)
+        except Exception:
+            comparison = None
+        if comparison is not None:
+            market_sources = {item.source for item in comparison.items}
+            market_source = (
+                "live"
+                if "live" in market_sources
+                else "demo"
+                if "demo" in market_sources
+                else "none"
+            )
+            first_item = comparison.items[0] if comparison.items else None
+            market_base = {
+                **base,
+                "resolved_symbol": first_item.symbol if first_item else base.get("resolved_symbol"),
+                "resolved_interval": (
+                    first_item.interval if first_item else base.get("resolved_interval")
+                ),
+                "resolved_range": (
+                    first_item.range if first_item else base.get("resolved_range")
+                ),
+            }
+            return _finish(
+                _response(
+                    **market_base,
+                    answer=_comparison_answer(comparison),
+                    intent="market_comparison",
+                    source=market_source,
+                    market_comparison=comparison,
+                    needs_clarification=not comparison.items,
+                    follow_up_questions=(
+                        ["Which supported market should I compare instead?"]
+                        if not comparison.items
+                        else [
+                            "Explain the evidence for one of these markets.",
+                            "What would invalidate this comparison?",
+                        ]
+                    ),
+                )
+            )
 
     if parsed.intent == "multi_timeframe" or parsed.multi_timeframe:
         if not symbol:

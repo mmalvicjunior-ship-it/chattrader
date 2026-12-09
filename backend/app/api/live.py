@@ -10,6 +10,7 @@ account access, deposit, withdrawal, or order endpoint is used.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from typing import Any
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
@@ -28,6 +29,15 @@ RECONNECT_DELAYS = (1.0, 2.0, 4.0, 8.0, 8.0)
 CONNECT_TIMEOUT_SECONDS = 10.0
 PROVIDER_NAME = "Deriv public market data"
 PROVIDER_IDS = ("deriv", "kraken")
+MAX_RELAY_TICK_KEYS = 2000
+
+
+def tick_identity(tick: Any) -> tuple[Any, ...]:
+    """Identify a relay tick by provider trade id when one is available."""
+    trade_id = getattr(tick, "trade_id", None)
+    if trade_id is not None:
+        return ("trade", trade_id)
+    return ("quote", tick.epoch, tick.quote)
 
 
 def resolve_symbols(symbol: str) -> tuple[str, str] | None:
@@ -44,7 +54,16 @@ def resolve_symbols(symbol: str) -> tuple[str, str] | None:
         return None
     provider_symbol = market_data.DERIV_SYMBOLS.get(display)
     if not provider_symbol:
-        return None
+        # ``display`` may itself be a provider-native code (for example the
+        # synthetic index code ``R_100`` behind the curated display symbol
+        # ``R100``). Accept curated native codes without accepting strangers.
+        if display in native_codes:
+            display = next(
+                key for key, value in market_data.DERIV_SYMBOLS.items() if value == display
+            )
+            provider_symbol = market_data.DERIV_SYMBOLS[display]
+        else:
+            return None
     return display, provider_symbol
 
 
@@ -180,6 +199,9 @@ def tick_frame(
     trade_id = getattr(tick, "trade_id", None)
     if trade_id is not None:
         frame["trade_id"] = trade_id
+    volume = getattr(tick, "volume", None)
+    if volume is not None:
+        frame["volume"] = volume
     return frame
 
 
@@ -241,6 +263,8 @@ async def live_ticks(
     live_sent = False
     last_epoch: int | None = None
     last_quote: float | None = None
+    seen_tick_keys: deque[tuple[Any, ...]] = deque()
+    seen_tick_key_set: set[tuple[Any, ...]] = set()
 
     try:
         while not disconnect_task.done():
@@ -264,24 +288,25 @@ async def live_ticks(
 
             try:
                 await close_stream(stream)
+                stale_after = (
+                    deriv_client.LIVE_STALE_AFTER_SECONDS
+                    if config["id"] == "deriv"
+                    else kraken_client.LIVE_STALE_AFTER_SECONDS
+                )
                 timeout = max(
-                    15.0,
+                    stale_after,
                     (
                         deriv_client._timeout()
                         if config["id"] == "deriv"
                         else kraken_client._timeout()
                     ),
                 )
-                stale_after = (
-                    deriv_client.LIVE_STALE_AFTER_SECONDS
-                    if config["id"] == "deriv"
-                    else kraken_client.LIVE_STALE_AFTER_SECONDS
-                )
                 stream = config["stream"](
                     provider_symbol, timeout=timeout, stale_after=stale_after
                 )
                 await asyncio.wait_for(
-                    asyncio.to_thread(stream.open), timeout=CONNECT_TIMEOUT_SECONDS
+                    asyncio.to_thread(stream.open),
+                    timeout=max(CONNECT_TIMEOUT_SECONDS, stale_after),
                 )
                 opened = True
                 config["record_open"](provider_symbol)
@@ -302,12 +327,15 @@ async def live_ticks(
                         return
                     tick = await tick_task
 
-                    duplicate = (
-                        tick.epoch == last_epoch and tick.quote == last_quote
-                    )
+                    identity = tick_identity(tick)
+                    duplicate = identity in seen_tick_key_set
                     out_of_order = last_epoch is not None and tick.epoch < last_epoch
                     if duplicate or out_of_order:
                         continue
+                    if len(seen_tick_keys) == MAX_RELAY_TICK_KEYS:
+                        seen_tick_key_set.discard(seen_tick_keys.popleft())
+                    seen_tick_keys.append(identity)
+                    seen_tick_key_set.add(identity)
                     last_epoch, last_quote = tick.epoch, tick.quote
                     config["record_tick"](tick)
 
@@ -349,26 +377,12 @@ async def live_ticks(
                 await close_stream(stream)
                 stream = None
 
-                if attempts > len(RECONNECT_DELAYS):
-                    await send_frame(
-                        websocket,
-                        status_frame(
-                            "unavailable",
-                            symbol=display_symbol,
-                            provider_symbol=provider_symbol,
-                            interval=normalized_interval,
-                            message=(
-                                "Live ticks are temporarily unavailable: "
-                                f"{safe_error}"
-                            ),
-                            provider_name=provider_name,
-                            attempt=attempts,
-                            last_error=safe_error,
-                        ),
-                    )
-                    return
-
-                delay = RECONNECT_DELAYS[attempts - 1]
+                # Keep the browser subscription alive through provider outages.
+                # A finite retry budget left charts permanently disconnected
+                # until the user changed markets or reloaded the page.
+                delay = RECONNECT_DELAYS[
+                    min(attempts - 1, len(RECONNECT_DELAYS) - 1)
+                ]
                 if not await send_frame(
                     websocket,
                     status_frame(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import WebSocketDisconnect
@@ -52,6 +53,34 @@ def tick(epoch: int, quote: float, symbol: str = "R_50") -> deriv_client.LiveTic
         ask=quote + 0.1,
         received_at=deriv_client._timestamp(),
     )
+
+
+def test_tick_frame_forwards_optional_trade_volume():
+    raw = SimpleNamespace(
+        epoch=int(time.time()),
+        quote=10.0,
+        bid=None,
+        ask=None,
+        received_at="2026-12-01T12:00:00Z",
+        trade_id=7,
+        volume=0.0017339,
+    )
+    frame = live_api.tick_frame(
+        raw,
+        symbol="BTCUSD",
+        provider_symbol="BTC/USD",
+        interval="1m",
+        provider_name="Kraken public market data",
+    )
+    assert frame["trade_id"] == 7
+    assert frame["volume"] == 0.0017339
+
+    plain = tick(int(time.time()), 10.0)
+    plain_frame = live_api.tick_frame(
+        plain, symbol="R50", provider_symbol="R_50", interval="1m"
+    )
+    assert "trade_id" not in plain_frame
+    assert "volume" not in plain_frame
 
 
 class FakeStream:
@@ -137,7 +166,7 @@ def test_invalid_live_params_send_unavailable_and_close_1008():
             assert error.value.code == 1008
 
 
-def test_live_relay_labels_frames_and_filters_duplicate_and_old_ticks(monkeypatch):
+def test_live_relay_recovers_after_repeated_errors_and_filters_duplicate_ticks(monkeypatch):
     epoch = int(time.time())
     first = tick(epoch, 10.0)
     duplicate = tick(epoch, 10.0)
@@ -146,13 +175,20 @@ def test_live_relay_labels_frames_and_filters_duplicate_and_old_ticks(monkeypatc
     streams: list[FakeStream] = []
 
     def factory(symbol, **kwargs):
-        is_first = not streams
-        stream = ScriptedStream(
-            symbol,
-            ticks=[first, duplicate, older, newer] if is_first else [],
-            error=deriv_client.DerivError("Live data is stale."),
-            **kwargs,
-        )
+        attempt = len(streams)
+        if attempt == 0:
+            ticks, error = [first, duplicate, older, newer], deriv_client.DerivError(
+                "Live data is stale."
+            )
+        elif attempt == 1:
+            ticks, error = [], deriv_client.DerivError("Provider network error.")
+        else:
+            stream = BlockingStream(
+                symbol, first_tick=tick(epoch + 120, 12.0), **kwargs
+            )
+            streams.append(stream)
+            return stream
+        stream = ScriptedStream(symbol, ticks=ticks, error=error, **kwargs)
         streams.append(stream)
         return stream
 
@@ -160,7 +196,12 @@ def test_live_relay_labels_frames_and_filters_duplicate_and_old_ticks(monkeypatc
     monkeypatch.setattr(live_api, "RECONNECT_DELAYS", (0,))
 
     with client.websocket_connect("/api/live/ticks?symbol=R50&interval=1m") as websocket:
-        frames = receive_until_status(websocket, "unavailable")
+        frames = []
+        while True:
+            frame = websocket.receive_json()
+            frames.append(frame)
+            if frame.get("type") == "tick" and frame.get("quote") == 12.0:
+                break
 
     status_frames = [frame for frame in frames if frame["type"] == "status"]
     tick_frames = [frame for frame in frames if frame["type"] == "tick"]
@@ -170,21 +211,64 @@ def test_live_relay_labels_frames_and_filters_duplicate_and_old_ticks(monkeypatc
         "live",
         "reconnecting",
         "reconnecting",
-        "unavailable",
+        "reconnecting",
+        "reconnecting",
+        "live",
     ]
     assert all(frame["provider"] == "Deriv public market data" for frame in frames)
     assert all(frame["data_mode"] == "live_tick" for frame in frames)
     assert all(frame["symbol"] == "R50" for frame in frames)
     assert all(frame["provider_symbol"] == "R_50" for frame in frames)
     assert all(frame["interval"] == "1m" for frame in frames)
-    assert [frame["quote"] for frame in tick_frames] == [10.0, 11.0]
+    assert [frame["quote"] for frame in tick_frames] == [10.0, 11.0, 12.0]
 
     state = deriv_client.live_stream_status()
     assert state["connections"] == 0
-    assert state["last_quote"] == 11.0
-    assert state["last_error"] == "Live data is stale."
-    assert len(streams) == 2
+    assert state["last_quote"] == 12.0
+    assert state["last_error"] is None
+    assert len(streams) == 3
     assert all(stream.opened and stream.closed for stream in streams)
+    assert all(stream.timeout >= stream.stale_after for stream in streams)
+
+
+def test_live_relay_recovers_after_deriv_timeout_with_fresh_tick(monkeypatch):
+    """A Deriv connect/read timeout must trigger reconnect, then live recovery."""
+    epoch = int(time.time())
+    recovered = tick(epoch + 120, 12.0)
+    streams: list[FakeStream] = []
+
+    def factory(symbol, **kwargs):
+        attempt = len(streams)
+        if attempt == 0:
+            stream = ScriptedStream(
+                symbol,
+                ticks=[],
+                error=deriv_client.DerivError("Provider request timed out."),
+                **kwargs,
+            )
+        else:
+            stream = BlockingStream(symbol, first_tick=recovered, **kwargs)
+        streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(live_api.deriv_client, "DerivTickStream", factory)
+    monkeypatch.setattr(live_api, "RECONNECT_DELAYS", (0,))
+
+    with client.websocket_connect("/api/live/ticks?symbol=R50&interval=1m") as websocket:
+        frames = []
+        while True:
+            frame = websocket.receive_json()
+            frames.append(frame)
+            if frame.get("type") == "tick" and frame["quote"] == 12.0:
+                break
+
+    statuses = [frame["status"] for frame in frames if frame["type"] == "status"]
+    assert statuses[0] == "connecting"
+    assert statuses[1] == "reconnecting"
+    assert statuses[-1] == "live"
+    tick_frames = [frame for frame in frames if frame["type"] == "tick"]
+    assert [frame["quote"] for frame in tick_frames] == [12.0]
+    assert deriv_client.live_stream_status()["last_quote"] == 12.0
 
 
 def test_live_relay_closes_provider_stream_when_browser_disconnects(monkeypatch):
@@ -240,3 +324,9 @@ def test_live_stream_state_reports_inactive_connecting_live_and_stale():
     failed = deriv_client.live_stream_status()
     assert failed["status"] == "error"
     assert failed["last_error"] == "Provider network error."
+
+    deriv_client.record_live_open("R_50")
+    deriv_client.record_live_tick(tick(now, 123.6))
+    recovered = deriv_client.live_stream_status()
+    assert recovered["status"] == "live"
+    assert recovered["last_error"] is None

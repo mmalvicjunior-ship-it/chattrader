@@ -13,6 +13,7 @@ from typing import Any
 from app.data import (
     completed_candle_frame,
     four_hour_note,
+    latest_candle_is_stale,
     resample_to_four_hours,
 )
 from app.integrations.trading_app_adapter import (
@@ -105,6 +106,10 @@ def build_single_report(
         provider_status=snapshot.provider_status,
         provider_error=snapshot.provider_error,
         fetched_at=snapshot.fetched_at,
+        latest_candle_time=(
+            str(snapshot.frame.index[-1]) if len(snapshot.frame) else None
+        ),
+        data_stale=latest_candle_is_stale(snapshot.frame, snapshot.interval),
         data_mode=snapshot.data_mode,
         connection_type=snapshot.connection_type,
         latest_candle_complete=snapshot.latest_candle_complete,

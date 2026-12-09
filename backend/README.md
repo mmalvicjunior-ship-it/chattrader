@@ -39,6 +39,22 @@ python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
+For production, configure the required variables from `.env.example` through
+the host's secret/configuration manager, mount persistent storage outside the
+application checkout, then run `python run_production.py` from `backend/`.
+The launcher binds one Uvicorn worker, disables reload, and trusts forwarded
+headers only from `TRUSTED_PROXY_IPS`. Put a TLS-terminating reverse proxy in
+front of the backend; do not expose the backend port directly to the internet.
+Production startup validates secrets, HTTPS origins, trusted proxy addresses,
+and distinct external database paths before importing API modules that create
+SQLite-backed services.
+For a static frontend, route `/api` through the HTTPS reverse proxy to the
+backend on the same origin; an unmodified `index.html` uses its hosting origin
+when the API URL placeholder has not been injected. If frontend and backend
+use different origins, inject the HTTPS backend URL into the meta tag at
+deployment and list the frontend origin in `CORS_ORIGINS`. The Node static
+server rejects an explicitly configured non-HTTPS API origin in production.
+
 ## Test
 
 ```powershell
@@ -69,6 +85,13 @@ if a chat turn calls buy, sell, reset, or snapshot.
 | POST | `/api/bot/settings` | Change loss limit and/or stop policy; omitted fields keep their saved values |
 
 Query parameters and response shapes are documented interactively at <http://127.0.0.1:8000/docs>.
+Chart data requests use the existing bounded 7.5-second maximum provider budget
+(or a lower configured limit), below the frontend's eight-second request timeout.
+Deriv retries one transient transport failure inside that same deadline; it does
+not retry invalid requests or provider rejections. Freshness is measured from the
+newest candle timestamp, not from when the request completed. Market and analysis
+responses flag stale history explicitly, and stale snapshots are excluded from
+unified comparable-market results and bot decisions.
 
 ## Chat and multi-timeframe reports (Phase 4)
 
@@ -193,6 +216,13 @@ interval, range, and risk settings, snapshots virtual equity, and launches one d
 The thread waits on a stop event between evaluations, so request handlers are never blocked by an
 endless loop. `stop()` is idempotent: it sets the event, archives the session, and joins the
 thread briefly. Concurrent starts are rejected with HTTP 409; only one session can exist.
+New sessions stay `Starting` until a fresh, complete provider-backed evaluation succeeds.
+Session status then reports `last_evaluated_at` and the latest valid strategy result (`last_signal`,
+including its action, score, candle time, and reasons).
+
+Live chart subscriptions keep retrying transient provider or backend disconnects with a capped
+backoff while the chart remains active. A recovered validated tick clears the prior stream error;
+unsupported market selections still stop explicitly instead of retrying.
 
 Each evaluation calls `get_ohlcv()`, validates at least 30 fresh OHLCV rows, reuses
 `build_analysis()` and `build_evidence_items()`, then applies a fixed 9-check strategy. Hard
@@ -202,6 +232,11 @@ is submitted through `PaperTradingAccount.buy()`. Exits use `sell()` when trend/
 bearish evidence reverses. Each candle is processed once, entries have a 60-second cooldown, and
 caps of 2 open positions and 4 entries per session prevent runaway virtual orders. Every entry,
 exit, and rejection includes a plain-language explanation in capped in-memory activity.
+
+Temporary market-data failures pause entries without stopping the worker. The worker keeps
+retrying through the short market-data cache and resumes only after fresh, complete data from the
+selected provider passes validation. Demo fallback data is displayed and logged but can never
+trigger a paper trade. Deriv and Kraken keep independent provider selections and failure paths.
 
 Session P/L is marked to market from realized account P/L at session start plus current
 unrealized P/L; the latest analysed close is used for the bot symbol. The configurable virtual
@@ -216,4 +251,72 @@ account login, trading API key, deposit, withdrawal, leverage, or real order pat
 
 ## Paper-trading storage
 
-Paper-trading state is stored in SQLite at `backend/data/paper_trading.sqlite3` by default (schema version 2, which adds an account epoch used to detect resets while a bot session is active). Set `PAPER_TRADING_DB_PATH` to relocate it; relative paths are resolved from the backend directory, independent of the current working directory. Schema upgrades are additive and preserve existing rows. Trades and resets run in single transactions with rollback on failure, and database errors are reported generically to the browser. All price fills are simulated. No credentials or API keys are read by the backend.
+Paper-trading state is stored in SQLite at `backend/data/paper_trading.sqlite3` by default (schema version 3 adds request-idempotency records while retaining the account epoch). Set `PAPER_TRADING_DB_PATH` to relocate it; relative paths are resolved from the backend directory, independent of the current working directory. Schema upgrades are additive and preserve existing rows. `POST /api/paper/trade` accepts an optional `idempotency_key`; retries with the same key and payload return the original response, while reusing a key for another payload returns HTTP 409. Trades, idempotency records, and resets are transactionally protected. `GET /api/paper/account?mark_prices=true` uses timestamped public one-minute prices only when their candle timestamps are no more than five minutes old; stale or unavailable marks leave equity and unrealized P/L unavailable rather than substituting a fill or demo price. Marks are read-only and are never written to SQLite. Available balance is cash, equity is cash plus marked open-position value, and total P/L combines realized and unrealized P/L. All fills are simulated. No credentials or API keys are read by the backend.
+
+## Production storage, shutdown, and recovery
+
+Production requires absolute paths outside this checkout for `AUTH_DB_PATH`,
+`USER_DATA_ROOT`, `PAPER_TRADING_DB_PATH`, and `DEMO_SIMULATION_DB_PATH`. The
+three top-level database files must be distinct and outside `USER_DATA_ROOT`.
+Configure all four under a mounted persistent volume. New user Paper and Demo
+databases are created separately under `USER_DATA_ROOT/user-<id>/`; the
+pre-authentication personal Paper database is never imported. Application startup does not resume a Bot or Demo worker. Graceful shutdown
+signals active Bot workers and waits up to 20 seconds for bounded provider
+requests to finish, then pauses Demo workers without resetting their separate
+account ledgers. A worker that does not stop is reported as an incomplete
+shutdown. The process-local workers and locks require exactly one backend
+worker and one application replica.
+
+The local account system supports registration, login/logout, scrypt password
+hashing, expiring sessions, CSRF protection, and login throttling. Email
+verification and password reset are not implemented; no email service is
+configured or required.
+
+Back up every database independently: the auth database, the three top-level
+files, and all `*.sqlite3` files below `USER_DATA_ROOT`. Use SQLite's online
+backup API rather than copying the main file and WAL files separately while
+the application is running. Example for one existing database:
+
+```python
+from pathlib import Path
+import hashlib
+import sqlite3
+
+source_path = Path("/var/lib/chattrader/auth.sqlite3")
+backup_path = Path("/safe-backups/auth.sqlite3")
+backup_path.parent.mkdir(parents=True, exist_ok=True)
+backup_path.open("xb").close()
+source = sqlite3.connect(source_path.resolve().as_uri() + "?mode=ro", uri=True)
+backup = sqlite3.connect(backup_path)
+try:
+    source.backup(backup)
+    if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+        raise RuntimeError("Backup integrity check failed.")
+finally:
+    backup.close()
+    source.close()
+digest = hashlib.sha256()
+with backup_path.open("rb") as handle:
+    for block in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(block)
+print(digest.hexdigest())
+```
+
+Store backups outside the application volume and verify each backup's SHA-256
+and `PRAGMA integrity_check`. To recover, stop the application, retain the
+current database files as a separate backup, restore only a verified file to
+its matching configured path, then verify integrity and account state before
+restarting. Never restore a Demo database as Paper data or reset an account as
+a recovery shortcut.
+
+## Hosting feasibility
+
+Render's official free web-service plan uses an ephemeral filesystem and
+cannot attach persistent disks; its free Postgres expires after 30 days. It is
+not suitable for this app's SQLite account persistence. Oracle Cloud documents
+Always Free compute and block storage, but notes capacity constraints and that
+idle instances may be reclaimed; account signup commonly requires a payment
+card. It may work for a hobby deployment if resources are available, but is
+not a dependable production guarantee. A self-hosted always-on machine with
+tested off-host backups is the only no-hosting-fee option in the current
+SQLite design. No host has been selected or configured.

@@ -1,5 +1,7 @@
 """Tests for multi-timeframe aggregation and evidence classification."""
 
+from datetime import datetime, timezone
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -300,6 +302,34 @@ def test_structured_report_includes_uncertainty_and_data_quality():
     assert report.data_quality in ("limited", "unavailable")
     assert any("volume" in note.lower() for note in report.data_notes)
     assert "not financial advice" in report.disclaimer.lower()
+
+
+def test_structured_report_marks_old_candles_stale_even_when_just_fetched(monkeypatch):
+    frame = market_data.generate_demo_data("AAPL", "1d", "1mo", count=40)
+    frame.index = pd.date_range("2020-01-01", periods=len(frame), freq="D", tz="UTC")
+    snapshot = AdapterSnapshot(
+        symbol="AAPL",
+        interval="1d",
+        range="1mo",
+        source="live",
+        frame=frame,
+        note="Historical public snapshot.",
+        provider="Yahoo Finance",
+        fetched_at=datetime.now(timezone.utc),
+    )
+    monkeypatch.setattr(
+        multi_timeframe_service,
+        "fetch_snapshot",
+        lambda *_args, **_kwargs: snapshot,
+    )
+
+    report = build_single_report("AAPL", "1d", "1mo")
+
+    assert report.data_stale is True
+    assert report.freshness_seconds > 300 * 24 * 60 * 60
+    assert "stale" in report.source_label.lower()
+    assert report.uncertainty == "high"
+    assert report.data_quality == "limited"
 
 
 def test_demo_adapter_is_read_only_boundary():

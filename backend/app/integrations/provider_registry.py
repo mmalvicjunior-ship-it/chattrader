@@ -8,16 +8,25 @@ this registry can place an order, read a real account, or accept credentials.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import time
 from typing import Any, Protocol
 
 from app.data import (
+    DERIV_ASSET_CLASSES,
     DERIV_PROVIDER,
     DERIV_SYMBOLS,
     DEMO_PROVIDER,
+    KRAKEN_ASSET_CLASSES,
     KRAKEN_PROVIDER,
     KRAKEN_SYMBOLS,
+    MT4_PROVIDER,
+    MT4_PROVIDER_ID,
+    MT5_PROVIDER,
+    MT5_PROVIDER_ID,
+    PUBLIC_CHART_ASSET_CLASSES,
+    PUBLIC_CHART_SYMBOLS,
     YAHOO_PROVIDER,
     MarketDataError,
     get_ohlcv,
@@ -26,18 +35,41 @@ from app.data import (
     validate_interval,
     validate_range,
 )
-from app.data import deriv_client, kraken_client, market_data
+from app.data import deriv_client, kraken_client, market_data, mt4_client, mt5_client
 from app.integrations.trading_app_adapter import AdapterSnapshot
 
 PROVIDER_LOGOS = {
     "deriv": "./assets/platforms/deriv.ico",
     "kraken": "./assets/platforms/kraken.svg",
+    "yahoo-finance": "./assets/platforms/yahoo.svg",
     "metatrader-5": "./assets/platforms/metatrader5.ico",
     "metatrader-4": "./assets/platforms/metatrader4.ico",
     "ctrader": "./assets/platforms/ctrader.ico",
     "oanda": "./assets/platforms/oanda.ico",
     "interactive-brokers": "./assets/platforms/interactive-brokers.ico",
     "tradingview": "./assets/platforms/tradingview.ico",
+}
+
+# One source of truth for the market the UI should select when the user switches
+# provider. Display symbols stay stable; native codes are what each public API
+# actually accepts. This registry is exposed through /api/providers so the browser
+# never needs a second, hardcoded symbol table.
+DEFAULT_MARKET_SELECTION: dict[str, dict[str, str]] = {
+    "deriv": {
+        "symbol": "R50",
+        "native_symbol": DERIV_SYMBOLS["R50"],
+        "interval": "1m",
+    },
+    "kraken": {
+        "symbol": "BTCUSD",
+        "native_symbol": KRAKEN_SYMBOLS["BTCUSD"],
+        "interval": "1m",
+    },
+    "yahoo-finance": {
+        "symbol": "AAPL",
+        "native_symbol": PUBLIC_CHART_SYMBOLS["AAPL"]["native_symbol"],
+        "interval": "1d",
+    },
 }
 
 
@@ -59,6 +91,13 @@ class ProviderDescriptor:
     instruments: list[str]
     role: str = "external"
     visible: bool = True
+    implemented: bool = True
+    default_symbol: str | None = None
+    default_native_symbol: str | None = None
+    supported_symbols: dict[str, str] = field(default_factory=dict)
+    asset_classes: dict[str, str] = field(default_factory=dict)
+    live_intervals: list[str] = field(default_factory=list)
+    default_interval: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -68,11 +107,18 @@ class ProviderDescriptor:
             "readiness": self.readiness,
             "role": self.role,
             "visible": self.visible,
+            "implemented": self.implemented,
             "connection_type": self.connection_type,
             "capabilities": dict(self.capabilities),
             "markets": list(self.markets),
             "timeframes": list(self.timeframes),
             "instruments": list(self.instruments),
+            "default_symbol": self.default_symbol,
+            "default_native_symbol": self.default_native_symbol,
+            "supported_symbols": dict(self.supported_symbols),
+            "asset_classes": dict(self.asset_classes),
+            "live_intervals": list(self.live_intervals),
+            "default_interval": self.default_interval,
             "credentials": self.credentials,
             "cost": self.cost,
             "documentation": self.documentation,
@@ -123,7 +169,7 @@ def _status_base(provider: MarketDataProvider, status: str, detail: str) -> dict
         "role": descriptor.role,
         "visible": descriptor.visible,
         "connection_type": descriptor.connection_type,
-        "implemented": False,
+        "implemented": descriptor.implemented,
         "capabilities": dict(descriptor.capabilities),
         "last_success_at": None,
         "last_error": None,
@@ -131,6 +177,12 @@ def _status_base(provider: MarketDataProvider, status: str, detail: str) -> dict
         "markets": list(descriptor.markets),
         "timeframes": list(descriptor.timeframes),
         "instruments": list(descriptor.instruments),
+        "default_symbol": descriptor.default_symbol,
+        "default_native_symbol": descriptor.default_native_symbol,
+        "supported_symbols": dict(descriptor.supported_symbols),
+        "asset_classes": dict(descriptor.asset_classes),
+        "live_intervals": list(descriptor.live_intervals),
+        "default_interval": descriptor.default_interval,
         "rate_limit_note": "",
         "streaming": {},
         "documentation": descriptor.documentation,
@@ -169,6 +221,13 @@ class DerivProvider:
             markets=list(deriv_client.SUPPORTED_MARKETS),
             timeframes=list(deriv_client.SUPPORTED_TIMEFRAMES),
             instruments=list(DERIV_SYMBOLS),
+            implemented=True,
+            default_symbol=DEFAULT_MARKET_SELECTION["deriv"]["symbol"],
+            default_native_symbol=DEFAULT_MARKET_SELECTION["deriv"]["native_symbol"],
+            supported_symbols=dict(DERIV_SYMBOLS),
+            asset_classes=dict(DERIV_ASSET_CLASSES),
+            live_intervals=list(deriv_client.LIVE_TICK_INTERVALS),
+            default_interval=DEFAULT_MARKET_SELECTION["deriv"]["interval"],
         )
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -265,6 +324,13 @@ class KrakenProvider:
             markets=list(kraken_client.SUPPORTED_MARKETS),
             timeframes=list(kraken_client.SUPPORTED_TIMEFRAMES),
             instruments=list(KRAKEN_SYMBOLS),
+            implemented=True,
+            default_symbol=DEFAULT_MARKET_SELECTION["kraken"]["symbol"],
+            default_native_symbol=DEFAULT_MARKET_SELECTION["kraken"]["native_symbol"],
+            supported_symbols=dict(KRAKEN_SYMBOLS),
+            asset_classes=dict(KRAKEN_ASSET_CLASSES),
+            live_intervals=list(kraken_client.LIVE_TICK_INTERVALS),
+            default_interval=DEFAULT_MARKET_SELECTION["kraken"]["interval"],
         )
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -333,8 +399,240 @@ class KrakenProvider:
         )
 
 
+class _LocalTerminalProvider:
+    """Shared registry behaviour for separate MT4/MT5 read-only adapters."""
+
+    client: Any
+    provider_id = ""
+    provider_name = ""
+    connection_type = ""
+    documentation = ""
+    cost = ""
+    credentials = ""
+    note = ""
+    potential_markets = ["Forex", "Stocks", "Indices", "Commodities", "Crypto"]
+    capabilities: dict[str, bool] = {
+        "historical_candles": True,
+        "live_ticks": False,
+        "account_info": False,
+        "demo_account_documented": True,
+        "order_placement": False,
+    }
+    symbol_cache_seconds = 5.0
+
+    def __init__(self) -> None:
+        self._symbols: dict[str, str] = {}
+        self._asset_classes: dict[str, str] = {}
+        self._last_refresh = 0.0
+        self.descriptor = self._build_descriptor()
+        self.refresh(force=True)
+
+    def _preferred_symbol(self) -> str | None:
+        if not self._symbols:
+            return None
+        preferred = (
+            "EURUSD",
+            "GBPUSD",
+            "USDJPY",
+            "XAUUSD",
+            "US500",
+            "US30",
+            "NAS100",
+            "BTCUSD",
+        )
+        by_upper = {name.upper(): name for name in self._symbols}
+        for candidate in preferred:
+            if candidate in by_upper:
+                return by_upper[candidate]
+        return sorted(self._symbols, key=str.upper)[0]
+
+    def _build_descriptor(self) -> ProviderDescriptor:
+        default = self._preferred_symbol()
+        classes = sorted(
+            {
+                value
+                for value in self._asset_classes.values()
+                if value and value != "Other"
+            }
+        )
+        return ProviderDescriptor(
+            id=self.provider_id,
+            name=self.provider_name,
+            readiness="supported",
+            connection_type=self.connection_type,
+            capabilities=dict(self.capabilities),
+            credentials=self.credentials,
+            cost=self.cost,
+            documentation=self.documentation,
+            note=self.note,
+            markets=classes or list(self.potential_markets),
+            timeframes=list(self.client.SUPPORTED_TIMEFRAMES),
+            instruments=sorted(self._symbols, key=str.upper),
+            role="local_terminal",
+            visible=True,
+            implemented=True,
+            default_symbol=default,
+            default_native_symbol=default,
+            supported_symbols=dict(self._symbols),
+            asset_classes=dict(self._asset_classes),
+            live_intervals=[],
+            default_interval="1m" if default else None,
+        )
+
+    def refresh(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_refresh < self.symbol_cache_seconds:
+            return
+        try:
+            catalog = self.client.symbol_catalog(force=force)
+        except Exception:  # noqa: BLE001 - discovery must stay honest
+            catalog = {"symbols": {}, "asset_classes": {}}
+        self._symbols = dict(catalog.get("symbols") or {})
+        self._asset_classes = dict(catalog.get("asset_classes") or {})
+        self._last_refresh = now
+        self.descriptor = self._build_descriptor()
+
+    def resolve_symbol(self, symbol: str) -> dict[str, str] | None:
+        self.refresh()
+        raw = str(symbol or "").strip()
+        if not raw:
+            return None
+        if raw in self._symbols:
+            return {"symbol": raw, "native_symbol": self._symbols[raw]}
+        upper = raw.upper()
+        for display, native in self._symbols.items():
+            if display.upper() == upper or str(native).upper() == upper:
+                return {"symbol": display, "native_symbol": native}
+        return None
+
+    def status_snapshot(self) -> dict[str, Any]:
+        self.refresh()
+        snapshot = self.client.status_snapshot()
+        result = _status_base(self, snapshot["status"], snapshot["detail"])
+        result.update(
+            {
+                "implemented": True,
+                "last_success_at": snapshot.get("last_success_at"),
+                "last_error": snapshot.get("last_error"),
+                "last_symbol": snapshot.get("last_symbol"),
+                "last_candle_count": snapshot.get("last_candle_count", 0),
+                "success_count": snapshot.get("success_count", 0),
+                "data_freshness_seconds": _freshness_seconds(
+                    snapshot.get("last_success_at")
+                ),
+                "timeframes": list(snapshot.get("timeframes") or []),
+                "rate_limit_note": snapshot.get("rate_limit_note", ""),
+                "streaming": dict(snapshot.get("streaming") or {}),
+                "supported_symbols": dict(self._symbols),
+                "asset_classes": dict(self._asset_classes),
+                "instruments": sorted(self._symbols, key=str.upper),
+                "default_symbol": self.descriptor.default_symbol,
+                "default_native_symbol": self.descriptor.default_native_symbol,
+                "default_interval": self.descriptor.default_interval,
+                "markets": list(self.descriptor.markets),
+            }
+        )
+        return result
+
+    def test_connection(self) -> dict[str, Any]:
+        self.client.probe_connection()
+        self.refresh(force=True)
+        return self.status_snapshot()
+
+    def get_snapshot(
+        self, symbol: str, interval: str, range_: str
+    ) -> AdapterSnapshot:
+        resolved = self.resolve_symbol(symbol)
+        if resolved is None:
+            raise MarketDataError(
+                f"{self.provider_name} does not expose symbol {symbol} in the "
+                "local terminal. No different instrument was substituted."
+            )
+        validated_interval = validate_interval(interval)
+        validated_range = validate_range(range_)
+        data = get_ohlcv(
+            resolved["symbol"],
+            validated_interval,
+            validated_range,
+            allow_demo=False,
+            provider=self.provider_id,
+        )
+        if data.provider != self.provider_name:
+            raise MarketDataError(
+                f"{self.provider_name} data was unavailable; no different "
+                "instrument or provider was substituted."
+            )
+        return AdapterSnapshot(
+            symbol=data.symbol or resolved["symbol"],
+            interval=validated_interval,
+            range=validated_range,
+            source=data.source,
+            frame=data.frame,
+            note=data.note,
+            provider=data.provider,
+            provider_status=data.provider_status,
+            provider_error=data.provider_error,
+            latest_candle_complete=(
+                latest_candle_is_complete(data.frame, validated_interval)
+                if data.completeness_known
+                else None
+            ),
+            fetched_at=data.fetched_at,
+            data_mode=data.data_mode,
+            connection_type=data.connection_type,
+        )
+
+
+class MetaTrader5Provider(_LocalTerminalProvider):
+    """Native read-only MT5 adapter using the official terminal package."""
+
+    client = mt5_client
+    provider_id = MT5_PROVIDER_ID
+    provider_name = MT5_PROVIDER
+    connection_type = "local_terminal_api"
+    documentation = "https://www.mql5.com/en/docs/python_metatrader5"
+    credentials = (
+        "No credentials are collected by Chattrader. A locally installed, running "
+        "MetaTrader 5 terminal logged in to a broker demo account is required."
+    )
+    cost = (
+        "No Chattrader fee. MetaQuotes documents the Python integration without a "
+        "separate API fee; the terminal, broker and market-data entitlements apply."
+    )
+    note = (
+        "Read-only symbol discovery, current quote snapshots and historical OHLC "
+        "from a local MetaTrader 5 terminal through the official MetaTrader5 Python "
+        "package. No account, balance, order, deposit or withdrawal data is read. "
+        "Snapshot-only: Chattrader does not open a persistent tick stream."
+    )
+
+
+class MetaTrader4Provider(_LocalTerminalProvider):
+    """Read-only MT4 adapter using the bundled local MQL4 file bridge."""
+
+    client = mt4_client
+    provider_id = MT4_PROVIDER_ID
+    provider_name = MT4_PROVIDER
+    connection_type = "local_terminal_bridge"
+    documentation = "https://docs.mql4.com/"
+    credentials = (
+        "No credentials are collected by Chattrader. A locally installed, running "
+        "MetaTrader 4 terminal plus the bundled read-only bridge EA is required."
+    )
+    cost = (
+        "No Chattrader fee. MetaTrader 4 and broker terms govern market-data "
+        "availability; no paid API or subscription is used."
+    )
+    note = (
+        "Read-only symbol discovery, current quote snapshots and historical OHLC "
+        "through the bundled MQL4 file bridge on a local MetaTrader 4 terminal. "
+        "The EA cannot trade and Chattrader never reads account, order, deposit or "
+        "withdrawal data. Snapshot-only: no persistent tick stream is opened."
+    )
+
+
 class YahooFallbackProvider:
-    """The existing public chart fallback, kept behind the common interface."""
+    """The existing public chart endpoint, now an explicit delayed read-only source."""
 
     def __init__(self) -> None:
         self.descriptor = ProviderDescriptor(
@@ -356,14 +654,27 @@ class YahooFallbackProvider:
             ),
             documentation="https://finance.yahoo.com/",
             note=(
-                "Existing stocks/forex keep this provider. It is also a labelled "
+                "Implemented read-only historical charts for curated stocks, forex, "
+                "indices, commodities and crypto. Values may be delayed; there are no "
+                "live ticks, no account, and no order placement. It remains a labelled "
                 "fallback only for genuinely compatible Deriv symbols."
             ),
             markets=["Stocks", "Forex", "Indices", "Commodities", "Crypto"],
             timeframes=list(market_data.VALID_INTERVALS),
-            instruments=sorted(set(DERIV_SYMBOLS) | set(market_data.FOREX_SYMBOLS)),
-            role="fallback",
-            visible=False,
+            instruments=sorted(PUBLIC_CHART_SYMBOLS),
+            role="public_chart",
+            visible=True,
+            implemented=True,
+            default_symbol=DEFAULT_MARKET_SELECTION["yahoo-finance"]["symbol"],
+            default_native_symbol=DEFAULT_MARKET_SELECTION["yahoo-finance"][
+                "native_symbol"
+            ],
+            supported_symbols={
+                symbol: details["native_symbol"]
+                for symbol, details in PUBLIC_CHART_SYMBOLS.items()
+            },
+            asset_classes=dict(PUBLIC_CHART_ASSET_CLASSES),
+            default_interval=DEFAULT_MARKET_SELECTION["yahoo-finance"]["interval"],
         )
         self._last_success_at: str | None = None
         self._last_error: str | None = None
@@ -382,7 +693,8 @@ class YahooFallbackProvider:
         else:
             status, detail = (
                 "not_tested",
-                "Fallback is implemented but has not been verified in this server process.",
+                "Public chart endpoint is implemented but has not been verified in this "
+                "server process. No account or token is used.",
             )
         result = _status_base(self, status, detail)
         result.update(
@@ -397,7 +709,11 @@ class YahooFallbackProvider:
                 ),
                 "streaming": {
                     "supported": False,
-                    "note": "No authenticated live stream is implemented for this fallback.",
+                    "enabled": False,
+                    "note": (
+                        "No live tick stream is implemented. Historical snapshots may be "
+                        "delayed and are never shown as live prices."
+                    ),
                 },
             }
         )
@@ -421,6 +737,12 @@ class YahooFallbackProvider:
         self, symbol: str, interval: str, range_: str
     ) -> AdapterSnapshot:
         display = normalize_symbol(symbol)
+        if display not in PUBLIC_CHART_SYMBOLS:
+            raise MarketDataError(
+                "Public chart data supports only curated symbols: "
+                + ", ".join(PUBLIC_CHART_SYMBOLS)
+                + "."
+            )
         provider_symbol = market_data.resolve_provider_symbol(display)[1]
         result = market_data._load_yahoo_chain(
             display,
@@ -462,7 +784,7 @@ class PlannedProvider:
         result = _status_base(
             self,
             self._status,
-            self.descriptor.note,
+            f"NOT IMPLEMENTED. {self.descriptor.note}",
         )
         result["streaming"] = {
             "supported": self.descriptor.capabilities.get("live_ticks", False),
@@ -517,6 +839,7 @@ def _planned(
             markets=markets,
             timeframes=timeframes,
             instruments=[],
+            implemented=False,
         ),
         status,
     )
@@ -525,48 +848,8 @@ def _planned(
 PROVIDERS: dict[str, MarketDataProvider] = {
     "deriv": DerivProvider(),
     "kraken": KrakenProvider(),
-    "metatrader-5": _planned(
-        id="metatrader-5",
-        name="MetaTrader 5",
-        connection_type="local_terminal_bridge",
-        capabilities={
-            "historical_candles": True,
-            "live_ticks": True,
-            "account_info": True,
-            "demo_account_documented": True,
-            "order_placement": False,
-        },
-        credentials="Locally installed MT5 terminal and broker demo account if broker data is needed.",
-        cost="No public API fee is documented; terminal and broker entitlements govern data.",
-        documentation="https://www.mql5.com/en/docs/python_metatrader5",
-        note=(
-            "Official Python integration reads data directly from a local MetaTrader 5 "
-            "terminal. No public no-auth server endpoint is documented."
-        ),
-        markets=["Forex", "Stocks", "Indices", "Commodities", "Crypto"],
-        timeframes=["Terminal-provided"],
-    ),
-    "metatrader-4": _planned(
-        id="metatrader-4",
-        name="MetaTrader 4",
-        connection_type="local_terminal_bridge",
-        capabilities={
-            "historical_candles": True,
-            "live_ticks": False,
-            "account_info": True,
-            "demo_account_documented": True,
-            "order_placement": False,
-        },
-        credentials="Local MT4 terminal plus broker/account login; no public Python API is documented.",
-        cost="Terminal and broker terms govern data; no public API price is documented.",
-        documentation="https://www.metatrader4.com/en/trading-platform/help/userguide/open_an_account",
-        note=(
-            "Demo accounts are documented, but no official public no-auth market-data "
-            "API or Python adapter was verified."
-        ),
-        markets=["Forex", "Stocks", "Indices", "Commodities"],
-        timeframes=["Terminal-provided"],
-    ),
+    "metatrader-5": MetaTrader5Provider(),
+    "metatrader-4": MetaTrader4Provider(),
     "ctrader": _planned(
         id="ctrader",
         name="cTrader",
@@ -663,8 +946,111 @@ def get_provider(provider_id: str) -> MarketDataProvider:
         raise KeyError(f"Unknown provider: {provider_id}") from error
 
 
+def market_default(provider_id: str) -> dict[str, str] | None:
+    """Return the registered live market default, if this provider has one."""
+    selection = DEFAULT_MARKET_SELECTION.get(provider_id)
+    if not selection:
+        return None
+    return dict(selection)
+
+
+def resolve_market_symbol(provider_id: str, symbol: str) -> dict[str, str] | None:
+    """Resolve a display symbol or native provider code from the registry.
+
+    Returns ``{"symbol": display, "native_symbol": provider_code}`` only when the
+    caller selected an implemented provider and a curated/discovered symbol.
+    Unknown symbols are never silently mapped to another instrument.
+    """
+    try:
+        provider = get_provider(provider_id)
+    except KeyError:
+        return None
+    dynamic_resolver = getattr(provider, "resolve_symbol", None)
+    if callable(dynamic_resolver):
+        return dynamic_resolver(symbol)
+    descriptor = provider.descriptor
+    if not descriptor.implemented or not descriptor.supported_symbols:
+        return None
+    raw = str(symbol or "").strip().upper()
+    if not raw:
+        return None
+    supported = descriptor.supported_symbols
+    if raw in supported:
+        return {"symbol": raw, "native_symbol": supported[raw]}
+    native_matches = [
+        display for display, native in supported.items() if str(native).upper() == raw
+    ]
+    if len(native_matches) == 1:
+        display = native_matches[0]
+        return {"symbol": display, "native_symbol": supported[display]}
+    return None
+
+
+ASSET_CLASS_ORDER = (
+    "Forex",
+    "Synthetic indices",
+    "Crypto",
+    "Stocks",
+    "Indices",
+    "Commodities",
+)
+
+
+def list_market_catalog() -> list[dict[str, Any]]:
+    """Return the unified, provider-owned market universe for the explorer.
+
+    This is derived only from registered descriptors. It never invents an
+    instrument, native code, capability, or asset class.
+    """
+    catalog: list[dict[str, Any]] = []
+    for provider in PROVIDERS.values():
+        refresh = getattr(provider, "refresh", None)
+        if callable(refresh):
+            refresh()
+        descriptor = provider.descriptor
+        if not descriptor.implemented or not descriptor.supported_symbols:
+            continue
+        for symbol, native_symbol in descriptor.supported_symbols.items():
+            asset_class = descriptor.asset_classes.get(symbol, "Other")
+            catalog.append(
+                {
+                    "provider_id": descriptor.id,
+                    "provider": descriptor.name,
+                    "symbol": symbol,
+                    "native_symbol": native_symbol,
+                    "asset_class": asset_class,
+                    "role": descriptor.role,
+                    "connection_type": descriptor.connection_type,
+                    "historical_candles": bool(
+                        descriptor.capabilities.get("historical_candles", False)
+                    ),
+                    "live_ticks": bool(descriptor.capabilities.get("live_ticks", False)),
+                    "live_intervals": list(descriptor.live_intervals),
+                    "timeframes": list(descriptor.timeframes),
+                    "default_interval": descriptor.default_interval,
+                    "is_default": symbol == descriptor.default_symbol,
+                    "note": descriptor.note,
+                }
+            )
+    order = {name: index for index, name in enumerate(ASSET_CLASS_ORDER)}
+    return sorted(
+        catalog,
+        key=lambda item: (
+            order.get(item["asset_class"], len(order)),
+            item["provider_id"],
+            item["symbol"],
+        ),
+    )
+
+
 def list_descriptors() -> list[dict[str, Any]]:
-    return [provider.descriptor.as_dict() for provider in PROVIDERS.values()]
+    result: list[dict[str, Any]] = []
+    for provider in PROVIDERS.values():
+        refresh = getattr(provider, "refresh", None)
+        if callable(refresh):
+            refresh()
+        result.append(provider.descriptor.as_dict())
+    return result
 
 
 def get_status(provider_id: str) -> dict[str, Any]:

@@ -4,18 +4,79 @@ Run from the backend directory:
     python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 """
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
+from app.services.auth_storage import (
+    configured_cors_origins,
+    get_auth_store,
+    validate_auth_configuration,
+)
+
+# Validate production storage and network policy before API imports construct
+# their process-wide SQLite-backed compatibility services.
+validate_auth_configuration()
+
 from app.api import analysis as analysis_api
+from app.api import auth as auth_api
 from app.api import bot as bot_api
 from app.api import chat as chat_api
+from app.api import comparison as comparison_api
+from app.api import demo as demo_api
 from app.api import health as health_api
 from app.api import integrations as integrations_api
 from app.api import live as live_api
 from app.api import market as market_api
 from app.api import paper as paper_api
+from app.services.bot_trading import bot as legacy_bot
+from app.services.database import using_postgres
+from app.services.demo_simulation import demo_simulation as legacy_demo_simulation
+from app.services.user_services import (
+    initialize_user_data_root,
+    shutdown_user_services,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Validate storage, then stop local workers cleanly when the app exits."""
+    validate_auth_configuration()
+    initialize_user_data_root()
+    get_auth_store().initialize()
+    try:
+        yield
+    finally:
+        failures: list[tuple[str, Exception]] = []
+        shutdown_steps: list[tuple[str, object]] = [
+            ("per-user workers", shutdown_user_services),
+        ]
+        # The legacy singletons are SQLite-backed compatibility objects. When
+        # PostgreSQL is active they were never used to serve requests, so shut
+        # them down only in the SQLite default to avoid touching unrelated DBs.
+        if not using_postgres():
+            shutdown_steps.extend(
+                [
+                    (
+                        "legacy paper bot",
+                        lambda: legacy_bot.shutdown()
+                        if legacy_bot.status().status not in {"Stopped", "Idle"}
+                        else None,
+                    ),
+                    ("legacy demo simulation", legacy_demo_simulation.shutdown),
+                ]
+            )
+        for name, shutdown in shutdown_steps:
+            try:
+                shutdown()
+            except Exception as error:
+                failures.append((name, error))
+        if failures:
+            details = "; ".join(f"{name}: {error}" for name, error in failures)
+            raise RuntimeError(f"Application shutdown was incomplete: {details}") from failures[0][1]
+
 
 app = FastAPI(
     title="Python Chart Analysis Bot API",
@@ -25,28 +86,33 @@ app = FastAPI(
         "paper trading with a deterministic automated simulation. Indicators describe "
         "historical data and never guarantee future results."
     ),
+    lifespan=lifespan,
 )
 
-# The local frontend is a separate origin during development.
+# Local development origins remain the default. A deployment may add explicit
+# frontend origins through CORS_ORIGINS instead of broad wildcard access.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
-    ],
-    allow_credentials=False,
+    allow_origins=configured_cors_origins(),
+    # Cookies are required for browser sessions. Origins stay explicit, so this
+    # never becomes a wildcard-with-credentials configuration.
+    allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["Retry-After", "Idempotency-Key"],
 )
 
 app.include_router(health_api.router)
+app.include_router(auth_api.router)
 app.include_router(integrations_api.router)
 app.include_router(live_api.router)
 app.include_router(market_api.router)
+app.include_router(comparison_api.router)
 app.include_router(analysis_api.router)
 app.include_router(chat_api.router)
 app.include_router(paper_api.router)
 app.include_router(bot_api.router)
+app.include_router(demo_api.router)
 
 
 @app.get("/", tags=["meta"])

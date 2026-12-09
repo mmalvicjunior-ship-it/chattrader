@@ -2,7 +2,13 @@
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.data import MarketDataError, get_ohlcv, latest_candle_is_complete, validate_interval
+from app.data import (
+    MarketDataError,
+    get_ohlcv,
+    latest_candle_is_complete,
+    latest_candle_is_stale,
+    validate_interval,
+)
 from app.models.schemas import AnalysisResponse
 from app.services.analysis_service import build_analysis
 
@@ -24,6 +30,7 @@ def analysis(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     result = build_analysis(data.frame, interval=validated_interval)
+    data_stale = latest_candle_is_stale(data.frame, validated_interval)
     return AnalysisResponse(
         symbol=data.symbol or symbol.strip().upper(),
         interval=validated_interval,
@@ -37,6 +44,7 @@ def analysis(
             if data.completeness_known
             else None
         ),
+        data_stale=data_stale,
         fetched_at=data.fetched_at_iso,
         freshness_seconds=data.freshness_seconds,
         data_mode=data.data_mode,

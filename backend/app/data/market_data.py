@@ -24,28 +24,49 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
 
-from . import deriv_client, kraken_client
+from . import deriv_client, kraken_client, mt4_client, mt5_client
 
 VALID_INTERVALS = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk", "1mo")
 VALID_RANGES = ("1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y")
 
+# Provider display labels and provider request IDs are different namespaces. The
+# labels are returned in MarketData for the UI; the IDs are what get_ohlcv()
+# accepts. Never pass a label into a provider-id parameter.
+DERIV_PROVIDER_ID = "deriv"
+KRAKEN_PROVIDER_ID = "kraken"
+YAHOO_PROVIDER_ID = "yahoo-finance"
+MT5_PROVIDER_ID = "metatrader-5"
+MT4_PROVIDER_ID = "metatrader-4"
+TERMINAL_PROVIDER_IDS = (MT5_PROVIDER_ID, MT4_PROVIDER_ID)
+
 DERIV_PROVIDER = "Deriv public market data"
 KRAKEN_PROVIDER = "Kraken public market data"
 YAHOO_PROVIDER = "Yahoo Finance"
+MT5_PROVIDER = mt5_client.PROVIDER_NAME
+MT4_PROVIDER = mt4_client.PROVIDER_NAME
 DEMO_PROVIDER = "Demo data"
 
-PROVIDER_IDS = ("deriv", "kraken")
+PROVIDER_IDS = (
+    DERIV_PROVIDER_ID,
+    KRAKEN_PROVIDER_ID,
+    YAHOO_PROVIDER_ID,
+    MT5_PROVIDER_ID,
+    MT4_PROVIDER_ID,
+)
 
 PROVIDER_CONNECTION_TYPES = {
     DERIV_PROVIDER: "public_websocket",
     KRAKEN_PROVIDER: "public_https",
     YAHOO_PROVIDER: "public_https",
+    MT5_PROVIDER: "local_terminal_api",
+    MT4_PROVIDER: "local_terminal_bridge",
     DEMO_PROVIDER: "local_simulation",
 }
 
@@ -94,6 +115,50 @@ FOREX_SYMBOLS: dict[str, str] = {
 }
 _FOREX_CURRENCIES = frozenset({"EUR", "USD", "GBP", "JPY", "AUD", "CHF", "CAD", "NZD"})
 
+# Curated, validated public chart instruments. These are real symbols from the
+# existing unauthenticated Yahoo chart endpoint; the map is the single backend
+# source for their asset classes and provider-native codes. The endpoint is
+# delayed and has no live tick stream, so it is never presented as such.
+PUBLIC_CHART_SYMBOLS: dict[str, dict[str, str]] = {
+    "AAPL": {"native_symbol": "AAPL", "asset_class": "Stocks"},
+    "MSFT": {"native_symbol": "MSFT", "asset_class": "Stocks"},
+    "NVDA": {"native_symbol": "NVDA", "asset_class": "Stocks"},
+    "TSLA": {"native_symbol": "TSLA", "asset_class": "Stocks"},
+    "GOOGL": {"native_symbol": "GOOGL", "asset_class": "Stocks"},
+    "AMZN": {"native_symbol": "AMZN", "asset_class": "Stocks"},
+    "EURUSD": {"native_symbol": "EURUSD=X", "asset_class": "Forex"},
+    "GBPUSD": {"native_symbol": "GBPUSD=X", "asset_class": "Forex"},
+    "USDJPY": {"native_symbol": "USDJPY=X", "asset_class": "Forex"},
+    "SPX": {"native_symbol": "^GSPC", "asset_class": "Indices"},
+    "DJI": {"native_symbol": "^DJI", "asset_class": "Indices"},
+    "NDX": {"native_symbol": "^IXIC", "asset_class": "Indices"},
+    "XAUUSD": {"native_symbol": "GC=F", "asset_class": "Commodities"},
+    "WTI": {"native_symbol": "CL=F", "asset_class": "Commodities"},
+    "BTCUSD": {"native_symbol": "BTC-USD", "asset_class": "Crypto"},
+    "ETHUSD": {"native_symbol": "ETH-USD", "asset_class": "Crypto"},
+}
+
+DERIV_ASSET_CLASSES: dict[str, str] = {
+    "R25": "Synthetic indices",
+    "R50": "Synthetic indices",
+    "R75": "Synthetic indices",
+    "R100": "Synthetic indices",
+    "BOOM500": "Synthetic indices",
+    "CRASH500": "Synthetic indices",
+    "XAUUSD": "Commodities",
+    "BTCUSD": "Crypto",
+    "ETHUSD": "Crypto",
+    "DJI": "Indices",
+}
+
+KRAKEN_ASSET_CLASSES: dict[str, str] = {
+    symbol: "Crypto" for symbol in KRAKEN_SYMBOLS
+}
+
+PUBLIC_CHART_ASSET_CLASSES: dict[str, str] = {
+    symbol: details["asset_class"] for symbol, details in PUBLIC_CHART_SYMBOLS.items()
+}
+
 # The provider does not expose a candle-completion flag. Bot-eligible candles use
 # a conservative nominal-duration check with this small tolerance so harmless
 # clock differences do not reject otherwise valid completed bars.
@@ -109,14 +174,36 @@ _CANDLE_DURATIONS = {
     "1wk": timedelta(days=7),
     "1mo": timedelta(days=31),
 }
+MAX_CANDLE_AGE = {
+    "1m": timedelta(minutes=10),
+    "5m": timedelta(minutes=30),
+    "15m": timedelta(hours=1),
+    "30m": timedelta(hours=2),
+    "1h": timedelta(hours=4),
+    "4h": timedelta(hours=16),
+    "1d": timedelta(days=3),
+    "1wk": timedelta(days=10),
+    "1mo": timedelta(days=45),
+}
 
 # Short-lived in-process cache shared by the market and analysis endpoints.
 # Entries expire quickly so the UI stays consistent without retaining stale data.
 MARKET_DATA_CACHE_SECONDS = 10.0
+# Shared provider attempt budget. It is the deadline a live provider attempt (and
+# any fallback inside the same load) resolves against, and it must stay below the
+# frontend's own abort deadline (API_TIMEOUT_MS = 8s) so backend fallbacks resolve
+# inside the request the browser is still willing to serve. The value is deliberately
+# above the shortest plausible public-provider latency so genuine live fetches are
+# not spuriously truncated into labelled demo fallbacks.
+MARKET_DATA_REQUEST_BUDGET_SECONDS = 7.5
 _market_cache: dict[tuple[str, str, str, str], tuple[float, "MarketData"]] = {}
 _cache_inflight: dict[tuple[str, str, str, str], threading.Event] = {}
 _cache_lock = threading.Lock()
 _now = time.monotonic
+_provider_request_deadline: ContextVar[float | None] = ContextVar(
+    "market_data_provider_request_deadline",
+    default=None,
+)
 
 _DEMO_FREQUENCY = {
     "1m": "min",
@@ -129,7 +216,7 @@ _DEMO_FREQUENCY = {
     "1mo": "MS",
 }
 
-_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,19}$")
+_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9#][A-Z0-9._#+\-]{0,63}$")
 
 
 class MarketDataError(ValueError):
@@ -139,6 +226,56 @@ class MarketDataError(ValueError):
 def _utc_timestamp() -> datetime:
     """Return an aware UTC timestamp for provenance fields."""
     return datetime.now(timezone.utc)
+
+
+class LatestClose(tuple[float, str]):
+    """Two-item ``(price, source)`` tuple with optional valuation provenance.
+
+    Subclassing tuple keeps every existing caller that unpacks or indexes the
+    result working, while price-marking callers can read timestamp metadata when
+    the data layer supplies it.
+    """
+
+    __slots__ = (
+        "provider",
+        "symbol",
+        "provider_symbol",
+        "fetched_at_iso",
+        "freshness_seconds",
+        "price_timestamp_iso",
+        "price_age_seconds",
+    )
+
+    def __new__(
+        cls,
+        price: float,
+        source: str,
+        *,
+        provider: str | None = None,
+        symbol: str = "",
+        provider_symbol: str = "",
+        fetched_at_iso: str | None = None,
+        freshness_seconds: float | None = None,
+        price_timestamp_iso: str | None = None,
+        price_age_seconds: float | None = None,
+    ) -> "LatestClose":
+        instance = super().__new__(cls, (float(price), str(source)))
+        instance.provider = provider
+        instance.symbol = symbol
+        instance.provider_symbol = provider_symbol
+        instance.fetched_at_iso = fetched_at_iso
+        instance.freshness_seconds = freshness_seconds
+        instance.price_timestamp_iso = price_timestamp_iso
+        instance.price_age_seconds = price_age_seconds
+        return instance
+
+    @property
+    def price(self) -> float:
+        return self[0]
+
+    @property
+    def source(self) -> str:
+        return self[1]
 
 
 @dataclass(frozen=True)
@@ -163,6 +300,32 @@ class MarketData:
         return float(self.frame["close"].iloc[-1])
 
     @property
+    def latest_candle_timestamp(self) -> datetime | None:
+        if self.frame.empty:
+            return None
+        try:
+            value = pd.Timestamp(self.frame.index[-1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if pd.isna(value):
+            return None
+        if value.tzinfo is None:
+            value = value.tz_localize(timezone.utc)
+        else:
+            value = value.tz_convert(timezone.utc)
+        return value.to_pydatetime()
+
+    @property
+    def latest_candle_at_iso(self) -> str | None:
+        value = self.latest_candle_timestamp
+        return value.isoformat().replace("+00:00", "Z") if value else None
+
+    @property
+    def latest_candle_age_seconds(self) -> float | None:
+        value = self.latest_candle_timestamp
+        return max(0.0, (_utc_timestamp() - value).total_seconds()) if value else None
+
+    @property
     def fetched_at_iso(self) -> str | None:
         if self.fetched_at is None:
             return None
@@ -173,12 +336,7 @@ class MarketData:
 
     @property
     def freshness_seconds(self) -> float | None:
-        if self.fetched_at is None:
-            return None
-        value = self.fetched_at
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return max(0.0, (_utc_timestamp() - value).total_seconds())
+        return self.latest_candle_age_seconds
 
 
 def sanitize_provider_error(error: BaseException) -> str:
@@ -222,8 +380,9 @@ def normalize_symbol(symbol: str) -> str:
     cleaned = (symbol or "").strip().upper()
     if not _SYMBOL_PATTERN.fullmatch(cleaned):
         raise MarketDataError(
-            "Symbol must be 1-20 letters/digits with optional '.' or '-' (e.g. AAPL, EURUSD). "
-            "Provider suffixes such as '=X' are not accepted."
+            "Symbol must be 1-64 letters/digits with optional '.', '-', '_', '#' "
+            "or '+' (e.g. AAPL, EURUSD, EURUSD.a). Provider suffixes such as "
+            "'=X' are not accepted."
         )
     if _is_unsupported_forex_symbol(cleaned):
         raise MarketDataError(
@@ -234,10 +393,28 @@ def normalize_symbol(symbol: str) -> str:
     return cleaned
 
 
-def resolve_provider_symbol(symbol: str) -> tuple[str, str]:
-    """Return ``(display_symbol, provider_symbol)`` for an application symbol."""
+def resolve_provider_symbol(
+    symbol: str, provider: str | None = None
+) -> tuple[str, str]:
+    """Return ``(display_symbol, provider_symbol)`` for an application symbol.
+
+    Local MetaTrader providers use broker-native symbol names, so they keep the
+    caller's symbol instead of applying the public-provider mappings.
+    """
+    normalized_provider = (provider or "").strip().lower()
+    if normalized_provider in TERMINAL_PROVIDER_IDS:
+        if normalized_provider == MT5_PROVIDER_ID:
+            display = mt5_client.normalize_symbol(symbol)
+        else:
+            display = mt4_client.normalize_symbol(symbol)
+        return display, display
     display = normalize_symbol(symbol)
-    return display, FOREX_SYMBOLS.get(display, display)
+    if display in FOREX_SYMBOLS:
+        return display, FOREX_SYMBOLS[display]
+    curated = PUBLIC_CHART_SYMBOLS.get(display)
+    if curated:
+        return display, curated["native_symbol"]
+    return display, display
 
 
 def validate_interval(interval: str) -> str:
@@ -259,16 +436,25 @@ def normalize_provider(provider: str | None) -> str:
     value = (provider or "").strip().lower()
     if value in {"", "deriv"}:
         return "deriv"
-    if value == "kraken":
-        return "kraken"
+    if value in {"kraken", "yahoo-finance", MT5_PROVIDER_ID, MT4_PROVIDER_ID}:
+        return value
     raise MarketDataError(f"Provider must be one of: {', '.join(PROVIDER_IDS)}.")
 
 
-def _timeout() -> float:
+def _configured_timeout() -> float:
     try:
         return max(1.0, float(os.getenv("MARKET_DATA_TIMEOUT_SECONDS", "10")))
     except ValueError:
         return 10.0
+
+
+def _timeout() -> float:
+    """Keep fallback provider attempts inside the original request budget."""
+    configured = _configured_timeout()
+    deadline = _provider_request_deadline.get()
+    if deadline is None:
+        return configured
+    return max(0.05, min(configured, deadline - time.monotonic()))
 
 
 def _fetch_yahoo(symbol: str, interval: str, range_: str) -> pd.DataFrame:
@@ -397,6 +583,37 @@ def latest_candle_is_complete(
     if reference.tzinfo is None:
         reference = reference.replace(tzinfo=timezone.utc)
     return reference >= latest.to_pydatetime() + duration + tolerance
+
+
+def latest_candle_is_stale(
+    frame: pd.DataFrame,
+    interval: str,
+    *,
+    now: datetime | None = None,
+    skew: timedelta = CANDLE_COMPLETION_TOLERANCE,
+) -> bool:
+    """Reject missing, future-dated, or over-age observations for this interval."""
+    if frame is None or getattr(frame, "empty", True):
+        return True
+    max_age = MAX_CANDLE_AGE.get(interval)
+    if max_age is None:
+        return True
+    try:
+        latest = pd.Timestamp(frame.index[-1])
+    except (TypeError, ValueError, IndexError):
+        return True
+    if pd.isna(latest):
+        return True
+    if latest.tzinfo is None:
+        latest = latest.tz_localize(timezone.utc)
+    else:
+        latest = latest.tz_convert(timezone.utc)
+
+    reference = now or datetime.now(timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    age = reference - latest.to_pydatetime()
+    return age < -skew or age > max_age
 
 
 def completed_candle_frame(
@@ -693,7 +910,12 @@ def _load_deriv_chain(
     fallback_symbol = DERIV_YAHOO_FALLBACK.get(display_symbol)
 
     try:
-        result = deriv_client.request_candles(deriv_symbol, fetch_interval, range_)
+        result = deriv_client.request_candles(
+            deriv_symbol,
+            fetch_interval,
+            range_,
+            timeout=_timeout(),
+        )
         if aggregate:
             frame = _aggregate_deriv_daily(result.frame, interval)
             note = (
@@ -759,7 +981,12 @@ def _load_kraken_chain(
         )
 
     try:
-        result = kraken_client.request_candles(display_symbol, interval, range_)
+        result = kraken_client.request_candles(
+            display_symbol,
+            interval,
+            range_,
+            timeout=_timeout(),
+        )
     except Exception as error:  # noqa: BLE001 - explicit Kraken never silently substitutes
         reason = kraken_client.safe_error(error)
         kraken_client.record_error(error)
@@ -785,6 +1012,64 @@ def _load_kraken_chain(
     )
 
 
+def _load_mt5_chain(
+    display_symbol: str,
+    interval: str,
+    range_: str,
+) -> _ProviderFrame:
+    """Read native rates from the local MT5 terminal; never substitute a source."""
+    try:
+        result = mt5_client.request_candles(
+            display_symbol,
+            interval,
+            range_,
+            timeout=_timeout(),
+        )
+    except Exception as error:  # noqa: BLE001 - explicit provider never falls back
+        reason = mt5_client.safe_error(error)
+        mt5_client.record_error(error)
+        raise MarketDataError(
+            f"MetaTrader 5 market data unavailable: {reason}"
+        ) from error
+    return _ProviderFrame(
+        frame=result.frame,
+        provider=MT5_PROVIDER,
+        status="ok",
+        error=None,
+        note=result.note,
+        completeness_known=True,
+    )
+
+
+def _load_mt4_chain(
+    display_symbol: str,
+    interval: str,
+    range_: str,
+) -> _ProviderFrame:
+    """Read MT4 rates through the local read-only EA bridge."""
+    try:
+        result = mt4_client.request_candles(
+            display_symbol,
+            interval,
+            range_,
+            timeout=_timeout(),
+        )
+    except Exception as error:  # noqa: BLE001 - explicit provider never falls back
+        reason = mt4_client.safe_error(error)
+        mt4_client.record_error(error)
+        raise MarketDataError(
+            f"MetaTrader 4 market data unavailable: {reason}"
+        ) from error
+    return _ProviderFrame(
+        frame=result.frame,
+        provider=MT4_PROVIDER,
+        status="ok",
+        error=None,
+        note=result.note,
+        completeness_known=True,
+    )
+
+
 def _load_market_data(
     display_symbol: str,
     provider_symbol: str,
@@ -799,6 +1084,30 @@ def _load_market_data(
         return _market_data_from_result(
             display_symbol, KRAKEN_SYMBOLS[display_symbol], result
         )
+
+    if provider_id == MT5_PROVIDER_ID:
+        result = _load_mt5_chain(display_symbol, interval, range_)
+        return _market_data_from_result(display_symbol, provider_symbol, result)
+
+    if provider_id == MT4_PROVIDER_ID:
+        result = _load_mt4_chain(display_symbol, interval, range_)
+        return _market_data_from_result(display_symbol, provider_symbol, result)
+
+    if provider_id == "yahoo-finance":
+        if display_symbol not in PUBLIC_CHART_SYMBOLS:
+            raise MarketDataError(
+                "Public chart data supports only curated symbols: "
+                + ", ".join(PUBLIC_CHART_SYMBOLS)
+                + "."
+            )
+        result = _load_yahoo_chain(
+            display_symbol,
+            provider_symbol,
+            interval,
+            range_,
+            allow_demo=allow_demo,
+        )
+        return _market_data_from_result(display_symbol, provider_symbol, result)
 
     deriv_symbol = DERIV_SYMBOLS.get(display_symbol)
     if deriv_symbol:
@@ -881,7 +1190,9 @@ def get_ohlcv(
     never substituted silently for another provider.
     """
     normalized_provider = normalize_provider(provider)
-    display_symbol, provider_symbol = resolve_provider_symbol(symbol)
+    display_symbol, provider_symbol = resolve_provider_symbol(
+        symbol, normalized_provider
+    )
     validated_interval = validate_interval(interval)
     validated_range = validate_range(range_)
     # Deriv and Kraken issue native 4h candles. Yahoo does not, so existing
@@ -923,14 +1234,24 @@ def get_ohlcv(
             continue
 
         try:
-            data = _load_market_data(
-                display_symbol,
-                provider_symbol,
-                validated_interval,
-                validated_range,
-                allow_demo=allow_demo,
-                provider_id=normalized_provider,
+            request_budget = min(
+                _configured_timeout(),
+                MARKET_DATA_REQUEST_BUDGET_SECONDS,
             )
+            deadline_token = _provider_request_deadline.set(
+                time.monotonic() + request_budget
+            )
+            try:
+                data = _load_market_data(
+                    display_symbol,
+                    provider_symbol,
+                    validated_interval,
+                    validated_range,
+                    allow_demo=allow_demo,
+                    provider_id=normalized_provider,
+                )
+            finally:
+                _provider_request_deadline.reset(deadline_token)
             with _cache_lock:
                 _market_cache[key] = (_now(), data)
         finally:
@@ -941,7 +1262,87 @@ def get_ohlcv(
         return _isolated_copy(data)
 
 
-def get_latest_close(symbol: str = "AAPL", *, allow_demo: bool = True) -> tuple[float, str]:
-    """Convenience helper for simulated trade pricing."""
+def get_latest_close(symbol: str = "AAPL", *, allow_demo: bool = True) -> LatestClose:
+    """Convenience helper for simulated trade pricing.
+
+    The returned value remains a two-item ``(price, source)`` tuple for backward
+    compatibility. It also carries fetch provenance for valuation freshness checks.
+    """
     data = get_ohlcv(symbol, "1d", "5d", allow_demo=allow_demo)
-    return data.latest_close, data.source
+    return LatestClose(
+        data.latest_close,
+        data.source,
+        provider=data.provider,
+        symbol=data.symbol,
+        provider_symbol=data.provider_symbol,
+        fetched_at_iso=data.fetched_at_iso,
+        freshness_seconds=data.freshness_seconds,
+        price_timestamp_iso=data.latest_candle_at_iso,
+        price_age_seconds=data.latest_candle_age_seconds,
+    )
+
+
+def _terminal_mark(symbol: str, provider_id: str) -> LatestClose:
+    """Build a price mark from a read-only local terminal snapshot."""
+    if provider_id == MT5_PROVIDER_ID:
+        tick = mt5_client.latest_tick(symbol)
+        provider_name = MT5_PROVIDER
+    else:
+        tick = mt4_client.latest_tick(symbol)
+        provider_name = MT4_PROVIDER
+    now = _utc_timestamp()
+    return LatestClose(
+        tick.price,
+        "live",
+        provider=provider_name,
+        symbol=symbol,
+        provider_symbol=symbol,
+        fetched_at_iso=now.isoformat().replace("+00:00", "Z"),
+        freshness_seconds=0.0,
+        price_timestamp_iso=now.isoformat().replace("+00:00", "Z"),
+        price_age_seconds=0.0,
+    )
+
+
+def get_latest_market_mark(
+    symbol: str, *, provider: str | None = None
+) -> LatestClose:
+    """Fetch a recent public/terminal mark for read-only position valuation."""
+    normalized_symbol = normalize_symbol(symbol)
+    if provider:
+        provider_id = normalize_provider(provider)
+        if provider_id in TERMINAL_PROVIDER_IDS:
+            return _terminal_mark(normalized_symbol, provider_id)
+    else:
+        # Local MetaTrader paper positions are stored by symbol only. Prefer a
+        # terminal that can actually serve the symbol before trying public feeds.
+        if mt5_client.symbol_known(normalized_symbol):
+            return _terminal_mark(normalized_symbol, MT5_PROVIDER_ID)
+        if mt4_client.symbol_known(normalized_symbol):
+            return _terminal_mark(normalized_symbol, MT4_PROVIDER_ID)
+
+    preferred_provider = (
+        KRAKEN_PROVIDER_ID
+        if normalized_symbol in KRAKEN_SYMBOLS
+        else DERIV_PROVIDER_ID
+    )
+    data = get_ohlcv(
+        normalized_symbol,
+        "1m",
+        "1d",
+        allow_demo=False,
+        provider=preferred_provider,
+    )
+    if data.source != "live" or data.frame.empty:
+        raise MarketDataError("No current public market price is available.")
+    return LatestClose(
+        data.latest_close,
+        data.source,
+        provider=data.provider,
+        symbol=data.symbol,
+        provider_symbol=data.provider_symbol,
+        fetched_at_iso=data.fetched_at_iso,
+        freshness_seconds=data.freshness_seconds,
+        price_timestamp_iso=data.latest_candle_at_iso,
+        price_age_seconds=data.latest_candle_age_seconds,
+    )

@@ -47,13 +47,17 @@ from app.data import (
     completed_candle_frame,
     get_ohlcv,
     latest_candle_is_complete,
+    latest_candle_is_stale,
+    normalize_provider,
     normalize_symbol,
     validate_interval,
     validate_range,
 )
+from app.integrations.provider_registry import get_provider, resolve_market_symbol
 from app.models.schemas import (
     BotActivity,
     BotHistoryResponse,
+    BotSignalRecord,
     BotSessionRecord,
     BotSettings,
     BotStatus,
@@ -63,6 +67,7 @@ from app.models.schemas import (
     PaperAccountResponse,
 )
 from app.services.analysis_service import build_analysis
+from app.services.database import PostgresError
 from app.services.evidence_service import build_evidence_items
 from app.services.paper_storage import utc_now
 from app.services.paper_trading import (
@@ -87,6 +92,7 @@ MAX_SESSION_RECORDS = 20
 MAX_CONSECUTIVE_DATA_FAILURES = 2
 MIN_SIGNAL_SCORE = 7
 TOTAL_SIGNAL_CHECKS = 9
+BOT_SHUTDOWN_JOIN_SECONDS = 20.0
 
 # Timestamps from a public provider can differ slightly from the local clock.
 # A candle newer than this tolerance is rejected as future-dated instead of
@@ -95,6 +101,16 @@ TOTAL_SIGNAL_CHECKS = 9
 BOT_CLOCK_SKEW_TOLERANCE = CANDLE_COMPLETION_TOLERANCE
 
 ACTIVE_STATUSES = frozenset({"Starting", "Running", "Paused"})
+STOPPABLE_STATUSES = frozenset(
+    {
+        "Starting",
+        "Running",
+        "Paused",
+        "Risk Limit Reached",
+        "Stopping",
+        "Error",
+    }
+)
 
 BOT_DISCLAIMER = (
     "Educational simulation only. This deterministic strategy is not profitable-by-design, "
@@ -111,18 +127,6 @@ BOT_RISK_NOTES = [
     "The loss limit uses only bot-attributable P/L; manual paper trades are reported separately.",
     "Lifecycle locks are process-local. Run one backend worker to avoid duplicate bots sharing an account.",
 ]
-
-_MAX_CANDLE_AGE = {
-    "1m": timedelta(minutes=10),
-    "5m": timedelta(minutes=30),
-    "15m": timedelta(hours=1),
-    "30m": timedelta(hours=2),
-    "1h": timedelta(hours=4),
-    "4h": timedelta(hours=16),
-    "1d": timedelta(days=3),
-    "1wk": timedelta(days=10),
-    "1mo": timedelta(days=45),
-}
 
 _FRESHNESS_NOTE = (
     "No trade is placed when candles are missing, stale, invalid, or when the indicator "
@@ -143,11 +147,27 @@ class SignalDecision:
     action: str  # "buy" or "hold"
     score: int
     checks: list[str]
-    blockers: list[str]
+    hard_blockers: list[str]
+    informational_signals: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    available_checks: int = TOTAL_SIGNAL_CHECKS
+    required_score: int = MIN_SIGNAL_SCORE
+    volume_status: str = "unknown"
+    decision_reason: str = ""
+
+    @property
+    def blockers(self) -> list[str]:
+        """Backward-compatible alias for the safety vetoes."""
+        return self.hard_blockers
 
     @property
     def reasons(self) -> list[str]:
-        return [*self.blockers, *self.checks]
+        return [
+            *self.hard_blockers,
+            *self.informational_signals,
+            *self.checks,
+            *self.notes,
+        ]
 
 
 @dataclass
@@ -168,10 +188,12 @@ class _Session:
     starting_realized: float
     max_session_loss: float
     stop_policy: str
+    provider: str = "deriv"
     status: str = "Starting"
     source: str = "none"
     stopped_at: str | None = None
     stop_reason: str | None = None
+    error: str | None = None
     current_cash: float | None = None
     current_equity: float | None = None
     realized_pnl: float | None = None
@@ -180,6 +202,16 @@ class _Session:
     last_price: float | None = None
     last_price_source: str = "none"
     last_candle_time: str | None = None
+    last_evaluated_at: str | None = None
+    last_signal: BotSignalRecord | None = None
+    recent_signals: list[BotSignalRecord] = field(default_factory=list)
+    # Separate read-only live mark for unrealized P/L and risk display. Entry and
+    # exit decisions continue to use completed candles only.
+    last_mark_price: float | None = None
+    last_mark_source: str = "none"
+    last_mark_at: str | None = None
+    last_mark_candle_time: str | None = None
+    last_mark_error: str | None = None
     provider_status: str = "none"
     provider_error: str | None = None
     last_source_change: str | None = None
@@ -187,6 +219,10 @@ class _Session:
     processed_candle: str | None = None
     duplicate_notified: bool = False
     failure_streak: int = 0
+    # A provider outage pauses entries but keeps the worker retrying. When a
+    # genuinely fresh, validated frame arrives the same session resumes Running
+    # without requiring a manual stop/start.
+    data_paused: bool = False
     high_trade_id: int | None = None
     last_entry_clock: float | None = None
     last_entry_time: str | None = None
@@ -352,8 +388,7 @@ def validate_market_frame(
             "The latest candle is future-dated beyond the allowed clock-skew tolerance; "
             "no simulated order was submitted."
         )
-    max_age = _MAX_CANDLE_AGE.get(interval, timedelta(days=3))
-    if age > max_age:
+    if latest_candle_is_stale(frame, interval, now=reference, skew=skew):
         raise BotValidationError("The latest candle appears stale; no simulated order was submitted.")
 
 
@@ -362,54 +397,88 @@ def evaluate_signal(
     evidence: list[Any],
     latest_close: float,
 ) -> SignalDecision:
-    """Apply the documented, deterministic entry rules to one analysis result."""
+    """Apply the documented, deterministic entry rules to one analysis result.
+
+    Safety vetoes (hard blockers) force HOLD even when the numeric score is
+    high. Every other failed check is an informational score deduction; it is
+    reported transparently but does not pretend to be a safety stop.
+    """
     checks: list[str] = []
-    blockers: list[str] = []
+    hard_blockers: list[str] = []
+    informational: list[str] = []
+    notes: list[str] = []
 
     trend = str(_field(analysis.get("trend"), "direction", "sideways"))
     if trend == "uptrend":
         checks.append("Trend classification is an uptrend in past data.")
     else:
-        blockers.append(f"Trend is {trend}, not an uptrend.")
+        hard_blockers.append(f"Trend is {trend}, not an uptrend.")
 
     ma_series = analysis.get("moving_averages") or {}
     ma_names = list(ma_series)[:2]
     short_ma = _last_value(ma_series[ma_names[0]]) if len(ma_names) == 2 else None
     long_ma = _last_value(ma_series[ma_names[1]]) if len(ma_names) == 2 else None
     if short_ma is None or long_ma is None:
-        blockers.append("Moving-average readings are unavailable.")
+        hard_blockers.append("Moving-average readings are unavailable.")
     else:
         if latest_close > short_ma:
             checks.append("Latest close is above the short moving average.")
         else:
-            blockers.append("Latest close is not above the short moving average.")
+            informational.append(
+                "Latest close is not above the short moving average."
+            )
         if short_ma > long_ma:
             checks.append("Short moving average is above the long moving average.")
         else:
-            blockers.append("Short moving average is not above the long moving average.")
+            informational.append(
+                "Short moving average is not above the long moving average."
+            )
 
     rsi_value = _last_value(analysis.get("rsi"))
     if rsi_value is None:
-        blockers.append("RSI is unavailable.")
+        hard_blockers.append("RSI is unavailable.")
     elif 45.0 <= rsi_value <= 65.0:
         checks.append(f"RSI is {rsi_value:.1f}, inside the 45-65 range.")
     else:
-        blockers.append(f"RSI is {rsi_value:.1f}, outside the 45-65 range.")
+        informational.append(f"RSI is {rsi_value:.1f}, outside the 45-65 range.")
 
     histogram = _last_value((analysis.get("macd") or {}).get("histogram"))
     if histogram is None:
-        blockers.append("MACD histogram is unavailable.")
+        hard_blockers.append("MACD histogram is unavailable.")
     elif histogram > 0:
         checks.append("MACD histogram is positive in the latest reading.")
     else:
-        blockers.append("MACD histogram is not positive.")
+        informational.append("MACD histogram is not positive.")
 
     volume = analysis.get("volume") or {}
-    volume_text = f"{_field(volume, 'observation', '')} {_field(volume, 'price_relation', '')}".lower()
-    if _field(volume, "observation") in ("above_average", "unusually_high") and "rose" in volume_text:
+    volume_observation = str(_field(volume, "observation", "") or "").lower()
+    volume_text = f"{volume_observation} {_field(volume, 'price_relation', '')}".lower()
+    volume_unavailable = volume_observation == "unavailable" or (
+        _field(volume, "relative_volume") is None
+        and _field(volume, "volume_ma") is None
+        and volume_observation not in {"above_average", "unusually_high", "normal", "below_average", "unusually_low"}
+    )
+    volume_status = "unknown"
+    if volume_unavailable:
+        # Some genuine public feeds (for example Deriv's synthetic indices)
+        # publish zero volume. Missing volume must not be treated as a failed
+        # confirmation forever; it is excluded from the denominator instead of
+        # being fabricated or silently counted against the strategy.
+        volume_status = "unavailable"
+        notes.append(
+            "Volume is unavailable from this provider, so volume confirmation was "
+            "excluded from the score denominator and pass threshold. It is not "
+            "treated as confirmed and no volume value was invented."
+        )
+    elif volume_observation in ("above_average", "unusually_high") and "rose" in volume_text:
+        volume_status = "confirmed"
         checks.append("Volume was above average while price rose in past data.")
     else:
-        blockers.append("Volume did not confirm a price rise with above-average volume.")
+        volume_status = "not_confirmed"
+        informational.append(
+            "Volume was available but did not confirm a price rise with "
+            "above-average volume."
+        )
 
     # detect_patterns() returns newest-first, so the latest three candles are the
     # first three entries rather than the tail of the list.
@@ -425,7 +494,9 @@ def evaluate_signal(
         if _field(item, "direction") == "bullish"
     ]
     if bearish_patterns:
-        blockers.append(f"Bearish candle pattern present: {', '.join(bearish_patterns)}.")
+        hard_blockers.append(
+            f"Bearish candle pattern present: {', '.join(bearish_patterns)}."
+        )
     elif bullish_patterns:
         checks.append(f"Bullish candle pattern observed: {', '.join(bullish_patterns)}.")
     else:
@@ -435,33 +506,72 @@ def evaluate_signal(
     if volatility in ("low", "moderate"):
         checks.append(f"Volatility is classified as {volatility} for this interval.")
     else:
-        blockers.append(f"Volatility is {volatility}; uncertain conditions are skipped.")
+        hard_blockers.append(
+            f"Volatility is {volatility}; uncertain conditions are skipped."
+        )
 
     evidence_categories = [_field(item, "category") for item in (evidence or [])]
     bullish_count = evidence_categories.count("bullish")
     if "conflicting" in evidence_categories:
-        blockers.append("Evidence is conflicting; the bot skips mixed signals.")
+        hard_blockers.append("Evidence is conflicting; the bot skips mixed signals.")
     elif bullish_count < 2:
-        blockers.append(f"Only {bullish_count} bullish evidence item(s) were available.")
+        informational.append(
+            f"Only {bullish_count} bullish evidence item(s) were available."
+        )
     else:
         checks.append(f"{bullish_count} bullish evidence items agree without conflict.")
 
-    has_hard_blocker = (
-        trend != "uptrend"
-        or bool(bearish_patterns)
-        or volatility not in ("low", "moderate")
-        or "conflicting" in evidence_categories
-        or short_ma is None
-        or long_ma is None
-        or rsi_value is None
-        or histogram is None
+    available_checks = TOTAL_SIGNAL_CHECKS - 1 if volume_unavailable else TOTAL_SIGNAL_CHECKS
+    # Keep the documented 7-of-9 proportion without making an unavailable
+    # provider field impossible to satisfy. With 8 available checks the
+    # threshold is 6; with all 9 it remains 7.
+    required_score = max(
+        1, round(MIN_SIGNAL_SCORE * available_checks / TOTAL_SIGNAL_CHECKS)
     )
-    qualifies = not has_hard_blocker and len(checks) >= MIN_SIGNAL_SCORE
+    qualifies = not hard_blockers and len(checks) >= required_score
+
+    if qualifies:
+        decision_reason = (
+            f"BUY: {len(checks)} of {available_checks} available checks passed "
+            f"(minimum {required_score}) and no hard safety blocker is present."
+        )
+    elif hard_blockers:
+        decision_reason = (
+            "HOLD: hard safety blocker(s): " + "; ".join(hard_blockers[:3])
+        )
+        if len(hard_blockers) > 3:
+            decision_reason += f"; and {len(hard_blockers) - 3} more"
+        if len(checks) < required_score:
+            decision_reason += (
+                f". The score {len(checks)}/{available_checks} is also below the "
+                f"{required_score} required."
+            )
+    else:
+        decision_reason = (
+            f"HOLD: score {len(checks)}/{available_checks} is below the required "
+            f"{required_score}; no hard safety blocker is present."
+        )
+        if informational:
+            detail = "; ".join(informational[:2])
+            more = len(informational) - 2
+            decision_reason += f" Main deductions: {detail}"
+            decision_reason += f"; and {more} more." if more > 0 else "."
+    if volume_unavailable:
+        decision_reason += (
+            " Volume is unavailable from this provider and was excluded from the "
+            "denominator (not treated as confirmed)."
+        )
     return SignalDecision(
         action="buy" if qualifies else "hold",
         score=len(checks),
         checks=checks,
-        blockers=blockers,
+        hard_blockers=hard_blockers,
+        informational_signals=informational,
+        notes=notes,
+        available_checks=available_checks,
+        required_score=required_score,
+        volume_status=volume_status,
+        decision_reason=decision_reason,
     )
 
 
@@ -491,6 +601,31 @@ def evaluate_exit_signal(
     return reasons
 
 
+def _validate_market_selection(provider_id: str, symbol: str) -> None:
+    """Reject provider/symbol pairs the registry cannot serve.
+
+    The registry owns the curated symbol universe. Checking it here keeps an
+    invalid selection from creating a bot session or background worker that
+    would only fail repeatedly during polling.
+    """
+    if resolve_market_symbol(provider_id, symbol) is not None:
+        return
+    try:
+        descriptor = get_provider(provider_id).descriptor
+    except KeyError as error:
+        raise BotValidationError(
+            f"Provider '{provider_id}' is not registered. Choose a supported provider."
+        ) from error
+    supported = list(descriptor.supported_symbols)
+    examples = ", ".join(supported[:6]) if supported else "none"
+    suffix = "..." if len(supported) > 6 else ""
+    raise BotValidationError(
+        f"{descriptor.name} ({provider_id}) does not support symbol {symbol}. "
+        f"Choose a symbol from this provider's curated market list "
+        f"(for example: {examples}{suffix}) or select a provider that supports {symbol}."
+    )
+
+
 class AutomatedPaperTradingService:
     """Single in-process bot lifecycle with lock-protected state."""
 
@@ -512,6 +647,7 @@ class AutomatedPaperTradingService:
         self._lifecycle_lock = threading.RLock()
         self._worker: _Worker | None = None
         self._status: BotStatus = "Stopped"
+        self._error: str | None = None
         self._settings = _Settings()
         self._session: _Session | None = None
         self._sessions: list[_Session] = []
@@ -523,8 +659,31 @@ class AutomatedPaperTradingService:
     # ------------------------------------------------------------------
     # Public lifecycle API
     # ------------------------------------------------------------------
+    def _reconcile_worker_locked(self) -> None:
+        """Resolve transient lifecycle states when the worker thread has exited.
+
+        This keeps a page refresh from showing a permanent Starting or Stopping
+        badge after the process or the background loop has already finished.
+        """
+        worker = self._worker
+        if worker is None or worker.thread is None or worker.thread.is_alive():
+            return
+        if self._status == "Stopping":
+            self._status = "Stopped"
+            if self._session is not None:
+                self._session.status = "Stopped"
+                self._session.stopped_at = self._session.stopped_at or self._utc_now()
+                self._archive_locked()
+        elif self._status == "Starting":
+            self._error_locked(
+                "The bot worker exited before the session became ready. No further "
+                "virtual order was submitted.",
+                session=worker.session,
+            )
+
     def status(self) -> BotStatusResponse:
         with self._lock:
+            self._reconcile_worker_locked()
             info = self._sync_metrics_locked()
             if info and info.get("reset_detected"):
                 self._handle_external_change_locked(
@@ -564,7 +723,7 @@ class AutomatedPaperTradingService:
             else _validate_stop_policy(stop_policy)
         )
         with self._lock:
-            if self._status in ACTIVE_STATUSES:
+            if self._status in ACTIVE_STATUSES or self._status == "Stopping":
                 raise BotStateError(
                     "Stop the bot before changing risk settings. This keeps the active "
                     "session's loss limit stable."
@@ -584,12 +743,15 @@ class AutomatedPaperTradingService:
         symbol: str,
         interval: str = "1d",
         range_: str = "6mo",
+        provider: str = "deriv",
         max_session_loss: float | None = None,
         stop_policy: str | None = None,
     ) -> BotStatusResponse:
         ticker = normalize_symbol(symbol)
         selected_interval = validate_interval(interval)
         selected_range = validate_range(range_)
+        selected_provider = normalize_provider(provider)
+        _validate_market_selection(selected_provider, ticker)
         loss_limit = (
             _validate_loss_limit(max_session_loss)
             if max_session_loss is not None
@@ -611,19 +773,25 @@ class AutomatedPaperTradingService:
                             "A bot session is already active or its previous worker is still "
                             "stopping. Wait for it to exit before starting another session."
                         )
-                if self._status in ACTIVE_STATUSES:
+                if self._status in ACTIVE_STATUSES or self._status == "Stopping":
                     raise BotStateError(
                         f"The bot is already {self._status.lower()}. Stop it before starting a new session."
                     )
-                if self._status == "Risk Limit Reached":
+                if self._status in {"Risk Limit Reached", "Error"}:
+                    previous_status = self._status
                     self._archive_locked()
                     self._log_locked(
                         "start",
-                        "Manual restart requested after a risk-limit stop. The previous session "
-                        "was preserved in history and the loss counter now starts from the "
-                        "current virtual equity.",
+                        (
+                            "Manual restart requested after a risk-limit stop."
+                            if previous_status == "Risk Limit Reached"
+                            else "Manual restart requested after a bot error."
+                        )
+                        + " The previous session was preserved in history and the loss "
+                        "counter now starts from the current virtual equity.",
                     )
 
+                self._error = None
                 self._settings.max_session_loss = loss_limit
                 self._settings.stop_policy = policy
                 snapshot = self.account.snapshot()
@@ -632,6 +800,7 @@ class AutomatedPaperTradingService:
                     symbol=ticker,
                     interval=selected_interval,
                     range=selected_range,
+                    provider=selected_provider,
                     started_at=self._utc_now(),
                     starting_equity=float(snapshot["total_equity"]),
                     starting_cash=float(snapshot["cash"]),
@@ -662,8 +831,9 @@ class AutomatedPaperTradingService:
                 self._worker = worker
                 self._log_locked(
                     "start",
-                    f"Start Bot requested for {ticker} on {selected_interval}; "
-                    f"session baseline equity ${session.starting_equity:,.2f}.",
+                    f"Start Bot requested for {ticker} on {selected_interval} via "
+                    f"{selected_provider} public market data; session baseline equity "
+                    f"${session.starting_equity:,.2f}.",
                     symbol=ticker,
                     interval=selected_interval,
                     source="none",
@@ -682,28 +852,43 @@ class AutomatedPaperTradingService:
         with self._lifecycle_lock:
             worker: _Worker | None = None
             with self._lock:
-                was_active = self._status in ACTIVE_STATUSES or self._status == "Starting"
-                if not was_active and self._session is None:
-                    self._log_locked("stop", "Stop Bot was clicked, but the bot was already stopped.")
+                stoppable = self._status in STOPPABLE_STATUSES
+                if not stoppable and self._session is None:
+                    self._log_locked(
+                        "stop", "Stop Bot was clicked, but the bot was already stopped."
+                    )
                     return self._response_locked()
+
+                previous_status = self._status
                 worker = self._worker
                 if worker is not None:
                     worker.event.set()
+                thread_alive = bool(
+                    worker is not None
+                    and worker.thread is not None
+                    and worker.thread is not threading.current_thread()
+                    and worker.thread.is_alive()
+                )
+                self._status = "Stopping" if thread_alive else "Stopped"
+                self._error = None
                 session = self._session
                 if session is not None:
                     self._sync_metrics_locked()
-                    session.status = "Stopped"
+                    session.status = self._status
                     session.stopped_at = self._utc_now()
                     session.stop_reason = "Manual stop"
+                    session.error = None
+                if previous_status != "Stopping":
+                    self._log_locked(
+                        "stop",
+                        "Stop Bot confirmed. The background loop will exit and no further "
+                        "virtual orders will be submitted.",
+                        symbol=session.symbol if session else None,
+                        interval=session.interval if session else None,
+                    )
+                if not thread_alive and session is not None:
                     self._archive_locked()
-                self._status = "Stopped"
-                self._log_locked(
-                    "stop",
-                    "Stop Bot confirmed. The background loop will exit and no further "
-                    "virtual orders will be submitted.",
-                    symbol=session.symbol if session else None,
-                    interval=session.interval if session else None,
-                )
+
             if (
                 worker is not None
                 and worker.thread is not None
@@ -711,7 +896,42 @@ class AutomatedPaperTradingService:
                 and worker.thread.is_alive()
             ):
                 worker.thread.join(timeout=self._stop_join_seconds)
+
+            with self._lock:
+                still_alive = bool(
+                    worker is not None
+                    and worker.thread is not None
+                    and worker.thread is not threading.current_thread()
+                    and worker.thread.is_alive()
+                )
+                if self._status == "Stopping" and not still_alive:
+                    self._status = "Stopped"
+                    if self._session is not None:
+                        self._session.status = "Stopped"
+                        self._archive_locked()
+                elif self._status == "Stopping" and still_alive:
+                    message = (
+                        "The bot is still stopping; its background loop has not exited yet. "
+                        "No new virtual order will be submitted."
+                    )
+                    if self._error != message:
+                        self._error = message
+                        if self._session is not None:
+                            self._session.error = message
+                        self._log_locked("error", message)
             return self.status()
+
+    def shutdown(self) -> BotStatusResponse:
+        """Stop the worker with enough time for a bounded provider request to finish."""
+        with self._lifecycle_lock:
+            previous_timeout = self._stop_join_seconds
+            self._stop_join_seconds = max(
+                previous_timeout, BOT_SHUTDOWN_JOIN_SECONDS
+            )
+            try:
+                return self.stop()
+            finally:
+                self._stop_join_seconds = previous_timeout
 
     # ------------------------------------------------------------------
     # Background loop and evaluation
@@ -720,11 +940,9 @@ class AutomatedPaperTradingService:
         with self._lock:
             if self._session is not worker.session or worker.event.is_set():
                 return
-            self._status = "Running"
-            worker.session.status = "Running"
             self._log_locked(
                 "start",
-                "Bot is running. It evaluates one candle at a time and waits between checks.",
+                "Bot is starting and validating fresh market data before it reports Running.",
                 symbol=worker.session.symbol,
                 interval=worker.session.interval,
             )
@@ -732,16 +950,18 @@ class AutomatedPaperTradingService:
             while not worker.event.is_set():
                 self.evaluate_once(worker)
                 with self._lock:
-                    if self._session is not worker.session or self._status != "Running":
+                    if self._session is not worker.session or not self._evaluation_allowed_locked(
+                        worker.session
+                    ):
                         break
                 if worker.event.wait(self._poll_seconds):
                     break
         except Exception as error:  # keep the loop bounded and explain failures
             with self._lock:
                 if self._session is worker.session and self._status in ACTIVE_STATUSES:
-                    self._pause_locked(
+                    self._error_locked(
                         f"Unexpected bot error: {type(error).__name__}. "
-                        "The bot paused instead of retrying indefinitely.",
+                        "The bot stopped instead of retrying indefinitely.",
                         session=worker.session,
                     )
         # A stop request already finalized the session; never resurrect it here.
@@ -753,21 +973,35 @@ class AutomatedPaperTradingService:
                 worker = self._worker
             if worker is None or self._session is not worker.session:
                 return
-            if self._status != "Running":
+            if not self._evaluation_allowed_locked(worker.session):
                 return
             session = worker.session
             symbol = session.symbol
             interval = session.interval
             range_ = session.range
 
+        # Refresh unrealized P/L and the risk mark independently from the
+        # completed-candle evaluation. This never creates, closes, or scores an
+        # entry; it only updates the displayed/risk mark while a position is open.
+        self._refresh_live_mark(worker)
+
         try:
-            data = get_ohlcv(symbol, interval, range_, allow_demo=True)
+            data = get_ohlcv(
+                symbol,
+                interval,
+                range_,
+                allow_demo=True,
+                provider=session.provider,
+            )
             provider_status = _provider_status_value(data)
             provider_error = _safe_detail(getattr(data, "provider_error", None))
             frame = data.frame
 
             with self._lock:
-                if self._session is not worker.session or self._status != "Running":
+                if (
+                    self._session is not worker.session
+                    or not self._evaluation_allowed_locked(worker.session)
+                ):
                     return
                 session = worker.session
                 # Check existing risk state before accepting a new data source as
@@ -835,12 +1069,16 @@ class AutomatedPaperTradingService:
             return
 
         with self._lock:
-            if self._session is not worker.session or self._status != "Running":
+            if (
+                self._session is not worker.session
+                or not self._evaluation_allowed_locked(worker.session)
+            ):
                 return
             session = worker.session
             session.last_price = latest_close
             session.last_price_source = str(getattr(data, "source", "none"))
             session.last_candle_time = candle_time
+            session.last_evaluated_at = self._utc_now()
             session.latest_candle_complete = latest_complete
 
             info = self._sync_metrics_locked()
@@ -857,23 +1095,32 @@ class AutomatedPaperTradingService:
                 self._trigger_risk_stop_locked(info, session=session)
                 return
 
-            candle_key = f"{symbol}|{interval}|{candle_time}"
+            if self._status == "Paused" and session.data_paused:
+                session.data_paused = False
+                session.status = "Running"
+                session.stopped_at = None
+                session.stop_reason = None
+                self._status = "Running"
+                self._log_locked(
+                    "start",
+                    "Fresh completed market data returned; the bot automatically resumed "
+                    "Running without submitting any order while data was unavailable.",
+                    symbol=symbol,
+                    interval=interval,
+                    candle_time=candle_time,
+                    source=session.last_price_source,
+                    provider_status=session.provider_status,
+                    provider_error=session.provider_error,
+                )
+
+            candle_key = f"{symbol}|{session.provider}|{interval}|{candle_time}"
             if candle_key == session.processed_candle:
-                if not session.duplicate_notified:
-                    self._log_locked(
-                        "rejection",
-                        f"Candle {candle_time} was already evaluated; duplicates cannot create another order.",
-                        symbol=symbol,
-                        interval=interval,
-                        candle_time=candle_time,
-                        source=session.last_price_source,
-                        provider_status=session.provider_status,
-                        provider_error=session.provider_error,
-                    )
-                    session.duplicate_notified = True
+                # Silently ignore repeated evaluation of the same candle — one
+                # visible strategy decision per candle is sufficient. No rejection
+                # row is logged so the activity feed does not show misleading
+                # "duplicate rejected" events for the same candle.
                 return
             session.processed_candle = candle_key
-            session.duplicate_notified = False
             session.failure_streak = 0
 
             self._evaluate_exits_locked(
@@ -887,23 +1134,130 @@ class AutomatedPaperTradingService:
                 return
 
             decision = evaluate_signal(analysis, evidence, latest_close)
-            if decision.action != "buy":
-                session.rejections += 1
+            signal_record = BotSignalRecord(
+                action=decision.action,
+                score=decision.score,
+                available_checks=decision.available_checks,
+                required_score=decision.required_score,
+                evaluated_at=session.last_evaluated_at,
+                candle_time=candle_time,
+                reasons=decision.reasons,
+                checks=decision.checks,
+                blockers=decision.hard_blockers,
+                hard_blockers=decision.hard_blockers,
+                informational_signals=decision.informational_signals,
+                notes=decision.notes,
+                volume_status=decision.volume_status,
+                decision_reason=decision.decision_reason,
+                price=latest_close,
+                provider=session.provider,
+                provider_status=session.provider_status,  # type: ignore[arg-type]
+                candle_complete=latest_complete,
+                order_result=(
+                    "No order: the evaluated signal did not meet the entry rules."
+                    if decision.action != "buy"
+                    else "Entry rules passed; execution validation started."
+                ),
+            )
+            session.last_signal = signal_record
+            session.recent_signals.append(signal_record)
+            del session.recent_signals[:-10]
+            if self._status == "Starting":
+                self._status = "Running"
+                session.status = "Running"
                 self._log_locked(
-                    "rejection",
-                    f"No simulated entry on candle {candle_time}: the strategy scored "
-                    f"{decision.score}/{TOTAL_SIGNAL_CHECKS} checks.",
+                    "start",
+                    "Fresh completed market data passed validation; the bot is Running.",
                     symbol=symbol,
                     interval=interval,
                     candle_time=candle_time,
                     source=session.last_price_source,
                     provider_status=session.provider_status,
                     provider_error=session.provider_error,
-                    reasons=decision.reasons or [_FRESHNESS_NOTE],
                 )
+            # Exactly one strategy-decision row per candle. BUY decisions are
+            # followed by a separate execution ("entry") row only when an order
+            # is actually recorded. HOLD decisions keep all of their explanation
+            # in this single row instead of emitting a second "rejection" row for
+            # the same candle.
+            hold_suffix = (
+                ""
+                if decision.action == "buy"
+                else f" No simulated entry. {decision.decision_reason}"
+            )
+            self._log_locked(
+                "analysis",
+                f"Evaluated candle {candle_time}: {decision.action.upper()} with "
+                f"{decision.score}/{decision.available_checks} available checks "
+                f"(entry requires {decision.required_score}).{hold_suffix}",
+                symbol=symbol,
+                interval=interval,
+                candle_time=candle_time,
+                source=session.last_price_source,
+                provider_status=session.provider_status,
+                provider_error=session.provider_error,
+                reasons=decision.reasons or [_FRESHNESS_NOTE],
+            )
+            if decision.action != "buy":
+                session.rejections += 1
                 return
 
             self._open_entry_locked(decision, candle_time, session.last_price_source)
+
+    def _refresh_live_mark(self, worker: _Worker) -> None:
+        """Best-effort live mark for P/L/risk, separate from candle decisions.
+
+        The mark is read-only and never causes a trade. A failed refresh is
+        recorded honestly and the previous mark remains until a newer one is
+        available. Completed-candle entry/exit rules are untouched.
+        """
+        with self._lock:
+            session = worker.session
+            if (
+                self._session is not session
+                or not session.owned
+                or not self._evaluation_allowed_locked(session)
+            ):
+                return
+            symbol = session.symbol
+            provider = session.provider
+
+        try:
+            data = get_ohlcv(
+                symbol,
+                "1m",
+                "1d",
+                allow_demo=False,
+                provider=provider,
+            )
+            source = str(getattr(data, "source", "none") or "none")
+            status = _provider_status_value(data)
+            price = _finite(getattr(data, "latest_close", None))
+            if source != "live" or status != "ok" or price is None or price <= 0:
+                raise BotValidationError(
+                    "A confirmed live public price mark was not available."
+                )
+            candle_time = getattr(data, "latest_candle_at_iso", None)
+        except Exception as error:
+            with self._lock:
+                if self._session is worker.session and session.owned:
+                    session.last_mark_error = _safe_detail(error)
+            return
+
+        with self._lock:
+            if (
+                self._session is not worker.session
+                or not self._evaluation_allowed_locked(worker.session)
+            ):
+                return
+            session = worker.session
+            session.last_mark_price = float(price)
+            session.last_mark_source = "live"
+            session.last_mark_at = self._utc_now()
+            session.last_mark_candle_time = (
+                str(candle_time) if candle_time else None
+            )
+            session.last_mark_error = None
 
     def _handle_data_failure(
         self,
@@ -915,7 +1269,10 @@ class AutomatedPaperTradingService:
         provider_error: str | None = None,
     ) -> None:
         with self._lock:
-            if self._session is not worker.session or self._status != "Running":
+            if (
+                self._session is not worker.session
+                or self._status not in {"Starting", "Running"}
+            ):
                 return
             session = worker.session
             session.failure_streak += 1
@@ -932,10 +1289,22 @@ class AutomatedPaperTradingService:
                 reasons=[detail, "The bot avoids trading on missing, stale, or invalid data."],
             )
             if session.failure_streak >= MAX_CONSECUTIVE_DATA_FAILURES:
-                self._pause_locked(
-                    "Market-data failures reached the safety threshold. Stop the bot, then "
-                    "start it manually after a confirmed live data source is available again.",
-                    session=session,
+                # Mark the session as data-paused so entries are suppressed, but do
+                # not stop the worker. The loop keeps retrying, and the first fresh
+                # completed frame automatically resumes Running.
+                session.data_paused = True
+                session.status = "Paused"
+                self._status = "Paused"
+                self._log_locked(
+                    "error",
+                    "Bot paused on repeated market-data failures; it will resume "
+                    "automatically when fresh validated data returns.",
+                    symbol=session.symbol,
+                    interval=session.interval,
+                    source=session.last_price_source,
+                    provider_status=session.provider_status,
+                    provider_error=session.provider_error,
+                    reasons=["No virtual order was submitted during the outage.", BOT_DISCLAIMER],
                 )
 
     # ------------------------------------------------------------------
@@ -984,7 +1353,10 @@ class AutomatedPaperTradingService:
     ) -> dict[str, Any]:
         """Return whole-account display metrics plus bot-attributable session P/L."""
         positions = {str(item["symbol"]): item for item in snapshot["positions"]}
-        mark = session.last_price
+        # Prefer the separately refreshed live mark, which updates between
+        # completed candles, then fall back to the latest evaluated close.
+        live_mark = _finite(session.last_mark_price)
+        mark = live_mark if live_mark is not None and live_mark > 0 else session.last_price
         use_mark = mark is not None and mark > 0
 
         bot_unrealized = 0.0
@@ -1054,7 +1426,7 @@ class AutomatedPaperTradingService:
             snapshot = self.account.snapshot()
             active.expected_fingerprint = _account_fingerprint(snapshot)
             active.account_epoch = int(snapshot.get("account_epoch", 1))
-        except (sqlite3.Error, OSError, RuntimeError):
+        except (sqlite3.Error, PostgresError, OSError, RuntimeError):
             pass
 
     def _ownership_uncertain_locked(
@@ -1086,7 +1458,7 @@ class AutomatedPaperTradingService:
         # A risk stop can close positions immediately before archiving.
         try:
             self._sync_metrics_locked()
-        except (sqlite3.Error, OSError, RuntimeError):
+        except (sqlite3.Error, PostgresError, OSError, RuntimeError):
             pass
         archived = copy.deepcopy(replace(session))
         archived.archived = True
@@ -1116,6 +1488,61 @@ class AutomatedPaperTradingService:
             reasons=[BOT_DISCLAIMER],
         )
 
+    def _error_locked(self, reason: str, *, session: _Session | None = None) -> None:
+        """Stop an active session after an unexpected engine failure.
+
+        Data-quality and source-change pauses remain ``Paused`` with their detailed
+        reasons; only failures in the bot's own loop become the explicit ``Error``
+        lifecycle state. No retry or virtual order is attempted after this.
+        """
+        active = session or self._session
+        if active is None or self._session is not active or self._status not in ACTIVE_STATUSES:
+            return
+        active.status = "Error"
+        active.error = reason
+        active.stopped_at = self._utc_now()
+        active.stop_reason = reason
+        self._status = "Error"
+        self._error = reason
+        if self._worker is not None:
+            self._worker.event.set()
+        self._archive_locked()
+        self._log_locked(
+            "error",
+            "Bot error: " + reason,
+            symbol=active.symbol,
+            interval=active.interval,
+            source=active.last_price_source,
+            provider_status=active.provider_status,
+            provider_error=active.provider_error,
+            reasons=["No further virtual order will be submitted.", BOT_DISCLAIMER],
+        )
+
+    def _pause_for_data_recovery_locked(
+        self, reason: str, *, session: _Session
+    ) -> None:
+        """Pause trading while keeping the worker available for fresh-data recovery."""
+        if self._session is not session or self._status not in ACTIVE_STATUSES:
+            return
+        was_paused = session.data_paused
+        session.data_paused = True
+        session.status = "Paused"
+        session.stopped_at = None
+        session.stop_reason = reason
+        self._status = "Paused"
+        if not was_paused:
+            self._log_locked(
+                "error",
+                "Bot paused while waiting for fresh, confirmed market data; it will "
+                "resume automatically when validation succeeds.",
+                symbol=session.symbol,
+                interval=session.interval,
+                source=session.last_price_source,
+                provider_status=session.provider_status,
+                provider_error=session.provider_error,
+                reasons=[reason, "No virtual order is submitted while data is unavailable.", BOT_DISCLAIMER],
+            )
+
     def _apply_source_policy_locked(
         self,
         session: _Session,
@@ -1124,37 +1551,46 @@ class AutomatedPaperTradingService:
         provider_status: str,
         provider_error: str | None,
     ) -> bool:
-        """Establish or change the session data source; pause on any change.
+        """Allow entries only on the selected provider's confirmed live data.
 
-        The first observation establishes the source. A later change is treated
-        as unexpected, logged as a ``source`` activity, and pauses new entries.
-        Positions, ownership, and the configured loss limit are left untouched;
-        only an explicit stop/start cycle can resume entries.
+        A fallback or source interruption pauses entries but leaves the worker
+        retrying. Recovery is accepted only from live, non-fallback data and the
+        frame still passes the ordinary freshness and completeness checks.
         """
         current = session.source if session.source in {"live", "demo"} else "none"
         incoming = source if source in {"live", "demo"} else "none"
-        reason = provider_error or "The data source changed unexpectedly."
 
-        if current == "none":
-            session.source = incoming
-            session.last_source_change = self._utc_now()
-            if incoming == "none":
+        if incoming == "live" and provider_status == "ok":
+            if current != "live":
+                session.source = "live"
+                session.last_source_change = self._utc_now()
+                message = (
+                    "Market-data source established: live public data."
+                    if current == "none"
+                    else "Fresh live public market data returned after a fallback."
+                )
                 self._log_locked(
                     "source",
-                    "No usable market-data source was available; the bot will not enter.",
+                    message,
                     symbol=session.symbol,
                     interval=session.interval,
+                    source="live",
                     provider_status=provider_status,
                     provider_error=provider_error,
                     reasons=[BOT_DISCLAIMER],
                 )
-                return True
-            source_label = (
-                "live public data" if incoming == "live" else "demo/simulated data"
-            )
+            return True
+
+        reason = provider_error or (
+            "The selected provider is not returning confirmed live market data."
+        )
+        if incoming != current:
+            session.source = incoming
+            session.last_source_change = self._utc_now()
             self._log_locked(
                 "source",
-                f"Market-data source established: {source_label}.",
+                f"Market-data source changed: {current} -> {incoming}. "
+                f"Entries are paused until fresh live data returns. Reason: {reason}",
                 symbol=session.symbol,
                 interval=session.interval,
                 source=incoming,
@@ -1162,42 +1598,22 @@ class AutomatedPaperTradingService:
                 provider_error=provider_error,
                 reasons=[BOT_DISCLAIMER],
             )
-            if provider_status == "fallback":
-                self._pause_locked(
-                    "Public market data was unavailable when the bot started; demo fallback "
-                    f"was used ({reason}). Stop the bot, then start it manually after a "
-                    "confirmed live source is available. No virtual position was opened.",
-                    session=session,
-                )
-                return False
-            return True
-
-        if incoming == current:
-            return True
-
-        session.source = incoming
-        session.last_source_change = self._utc_now()
-        self._log_locked(
-            "source",
-            f"Unexpected market-data source change: {current} -> {incoming}. Reason: {reason}",
-            symbol=session.symbol,
-            interval=session.interval,
-            source=incoming,
-            provider_status=provider_status,
-            provider_error=provider_error,
-            reasons=[
-                "New entries require an explicit manual restart after the source is stable.",
-                BOT_DISCLAIMER,
-            ],
-        )
-        self._pause_locked(
-            f"Unexpected market-data source change ({current} -> {incoming}): {reason} "
-            "New entries are paused. Existing virtual positions and the "
-            f"${session.max_session_loss:.2f} session loss limit are unchanged. Stop the bot, "
-            "then start it manually to resume.",
-            session=session,
-        )
+        self._pause_for_data_recovery_locked(reason, session=session)
         return False
+
+    def _evaluation_allowed_locked(self, session: _Session | None = None) -> bool:
+        """Return whether the current lifecycle state may evaluate again.
+
+        A data-paused session keeps retrying so the first fresh completed frame
+        can auto-resume Running. Deliberate lifecycle, ownership, risk, and engine
+        error pauses do not retry. Stopped and Error always end evaluation.
+        """
+        active = session or self._session
+        if active is None:
+            return False
+        if self._status in {"Starting", "Running"}:
+            return True
+        return self._status == "Paused" and session is not None and session.data_paused
 
     def _trigger_risk_stop_locked(
         self, info: dict[str, Any], *, session: _Session | None = None
@@ -1226,11 +1642,13 @@ class AutomatedPaperTradingService:
                         raise BotValidationError(
                             f"Bot-managed quantity for {symbol} is no longer available."
                         )
-                    mark = (
-                        active.last_price
-                        if active.symbol == symbol and active.last_price
-                        else float(position["last_price"])
-                    )
+                    mark = None
+                    if active.symbol == symbol:
+                        mark = _finite(active.last_mark_price)
+                        if mark is None or mark <= 0:
+                            mark = _finite(active.last_price)
+                    if mark is None or mark <= 0:
+                        mark = float(position["last_price"])
                     self._validate_sell_locked(symbol, quantity, mark)
                     before_id = active.high_trade_id or 0
                     self.account.sell(symbol, quantity, mark)
@@ -1263,6 +1681,7 @@ class AutomatedPaperTradingService:
                     MarketDataError,
                     BotValidationError,
                     sqlite3.Error,
+                    PostgresError,
                     OSError,
                     RuntimeError,
                 ) as error:
@@ -1281,7 +1700,7 @@ class AutomatedPaperTradingService:
             final_pnl = _finite(final_info.get("pnl")) if final_info else None
             if final_pnl is not None:
                 pnl = final_pnl
-        except (sqlite3.Error, OSError, RuntimeError):
+        except (sqlite3.Error, PostgresError, OSError, RuntimeError):
             pass
         reason = (
             f"Maximum session loss of ${active.max_session_loss:.2f} reached at marked "
@@ -1339,7 +1758,7 @@ class AutomatedPaperTradingService:
             snapshot = self.account.snapshot()
             session.expected_fingerprint = _account_fingerprint(snapshot)
             session.account_epoch = int(snapshot.get("account_epoch", 1))
-        except (sqlite3.Error, OSError, RuntimeError):
+        except (sqlite3.Error, PostgresError, OSError, RuntimeError):
             pass
 
     def _high_trade_id(self) -> int:
@@ -1445,7 +1864,7 @@ class AutomatedPaperTradingService:
                     )
                 session.owned.pop(symbol, None)
                 session.entry_candle.pop(symbol, None)
-            except (PaperTradingError, MarketDataError, BotValidationError, sqlite3.Error, OSError, RuntimeError) as error:
+            except (PaperTradingError, MarketDataError, BotValidationError, sqlite3.Error, PostgresError, OSError, RuntimeError) as error:
                 self._log_locked(
                     "rejection",
                     f"Simulated exit for {symbol} was rejected: {error}",
@@ -1523,6 +1942,7 @@ class AutomatedPaperTradingService:
             PaperTradingError,
             MarketDataError,
             sqlite3.Error,
+            PostgresError,
             OSError,
             RuntimeError,
         ) as error:
@@ -1536,7 +1956,7 @@ class AutomatedPaperTradingService:
         capture_failed = False
         try:
             fresh = self._capture_new_trades_locked(before_id)
-        except (sqlite3.Error, OSError, RuntimeError) as error:
+        except (sqlite3.Error, PostgresError, OSError, RuntimeError) as error:
             capture_failed = True
             # The virtual order may already exist. Reconcile from the persisted
             # account so the bot does not lose ownership of a real paper position.
@@ -1548,7 +1968,7 @@ class AutomatedPaperTradingService:
                     if int(item["id"]) > before_id
                 ]
                 self._mark_expected_locked(session)
-            except (sqlite3.Error, OSError, RuntimeError):
+            except (sqlite3.Error, PostgresError, OSError, RuntimeError):
                 fresh = []
             if not any(
                 str(item.get("symbol")) == symbol and str(item.get("side")) == "buy"
@@ -1597,11 +2017,21 @@ class AutomatedPaperTradingService:
         )
 
         explanation = (
-            f"Entry recorded after {decision.score}/{TOTAL_SIGNAL_CHECKS} deterministic checks agreed: "
+            f"Entry recorded after {decision.score}/{decision.available_checks} available "
+            f"deterministic checks agreed (entry threshold {decision.required_score}): "
             + "; ".join(decision.checks)
+            + (
+                " " + " ".join(decision.notes)
+                if decision.notes
+                else ""
+            )
             + " Fills use the latest selected-chart close with no fees or slippage. "
             + BOT_DISCLAIMER
         )
+        if session.last_signal is not None and session.last_signal.candle_time == candle_time:
+            session.last_signal.order_result = (
+                f"Simulated buy recorded for {symbol} at ${fill_price:,.2f}."
+            )
         try:
             for trade in buy_trades:
                 record = self._make_trade_record_locked(
@@ -1638,6 +2068,8 @@ class AutomatedPaperTradingService:
         if session is None:
             return
         session.rejections += 1
+        if session.last_signal is not None and session.last_signal.candle_time == candle_time:
+            session.last_signal.order_result = f"Entry rejected: {reason}"
         self._log_locked(
             "rejection",
             reason,
@@ -1692,6 +2124,7 @@ class AutomatedPaperTradingService:
             symbol=session.symbol,
             interval=session.interval,
             range=session.range,
+            provider=session.provider,
             source=session.source,  # type: ignore[arg-type]
             started_at=session.started_at,
             stopped_at=session.stopped_at,
@@ -1705,25 +2138,130 @@ class AutomatedPaperTradingService:
             max_session_loss=session.max_session_loss,
             stop_policy=session.stop_policy,  # type: ignore[arg-type]
             stop_reason=session.stop_reason,
+            error=session.error,
             entries=len(session.entries),
             exits=len(session.exits),
             rejections=session.rejections,
             last_price=session.last_price,
             last_candle_time=session.last_candle_time,
+            last_evaluated_at=session.last_evaluated_at,
+            last_signal=session.last_signal,
+            recent_signals=list(session.recent_signals[-10:]),
+            last_mark_price=session.last_mark_price,
+            last_mark_source=session.last_mark_source,
+            last_mark_at=session.last_mark_at,
+            last_mark_candle_time=session.last_mark_candle_time,
+            last_mark_error=session.last_mark_error,
             provider_status=session.provider_status,  # type: ignore[arg-type]
             provider_error=session.provider_error,
             last_source_change=session.last_source_change,
             latest_candle_complete=session.latest_candle_complete,
         )
 
+    def _marked_account_snapshot_locked(
+        self, session: _Session, info: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Return the account snapshot marked with the bot's evaluated price.
+
+        Bot status is polled between account refreshes. Returning the raw
+        last-fill snapshot made the browser paint stale equity and P/L over the
+        marked values it had just fetched. Reusing the same price the bot already
+        uses for risk decisions keeps the account view internally consistent
+        without an extra provider request on every poll.
+        """
+        snapshot = copy.deepcopy(info["snapshot"])
+        positions = snapshot.get("positions") or []
+        live_mark = _finite(session.last_mark_price)
+        mark = (
+            live_mark
+            if live_mark is not None and live_mark > 0
+            else _finite(session.last_price)
+        )
+        if not positions or mark is None or mark <= 0:
+            return snapshot
+
+        using_live_mark = live_mark is not None and live_mark > 0
+        mark_source = (
+            session.last_mark_source
+            if using_live_mark and session.last_mark_source in {"live", "demo"}
+            else session.last_price_source
+            if session.last_price_source in {"live", "demo"}
+            else "last_fill"
+        )
+        mark_timestamp = (
+            session.last_mark_candle_time or session.last_mark_at
+            if using_live_mark
+            else session.last_candle_time
+        )
+        total_unrealized = 0.0
+        holdings_value = 0.0
+        marked_bot_position = False
+        for item in positions:
+            quantity = float(item["quantity"])
+            average = float(item["average_entry_price"])
+            if str(item["symbol"]) == session.symbol:
+                price = mark
+                item["current_price"] = round(mark, 6)
+                item["current_price_source"] = mark_source
+                item["valuation_status"] = "bot_mark"
+                item["valuation_timestamp"] = mark_timestamp
+                item["price_note"] = (
+                    "Marked with the bot's latest successful live price refresh; "
+                    "it is not a tick-by-tick quote. Entry and exit checks still "
+                    "use completed candles only."
+                )
+                marked_bot_position = True
+            else:
+                price = _finite(item.get("current_price"))
+                if price is None:
+                    price = _finite(item.get("last_price"))
+                if price is None:
+                    price = average
+            item["market_value"] = round(quantity * price, 6)
+            item["unrealized_pnl"] = round(quantity * (price - average), 6)
+            total_unrealized += quantity * (price - average)
+            holdings_value += quantity * price
+
+        snapshot["total_equity"] = round(float(snapshot["cash"]) + holdings_value, 6)
+        snapshot["total_unrealized_pnl"] = round(total_unrealized, 6)
+        snapshot["total_pnl"] = round(
+            float(snapshot["total_realized_pnl"]) + total_unrealized, 6
+        )
+        snapshot["unavailable_position_count"] = 0
+        snapshot["valuation_available"] = True
+        if marked_bot_position:
+            snapshot["valuation_status"] = "bot_mark"
+            snapshot["valuation_source"] = mark_source
+            snapshot["valuation_provider"] = session.provider
+            snapshot["valuation_timestamp"] = mark_timestamp
+            snapshot["valuation_note"] = (
+                "Open positions are marked with the bot's latest successful live "
+                "price refresh for P/L and risk display. Entry and exit decisions "
+                "continue to use completed candles only."
+            )
+        performance = snapshot.get("performance")
+        if isinstance(performance, dict):
+            performance["unrealized_pnl"] = round(total_unrealized, 6)
+            curve = performance.get("equity_curve") or []
+            if curve and curve[-1].get("label") == "current":
+                curve[-1]["equity"] = snapshot["total_equity"]
+                curve[-1]["unrealized_pnl"] = round(total_unrealized, 6)
+        return snapshot
+
     def _response_locked(self, info: dict[str, Any] | None = None) -> BotStatusResponse:
         if info is None:
             info = self._sync_metrics_locked()
-        account_snapshot = (
-            info["snapshot"]
-            if info and "snapshot" in info
-            else self.account.snapshot()
-        )
+        session_for_marks = self._session
+        if info and "snapshot" in info and session_for_marks is not None:
+            account_snapshot = self._marked_account_snapshot_locked(
+                session_for_marks, info
+            )
+        else:
+            account_snapshot = (
+                info["snapshot"]
+                if info and "snapshot" in info
+                else self.account.snapshot()
+            )
         account = PaperAccountResponse(**account_snapshot)
         session = self._session
         activity = [BotActivity(**item) for item in self._activity[-40:]]
@@ -1744,6 +2282,7 @@ class AutomatedPaperTradingService:
             current_symbol=session.symbol if session else None,
             current_interval=session.interval if session else None,
             current_range=session.range if session else None,
+            current_provider=session.provider if session else None,
             starting_balance=session.starting_equity if session else None,
             current_equity=(
                 float(info["equity"])
@@ -1772,11 +2311,18 @@ class AutomatedPaperTradingService:
             completed_trades=session.exits if session else [],
             activity=activity,
             stop_reason=session.stop_reason if session else None,
+            error=self._error or (session.error if session else None),
             data_source=session.source if session else "none",  # type: ignore[arg-type]
             provider_status=session.provider_status if session else "none",  # type: ignore[arg-type]
             provider_error=session.provider_error if session else None,
             last_source_change=session.last_source_change if session else None,
             latest_candle_complete=session.latest_candle_complete if session else None,
+            recent_signals=list(session.recent_signals[-10:]) if session else [],
+            last_mark_price=session.last_mark_price if session else None,
+            last_mark_source=session.last_mark_source if session else "none",
+            last_mark_at=session.last_mark_at if session else None,
+            last_mark_candle_time=session.last_mark_candle_time if session else None,
+            last_mark_error=session.last_mark_error if session else None,
             risk_notes=list(BOT_RISK_NOTES),
             disclaimer=BOT_DISCLAIMER,
         )

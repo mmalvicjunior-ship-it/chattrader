@@ -1,0 +1,9 @@
+# Optional PostgreSQL driver. SQLite remains the zero-config default and needs
+# nothing from this file. Install this only when DATABASE_URL points at
+# PostgreSQL/Neon:
+#
+#   python -m pip install -r requirements-postgres.txt
+#
+# The binary wheel ships a bundled libpq, so no system PostgreSQL client is
+# required on the host.
+psycopg[binary]>=3.1,<4

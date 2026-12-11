@@ -265,12 +265,16 @@ def _verify_deriv(payload: dict[str, Any]) -> VerifiedAccount:
     try:
         info = deriv_client.authorize_account(token)
     except DerivError as error:
+        # 400, not 401: the Chattrader session is valid — the supplied
+        # provider credential was rejected. Reserving 401 for session
+        # expiry lets the frontend show this message instead of treating
+        # it as a sign-out.
         raise AccountConnectionError(
             "Deriv rejected that token. Create a new API token with the "
             "read-only scope only (no trading, payments or admin access) "
             "and try again.",
             state="authorize_failed",
-            status_code=401,
+            status_code=400,
         ) from error
     is_virtual = info.get("is_virtual")
     account_type = "demo" if is_virtual is True else "real" if is_virtual is False else "unknown"
@@ -307,10 +311,12 @@ def _verify_kraken(payload: dict[str, Any]) -> VerifiedAccount:
     try:
         verified = kraken_client.verify_readonly_key(api_key, api_secret)
     except KrakenError as error:
+        # 400, not 401: see _verify_deriv — the session is valid; the
+        # supplied provider credential was rejected.
         raise AccountConnectionError(
             str(error),
             state="verification_failed",
-            status_code=401,
+            status_code=400,
         ) from error
     suffix = api_key[-4:] if len(api_key) >= 4 else ""
     return VerifiedAccount(

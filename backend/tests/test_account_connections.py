@@ -312,7 +312,9 @@ def test_deriv_rejected_and_missing_tokens_are_safe(two_users, fake_providers):
     alice, *_ = two_users
 
     rejected = _connect(alice, "deriv", {"api_token": "bad-token-9999"})
-    assert rejected.status_code == 401
+    # 400 (not 401): the session is valid; only the provider credential was
+    # rejected, so the frontend can show the message instead of signing out.
+    assert rejected.status_code == 400
     assert rejected.json()["detail"]["state"] == "authorize_failed"
     assert "bad-token-9999" not in rejected.text
     assert "secret-owner@example.com" not in rejected.text
@@ -391,7 +393,8 @@ def test_kraken_rejected_key_is_safe(two_users, fake_providers):
     response = _connect(
         alice, "kraken", {"api_key": "wrong-key", "api_secret": ALICE_KRAKEN_SECRET}
     )
-    assert response.status_code == 401
+    # 400 alongside the Deriv case: credential rejected, session still valid.
+    assert response.status_code == 400
     assert ALICE_KRAKEN_SECRET not in response.text
     assert _list(alice)["connections"] == []
 

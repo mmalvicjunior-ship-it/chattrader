@@ -76,14 +76,19 @@ const server = createServer(async (request, response) => {
     let body = await readFile(filePath);
     if (extname(filePath).toLowerCase() === ".html") {
       let html = body.toString("utf8");
+      // Replace only inside the meta tags' content attributes. A blanket
+      // replaceAll would also rewrite the token literal inside index.html's
+      // boot script comparison (`configuredApiBase === "__CHATTRADER_API_BASE_URL__"`),
+      // making that comparison trivially true whenever a base URL is
+      // injected and forcing a same-origin fallback on separate-port setups.
       html = html.replaceAll(
-        "__CHATTRADER_API_BASE_URL__",
-        apiBaseUrl,
+        'content="__CHATTRADER_API_BASE_URL__"',
+        `content="${apiBaseUrl}"`,
       );
       // Preview requires the explicit CHATTRADER_PREVIEW opt-in (see above).
       html = html.replaceAll(
-        "__CHATTRADER_PREVIEW__",
-        String(previewMode),
+        'content="__CHATTRADER_PREVIEW__"',
+        `content="${String(previewMode)}"`,
       );
       body = html;
     }

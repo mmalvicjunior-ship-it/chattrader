@@ -169,7 +169,7 @@ _PG_SCHEMA_SQL = (
     """,
 )
 
-_paper_schema = SchemaInitializer()
+_paper_schema = SchemaInitializer("paper")
 
 
 def reset_paper_schema_cache() -> None:

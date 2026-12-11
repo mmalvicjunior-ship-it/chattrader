@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.services.database import connect_postgres_with_retries
+from app.services.database import connect_postgres_with_retries, schema_create_lock_name
 from app.services.paper_storage import SCHEMA_VERSION, _PG_SCHEMA_SQL
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -76,6 +76,13 @@ def _connect(dsn: str, schema: str | None) -> Any:
     connection = connect_postgres_with_retries(dsn)
     if schema:
         with connection.cursor() as cursor:
+            # Same cross-process serialization as connect_postgres(): a
+            # transaction-scoped advisory lock prevents concurrent
+            # CREATE SCHEMA catalog races during simultaneous startups.
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (schema_create_lock_name(schema),),
+            )
             cursor.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
             cursor.execute(f'SET search_path TO "{schema}"')
         connection.commit()

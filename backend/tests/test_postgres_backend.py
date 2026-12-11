@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -268,6 +269,42 @@ def test_pg_concurrent_registration_creates_one_account(pg_schema):
     assert results.count("created") == 1
     assert results.count("duplicate") == 5
     assert store.count_users() == 1
+
+
+def test_pg_concurrent_schema_initialization(pg_schema):
+    """Simultaneous cold starts must serialize DDL, not race the catalogs.
+
+    Each worker uses a fresh SchemaInitializer (its own in-process cache),
+    modelling a separate serverless process. The transaction-scoped
+    advisory lock inside ensure() — plus the same guard around CREATE
+    SCHEMA in connect_postgres() — must let all workers succeed without
+    the pg_type unique violation seen in production.
+    """
+    from app.services.database import SchemaInitializer, connect_postgres
+    from app.services.provider_connections import _PG_SCHEMA_SQL
+
+    barrier = threading.Barrier(6)
+
+    def worker(_index: int) -> None:
+        initializer = SchemaInitializer("provider-connections")
+        connection = connect_postgres()
+        try:
+            barrier.wait(timeout=10)
+            initializer.ensure(_PG_SCHEMA_SQL, connection)
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(worker, range(6)))
+
+    connection = connect_postgres()
+    try:
+        row = connection.execute(
+            "SELECT COUNT(*) AS row_count FROM provider_connections"
+        ).fetchone()
+        assert row["row_count"] == 0
+    finally:
+        connection.close()
 
 
 # ---------------------------------------------------------------------------

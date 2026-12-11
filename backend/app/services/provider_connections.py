@@ -74,7 +74,7 @@ _PG_SCHEMA_SQL = (
     "ON provider_connections(user_id)",
 )
 
-_pg_schema = SchemaInitializer()
+_pg_schema = SchemaInitializer("provider-connections")
 _LEADING_ALPHA = re.compile(r"^[A-Za-z]{1,6}")
 
 

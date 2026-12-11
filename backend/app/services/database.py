@@ -221,6 +221,11 @@ class PgConnection:
         return False
 
 
+def schema_create_lock_name(schema: str) -> str:
+    """Advisory-lock key for schema creation (never contains connection data)."""
+    return f"chattrader:schema-create:{schema}"
+
+
 def connect_postgres() -> PgConnection:
     """Open one PostgreSQL connection with the optional search_path applied."""
     _require_psycopg()
@@ -232,6 +237,14 @@ def connect_postgres() -> PgConnection:
             if not _SQL_IDENTIFIER.fullmatch(schema):
                 raise RuntimeError("DATABASE_SCHEMA must be a plain SQL identifier.")
             with connection.cursor() as cursor:
+                # Serialize schema creation across processes (e.g. simultaneous
+                # serverless cold starts) with a transaction-scoped advisory
+                # lock; the commit below releases it. Without it, concurrent
+                # CREATE SCHEMA IF NOT EXISTS can race on the pg_type catalog.
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (schema_create_lock_name(schema),),
+                )
                 # The schema is a validated identifier, so quoting is sufficient.
                 cursor.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
                 cursor.execute(f'SET search_path TO "{schema}"')
@@ -244,20 +257,52 @@ def connect_postgres() -> PgConnection:
 
 
 class SchemaInitializer:
-    """Run idempotent DDL once per process/database/schema."""
+    """Run idempotent DDL once per process/database/schema.
 
-    def __init__(self) -> None:
+    The in-process lock only serializes threads of one process. Serverless
+    cold starts run in separate processes, so the DDL is additionally
+    serialized database-wide with a transaction-scoped advisory lock
+    (``pg_advisory_xact_lock``) taken as the first statement of the
+    initialization transaction and released by its commit. Concurrent
+    ``CREATE TABLE IF NOT EXISTS`` catalog races (previously observed as a
+    ``pg_type`` unique violation) therefore cannot overlap, and the lock is
+    always released on commit, rollback, or connection close — including
+    when a process dies mid-initialization.
+    """
+
+    def __init__(self, lock_name: str = "shared") -> None:
+        self._lock_name = lock_name
         self._lock = threading.Lock()
         self._done: set[tuple[Any, ...]] = set()
+
+    def _advisory_lock_key(self) -> str:
+        # The schema segment allows independent schemas to initialize in
+        # parallel; it never includes hosts, credentials, or the DSN.
+        return f"chattrader:schema-init:{self._lock_name}:{database_schema() or 'default'}"
 
     def ensure(self, statements: tuple[str, ...], connection: PgConnection) -> None:
         key = database_key()
         with self._lock:
             if key in self._done:
                 return
-            for statement in statements:
-                connection.execute(statement)
-            connection.commit()
+            try:
+                connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(?))",
+                    (self._advisory_lock_key(),),
+                )
+                for statement in statements:
+                    connection.execute(statement)
+                connection.commit()
+            except Exception:
+                # Roll the aborted initialization back so the connection is
+                # reusable and the lock is released; the failure is not
+                # cached, so a later retry can succeed. The original error
+                # propagates unchanged (no connection details are added).
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+                raise
             self._done.add(key)
 
     def reset(self) -> None:

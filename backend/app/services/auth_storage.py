@@ -135,7 +135,7 @@ _PG_SCHEMA_SQL = (
     """,
 )
 
-_auth_schema = SchemaInitializer()
+_auth_schema = SchemaInitializer("auth")
 
 
 class AuthError(Exception):

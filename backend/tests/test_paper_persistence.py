@@ -71,8 +71,12 @@ def test_connect_postgres_closes_connection_when_schema_setup_fails(monkeypatch)
         def __exit__(self, *_exc):
             return False
 
-        def execute(self, _sql):
-            raise RuntimeError("schema setup failed")
+        def execute(self, sql, _params=None):
+            # The advisory-lock statement now runs first during schema
+            # setup; fail at the CREATE SCHEMA step so this test keeps
+            # exercising the exact half-configured-connection path.
+            if "CREATE SCHEMA" in sql:
+                raise RuntimeError("schema setup failed")
 
     class FakeConnection:
         def cursor(self):

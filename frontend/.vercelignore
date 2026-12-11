@@ -1,0 +1,12 @@
+# Development-only files. The deployed static site needs only index.html,
+# src/, assets/ and vendor/, so exclude everything that is not runtime.
+tests/
+server.mjs
+package.json
+README.md
+logs/
+.vercel/
+.git/
+.gitignore
+.vercelignore
+*.log

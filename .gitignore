@@ -20,6 +20,10 @@ backend/data/
 *.db
 *.db-journal
 
+# Local dev-server logs
+backend/logs/
+frontend/logs/
+
 # Frontend
 node_modules/
 npm-debug.log*
@@ -29,3 +33,7 @@ npm-debug.log*
 .vscode/
 .idea/
 Thumbs.db
+
+.vercel
+.env*
+QA-results/

@@ -119,7 +119,15 @@ export function updateChatMessage(article, message = {}) {
 }
 
 export function formatMoney(value) {
-  return Number(value || 0).toLocaleString(undefined, {
+  if (
+    value === null
+    || value === undefined
+    || value === ""
+    || !Number.isFinite(Number(value))
+  ) {
+    return "—";
+  }
+  return Number(value).toLocaleString(undefined, {
     style: "currency",
     currency: "USD",
     minimumFractionDigits: 2,
@@ -216,6 +224,8 @@ export function renderTable(containerId, columns, rows, emptyText) {
     columns.forEach((column) => {
       const td = document.createElement("td");
       td.textContent = column.render ? column.render(row) : String(row[column.key] ?? "—");
+      const tone = typeof column.tone === "function" ? column.tone(row) : column.tone;
+      if (tone) td.className = `value-${tone}`;
       tr.append(td);
     });
     body.append(tr);
@@ -317,6 +327,10 @@ export function renderBotActivity(containerId, activities = [], emptyText = "No 
     "settings",
     "error",
     "source",
+    "pause",
+    "resume",
+    "reset",
+    "info",
   ]);
 
   activities.forEach((item) => {

@@ -12,6 +12,9 @@ Deriv adapter, so this integration adds no dependency.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -653,6 +656,95 @@ class KrakenTickStream:
                 transport.close()
             except Exception:  # noqa: BLE001 - cleanup must never mask a result
                 pass
+
+
+KRAKEN_PRIVATE_BALANCE_URL = "https://api.kraken.com/0/private/Balance"
+
+
+def _kraken_private_signature(api_secret: str, nonce: str, postdata: str) -> str:
+    digest = hashlib.sha256((nonce + postdata).encode("utf-8")).digest()
+    message = b"/0/private/Balance" + digest
+    signature = hmac.new(
+        base64.b64decode(api_secret), message, hashlib.sha512
+    ).digest()
+    return base64.b64encode(signature).decode("ascii")
+
+
+def verify_readonly_key(
+    api_key: str,
+    api_secret: str,
+    *,
+    opener: Any | None = None,
+    nonce: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Verify a user-supplied Kraken key with a signed private Balance call.
+
+    Kraken's documented private authentication is used exactly once, in
+    memory only: the key/secret are never logged, persisted or returned.
+    Only the returned asset *codes* are kept (balances are discarded
+    in-process and never exposed), so the caller can prove the key is a
+    genuine read-only credential without Chattrader reading funds. Users
+    must create the key with read/query permissions only — no trading,
+    funding or withdrawal permission is ever requested by Chattrader.
+    """
+    key = str(api_key or "").strip()
+    secret = str(api_secret or "").strip()
+    if (
+        not key
+        or len(key) > 512
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in key)
+    ):
+        raise KrakenError("Enter a valid Kraken API key.")
+    if not secret or len(secret) > 1024 or any(ch.isspace() for ch in secret):
+        raise KrakenError("Enter a valid Kraken API secret.")
+    try:
+        base64.b64decode(secret, validate=True)
+    except Exception as error:  # noqa: BLE001 - never echo the secret
+        raise KrakenError("Enter a valid Kraken API secret.") from error
+
+    nonce_value = str(nonce or int(time.time() * 1000))
+    postdata = urllib.parse.urlencode({"nonce": nonce_value})
+    request = urllib.request.Request(
+        KRAKEN_PRIVATE_BALANCE_URL,
+        data=postdata.encode("utf-8"),
+        headers={
+            "API-Key": key,
+            "API-Sign": _kraken_private_signature(secret, nonce_value, postdata),
+            "User-Agent": "educational-chart-analysis/1.0",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(request, timeout=timeout or _timeout()) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except KrakenError:
+        raise
+    except Exception as error:  # noqa: BLE001 - safe public reason only
+        reason = safe_error(error)
+        if isinstance(error, urllib.error.HTTPError) and error.code in {400, 401, 403}:
+            raise KrakenError(
+                "Kraken rejected this API key. Create a key with read/query "
+                "permissions only (no trading, funding or withdrawals) and "
+                "try again."
+            ) from error
+        raise KrakenError(reason) from error
+
+    if not isinstance(payload, dict):
+        raise KrakenError("Provider response could not be parsed.")
+    errors = payload.get("error") or []
+    if errors:
+        raise KrakenError(
+            "Kraken rejected this API key. Create a key with read/query "
+            "permissions only (no trading, funding or withdrawals) and try again."
+        )
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        raise KrakenError("Provider response could not be parsed.")
+    asset_codes = sorted(str(code) for code in result.keys())[:50]
+    return {"asset_codes": asset_codes, "asset_count": len(result)}
 
 
 def probe_connection() -> dict[str, Any]:

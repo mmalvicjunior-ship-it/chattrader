@@ -597,6 +597,112 @@ def latest_tick(symbol: str) -> MT5Tick:
     )
 
 
+def account_snapshot(mt5: Any | None = None) -> dict[str, Any]:
+    """Recognize the account the local terminal is logged in to (read-only).
+
+    Returns an honest state machine instead of inventing an account:
+
+    * ``package_missing`` - the official MetaTrader5 package is absent.
+    * ``terminal_not_installed`` - package present, no terminal64.exe found.
+    * ``terminal_not_running`` - terminal not initialized/running.
+    * ``terminal_disconnected`` - terminal running but not connected to its
+      broker server (log in inside the terminal).
+    * ``not_logged_in`` - terminal connected but no account is logged in.
+    * ``connected`` - a real account identity was read from the terminal.
+
+    Only login/server/company/currency/trade-mode recognition fields are
+    returned. Balance, equity, margin and every credential are deliberately
+    never read, returned or stored. Chattrader stays paper-trading only even
+    when the recognized terminal account is a real-money account.
+    """
+    if not package_available():
+        return {
+            "state": "package_missing",
+            "detail": (
+                "The official MetaTrader5 Python package is not installed in "
+                "this server's Python environment. Install a supported Python "
+                "3.10-3.12 environment with the MetaTrader5 package, then "
+                "install and start the MetaTrader 5 terminal."
+            ),
+            "account": None,
+        }
+    if not find_terminal_installations():
+        return {
+            "state": "terminal_not_installed",
+            "detail": (
+                "No local MetaTrader 5 terminal installation was detected on "
+                "this machine. Install MetaTrader 5 from your broker or "
+                "MetaQuotes, start it, and log in to your account inside the "
+                "terminal itself — Chattrader never asks for your MT5 password."
+            ),
+            "account": None,
+        }
+    module = mt5 if mt5 is not None else _import_module()
+    try:
+        _ensure_connection(module)
+    except MT5Error as error:
+        return {
+            "state": "terminal_not_running",
+            "detail": (
+                "MetaTrader 5 is installed but not running (or not initialized "
+                "by this server). Start the terminal and log in to a broker "
+                "account inside it, then try connecting again."
+            ),
+            "account": None,
+            "error": str(error),
+        }
+    with _connection_lock:
+        try:
+            terminal = module.terminal_info()
+        except Exception:  # noqa: BLE001 - recognition must stay honest
+            terminal = None
+        try:
+            account = module.account_info()
+        except Exception:  # noqa: BLE001
+            account = None
+    if terminal is not None and getattr(terminal, "connected", None) is False:
+        return {
+            "state": "terminal_disconnected",
+            "detail": (
+                "The MetaTrader 5 terminal is running but is not connected to "
+                "your broker server. In the terminal, check File > Login to "
+                "Trade Account and confirm your broker login there."
+            ),
+            "account": None,
+        }
+    login = getattr(account, "login", None) if account is not None else None
+    if not login:
+        return {
+            "state": "not_logged_in",
+            "detail": (
+                "The MetaTrader 5 terminal is running but no broker account is "
+                "logged in. Log in to your existing account inside the "
+                "terminal (File > Login to Trade Account), then try again. "
+                "Chattrader never collects or stores your MT5 password."
+            ),
+            "account": None,
+        }
+    trade_mode = getattr(account, "trade_mode", None)
+    return {
+        "state": "connected",
+        "detail": (
+            "The locally running MetaTrader 5 terminal reported a logged-in "
+            "broker account. Only masked account recognition is used; no "
+            "balance, order, deposit or withdrawal data is read, and "
+            "Chattrader trading stays simulated (paper) only."
+        ),
+        "account": {
+            "login": int(login),
+            "name": str(getattr(account, "name", "") or ""),
+            "server": str(getattr(account, "server", "") or ""),
+            "company": str(getattr(account, "company", "") or ""),
+            "currency": str(getattr(account, "currency", "") or ""),
+            "trade_mode": int(trade_mode) if isinstance(trade_mode, (int, float)) else None,
+            "is_demo": (int(trade_mode) == 0) if isinstance(trade_mode, (int, float)) else None,
+        },
+    }
+
+
 def describe_stream() -> dict[str, Any]:
     return {
         "supported": False,

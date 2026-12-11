@@ -1,0 +1,14 @@
+# Keep local databases, virtualenvs, and QA artifacts out of Vercel uploads.
+.git
+.venv
+backend/.venv
+**/__pycache__
+.pytest_cache
+backend/.pytest_cache
+backend/data
+backend/logs
+backend/tests
+frontend/tests
+frontend/server.mjs
+QA-results
+*.log

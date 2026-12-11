@@ -49,7 +49,7 @@ Application source lives only inside `frontend/` and `backend/`. The project roo
 
 ```powershell
 # 1. Go to this folder
-cd "C:\Users\Malvic\OneDrive\Desktop\chattrader\Python-Chart-Analysis-Bot"
+cd "path\to\Python-Chart-Analysis-Bot"
 
 # 2. Create and activate a virtual environment
 cd backend
@@ -66,7 +66,23 @@ If PowerShell blocks the activation script, run `Set-ExecutionPolicy -Scope Proc
 
 ## Running locally
 
-Use **two terminals**, both starting from the project root.
+The validated one-command launcher starts (or reuses) both servers, checks that the backend
+actually exposes the current routes and provider schema, and prints the URLs, health, database
+path, and implemented providers. From the project root:
+
+```powershell
+.\scripts\dev.ps1
+```
+
+Then open <http://localhost:5173> in your browser. Add `-Reload` if you want uvicorn to watch
+source files (`watchfiles` is included in `backend/requirements.txt`). Use an isolated paper
+database for QA without touching the default one:
+
+```powershell
+.\scripts\dev.ps1 -DatabasePath "$env:TEMP\chattrader-qa.sqlite3"
+```
+
+You can still run two terminals manually:
 
 Terminal 1 — backend API:
 
@@ -83,10 +99,25 @@ cd frontend
 npm start
 ```
 
-Then open <http://127.0.0.1:5173> in your browser.
-
 - API docs: <http://127.0.0.1:8000/docs>
 - Health check: <http://127.0.0.1:8000/api/health>
+- Frontend: <http://localhost:5173>
+
+### Troubleshooting: stale backend
+
+If the dashboard says the provider directory is missing implemented-provider details, or
+`/api/market/catalog` returns 404 while the frontend is current, an older backend process is
+still holding port 8000. This happened when `--reload` was started without `watchfiles` and an
+orphaned child kept the socket open after the parent died. Do **not** edit the registry to work
+around it:
+
+1. Run `.\scripts\dev.ps1`. It refuses to trust or duplicate a stale listener and prints the PID
+   to stop.
+2. Stop the reported PID: `Stop-Process -Id <PID> -Force`. If a multiprocessing child is still
+   listening, stop that PID too (check `netstat -ano | findstr :8000`).
+3. Rerun `.\scripts\dev.ps1` and reload the browser tab. The launcher verifies
+   `/api/providers` contains `implemented` / `supported_symbols` and `/api/market/catalog`
+   answers 200 before it reports success.
 
 ## Using the dashboard
 
@@ -288,12 +319,15 @@ session from the current virtual equity. Stop sets a stop event, archives the se
 the thread briefly. Duplicate start requests receive HTTP 409; stop is idempotent.
 
 Entries are long-only and deterministic. The bot rejects candles that are missing, stale,
-malformed, or shorter than 30 readings. It also skips conflicting evidence, bearish patterns in
-the latest three candles, high volatility, RSI outside 45-65, weak volume confirmation, or fewer
-than 7 of 9 documented checks. It fills at the latest selected-chart close through the existing
-paper account's `buy()`/`sell()` methods; fees and slippage are not simulated. One entry per
-candle, a 60-second cooldown, at most 2 open bot positions, and at most 4 entries per session
-prevent duplicate or excessive orders. Every entry, exit, and rejection records an explanation.
+malformed, or shorter than 30 readings. Hard blockers are a non-uptrend classification, bearish
+patterns in the latest three candles, high or insufficient volatility, or missing indicators.
+Mixed (conflicting) bullish and bearish evidence is a score deduction that withholds the
+agreement confirmation rather than an automatic veto. A buy needs at least 7 of 9 documented
+checks (6 of 8 when volume is unavailable). It fills at the latest selected-chart close through
+the existing paper account's `buy()`/`sell()` methods; fees and slippage are not simulated. One
+entry per candle, a 60-second cooldown, at most 2 open bot positions, and at most 4 entries per
+session prevent duplicate or excessive orders. Every entry, exit, and rejection records an
+explanation.
 
 Session P/L is marked to market: `realized account P/L since session start + unrealized P/L on
 current positions`, using the latest analysed close for the bot symbol. At `-$1.00` to `-$1.50`
@@ -344,9 +378,13 @@ epoch, duplicate candles, valid/conflicting signals, explained entries/exits, un
 realized session P/L, both risk stop policies, final archived risk metrics, manual restart,
 existing positions, market-data failures, invalid data/settings, history, and backend restart.
 Frontend tests cover chat payload context, safe pending/follow-up rendering, message capping,
-API headers/errors, source badges, bot controls, and DOM id consistency. Tests use deterministic
-fixtures and temporary databases; they never touch the real application database or use live
-market data.
+API headers/errors, source badges, bot controls, and DOM id consistency. Auth tests cover
+registration, duplicate and invalid input, login/logout, generic invalid-credential messages,
+session expiry, CSRF enforcement, bearer access, password/token hashing, login throttling, and
+production secret/cookie/CORS refusal. Isolation tests create two accounts against temporary
+databases and prove that paper balances, trades, positions, resets, bot settings, and demo
+lifecycle never cross accounts. Tests use deterministic fixtures and temporary databases; they
+never touch the real application database or use live market data.
 
 ## Paper-trading storage
 
@@ -354,33 +392,378 @@ Default location: `backend/data/paper_trading.sqlite3` (created automatically). 
 `PAPER_TRADING_DB_PATH` in the environment; relative paths are resolved from the backend folder.
 Database files are git-ignored. Only virtual funds are ever involved.
 
+SQLite remains the zero-configuration default. Setting `DATABASE_URL` to a PostgreSQL/Neon DSN
+switches the server to PostgreSQL instead; see [PostgreSQL / Neon backend](#postgresql--neon-backend-opt-in).
+
+## Accounts and authentication
+
+Every account is private. Registration and sign-in are public; the paper account, automated bot,
+and demo simulation APIs require a signed-in session.
+
+- Passwords are hashed with **scrypt** (salted, constant-time verification). Plaintext passwords
+  are never stored or returned.
+- Browsers receive an **HttpOnly** session cookie (`chattrader_session`) plus a readable
+  double-submit CSRF cookie (`chattrader_csrf`). Unsafe cookie-authenticated requests must send the
+  `X-CSRF-Token` header; the frontend does this automatically.
+- Session and CSRF tokens are stored only as keyed hashes. No token is ever returned in JSON.
+- Login throttling is persisted: 5 failures per email and 20 per IP by default, then a 15-minute
+  lockout. Unknown emails and wrong passwords share one generic message.
+- API clients and tests may use `Authorization: Bearer <token>` instead of cookies; bearer requests
+  do not require the CSRF header.
+
+Auth configuration (all optional locally; see `.env.example`):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AUTH_SECRET` | dev fallback | Key for hashing session/CSRF tokens. Required in production, ≥32 chars. |
+| `AUTH_DB_PATH` | `data/auth.sqlite3` | Users, sessions, and login-throttle database. |
+| `USER_DATA_ROOT` | `data/users` | Per-user paper and demo database root. |
+| `AUTH_SESSION_DAYS` | `30` | Session lifetime. |
+| `AUTH_COOKIE_SECURE` | `true` in production | Must be explicitly true in production. |
+| `AUTH_COOKIE_SAMESITE` | `lax` | Cookie SameSite policy. |
+| `CORS_ORIGINS` | local origins in development | Explicit HTTPS origins required in production. |
+| `TRUSTED_PROXY_IPS` | none | Trusted reverse-proxy IPs/networks; wildcard trust is rejected. |
+| `AUTH_MAX_FAILED_ATTEMPTS` / `AUTH_IP_MAX_FAILED_ATTEMPTS` | `5` / `20` | Login throttle thresholds. |
+| `AUTH_LOCKOUT_SECONDS` | `900` | Lockout duration. |
+| `DATABASE_URL` | unset (SQLite) | PostgreSQL/Neon DSN. When set, all storage uses PostgreSQL instead of SQLite. |
+| `DATABASE_SCHEMA` | unset (`public`) | Optional isolated PostgreSQL schema for all application tables. |
+| `TEST_DATABASE_URL` | unset | Test-only disposable PostgreSQL DSN; enables the opt-in PG suite. |
+
+Each real user gets independent files under `USER_DATA_ROOT/user-<id>/`:
+`paper_trading.sqlite3` and `demo_simulation.sqlite3`. A new account starts with its own
+**$10,000 virtual balance**, empty trade history, and its own demo lifecycle. There is no
+account-id parameter in the API, so one session can never read or write another user's data.
+The pre-authentication personal database in `backend/data/paper_trading.sqlite3` is left untouched
+and is **not** attached to new accounts.
+
+When `DATABASE_URL` is set, a user's paper and demo ledgers live in the same PostgreSQL database,
+scoped by `(user_id, namespace)` (`paper` or `demo`) instead of in per-user files. Authentication,
+sessions, and login throttling also move into PostgreSQL. Other users' rows are never read or
+written because every query is scoped to the authenticated user id.
+
+### Local development vs production
+
+Local development works without `AUTH_SECRET` using a clearly named fallback. Production
+(`APP_ENV=production` or `ENVIRONMENT=production`) requires a strong environment-provided
+`AUTH_SECRET`, `AUTH_COOKIE_SECURE=true`, at least one exact HTTPS `CORS_ORIGINS` entry,
+`TRUSTED_PROXY_IPS`, and absolute `AUTH_DB_PATH`, `USER_DATA_ROOT`, `PAPER_TRADING_DB_PATH`,
+and `DEMO_SIMULATION_DB_PATH` locations outside the checkout. The top-level database files must
+be separate from one another and from `USER_DATA_ROOT`. Wildcard CORS/proxy trust, malformed
+cookie settings, and HTTP CORS origins fail startup. Production email verification and password
+reset are not implemented; no paid email provider is configured.
+
+## PostgreSQL / Neon backend (opt-in)
+
+SQLite stays the default and needs no configuration. Setting `DATABASE_URL` to a PostgreSQL DSN
+(`postgresql://...` or `postgres://...`) switches the server to PostgreSQL. This path was added as a
+staged, reversible change for hosted deployments; it has **not** been deployed and is not a claim
+that hosted operation is production-ready.
+
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-postgres.txt   # psycopg driver, optional
+$env:DATABASE_URL = "postgresql://USER:PASSWORD@HOST/DBNAME?sslmode=require"
+```
+
+- **Schema.** One database holds everything. Authentication, sessions, and login throttling use
+  global tables. Paper and Demo ledgers are scoped by a `(user_id, namespace)` composite key where
+  `namespace` is `paper` or `demo`. `DATABASE_SCHEMA` may point every table at a dedicated schema
+  (created automatically) so tests or a Neon branch stay isolated from `public`.
+- **Isolation and safety.** Every ledger query and mutation is filtered by the authenticated
+  `user_id`, so one session cannot read or write another user's account. Fills run in one
+  transaction that first locks the account row with `SELECT ... FOR UPDATE NOWAIT`; lock contention
+  fails fast and is retried a bounded number of times before surfacing an error. Balances are
+  stored as `DOUBLE PRECISION` so the existing float arithmetic and starting balances are unchanged.
+- **Configuration validation is not weakened.** The production checks for `AUTH_SECRET`,
+  `AUTH_COOKIE_SECURE`, exact HTTPS `CORS_ORIGINS`, `TRUSTED_PROXY_IPS`, and cookie settings stay in
+  force. Only the four SQLite storage-path checks are skipped when `DATABASE_URL` is present. A
+  non-loopback database host must use `sslmode=require` (or stronger) in production; loopback hosts
+  are allowed without TLS so local tests work.
+- **Migration is explicit and reversible.** `app/services/migration.py` copies one existing SQLite
+  paper account into a PostgreSQL `(user, namespace)` scope. It opens the SQLite source read-only,
+  copies inside one transaction, and verifies every field before commit, so a failure leaves the
+  target untouched. It refuses to overwrite an existing scope unless `replace=True`, and
+  `rollback_paper_scope` deletes only the migrated scope. Run it directly; nothing migrates
+  automatically. Do not point it at the personal database or production credentials.
+
+```powershell
+# Example: migrate one account into a temporary/isolated target, then roll back
+python -c "from app.services.migration import migrate_paper_account; \
+print(migrate_paper_account('data/paper_trading.sqlite3', user_id=1, \
+dsn='postgresql://USER:PASSWORD@HOST/DB?sslmode=require', schema='staging'))"
+```
+
+- **Tests.** The PostgreSQL suite is opt-in and writes only to a disposable database. Point
+  `TEST_DATABASE_URL` at a temporary PostgreSQL database or an isolated Neon branch; each test
+  creates a unique schema and drops it afterwards.
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://postgres@127.0.0.1:55432/postgres"
+python -m pytest tests/test_postgres_backend.py -q
+```
+
+The local development run used **PGlite** (real PostgreSQL compiled to WebAssembly) because no Neon
+credentials were used. PGlite serialises its query queue, so the concurrency test proves the ledger
+invariants (no lost fills, non-negative balance, unique trade ids) but cannot prove that
+`FOR UPDATE NOWAIT` actually blocks a competing writer.
+
+The strict `FOR UPDATE NOWAIT` contention tests use two independent connections and only run against
+a real PostgreSQL server. They are skipped unless `TEST_DATABASE_STRICT_LOCK=1` is also set, because
+PGlite would serialise the second connection instead of returning `LockNotAvailable`. Run them
+against a disposable Neon branch, never production:
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://USER:PASSWORD@HOST/DB?sslmode=require"  # disposable branch
+$env:TEST_DATABASE_STRICT_LOCK = "1"
+python -m pytest tests/test_postgres_backend.py -q -k "real_lock or lock_retry"
+```
+
+Row-lock contention must be confirmed this way against a real PostgreSQL/Neon endpoint before relying
+on it; a PGlite-only run does not prove it.
+
 ## Deployment readiness
 
-This application is currently a **local-first project** and has **not** been deployed to any
-public host. The frontend is plain static files, but the backend is a long-lived FastAPI process
-with SQLite persistence and a background paper-trading worker. A serverless static-only host
-(for example, Vercel's static site hosting) cannot run that backend, database, or worker as-is.
+The application has not been deployed publicly. The frontend is static, but the backend is a
+long-lived FastAPI process with SQLite accounts and process-local Bot/Demo workers. It requires a
+durable mounted filesystem and exactly one backend worker/replica; startup fails closed before
+SQLite-backed API services import if required production configuration is unsafe. The production
+launcher is `backend/run_production.py`. Nothing connects to a broker or places real-money orders.
 
-Before any production hosting is considered, the following decisions are still required:
+The opt-in PostgreSQL backend removes the *durable local disk* requirement, but hosting is still not
+validated. See the hosting limitations below before treating any host as production-ready.
 
-- A backend host that supports a persistent Python process and a writable, durable database.
-- A persistent database location or managed database plan; the current SQLite file is local.
-- Explicit CORS configuration for the deployed frontend origin.
-- A public backend URL for the frontend's `window.CHART_APP_API_BASE_URL` setting.
-- A worker-compatible design for the automated paper-trading thread (or a scheduled-job design).
-- Confirmation that no credentials or secrets are required; this app intentionally uses none.
+## Production preparation checklist
 
-No deployment commands have been run, no hosting resources were created, and no production URL
-exists. Nothing in this repository connects to a broker or places real-money orders.
+1. Select an always-on Python host, durable mounted storage, a TLS-terminating reverse proxy, and
+   an HTTPS frontend domain. Set `TRUSTED_PROXY_IPS` to only the proxy's exact IPs/networks.
+   Set `BACKEND_HOST` to the proxy-reachable private interface (`0.0.0.0` only behind host
+   firewall/proxy restrictions; use loopback for a same-host proxy).
+2. Set `APP_ENV=production`, `AUTH_COOKIE_SECURE=true`, a unique `AUTH_SECRET` (at least 32
+   characters), and exact HTTPS `CORS_ORIGINS`.
+3. Choose durable storage. Either configure distinct absolute paths on the persistent mount for
+   `AUTH_DB_PATH`, `USER_DATA_ROOT`, `PAPER_TRADING_DB_PATH`, and `DEMO_SIMULATION_DB_PATH` (never
+   point these at the personal legacy database or the application checkout), **or** set
+   `DATABASE_URL` to a managed PostgreSQL/Neon database with `sslmode=require` and leave the SQLite
+   paths unset. Do not mix the two backends for one running deployment.
+4. Prefer one HTTPS origin: route frontend assets and `/api/*` through the reverse proxy to their
+   respective services. An unmodified static `index.html` uses its hosting origin for API calls
+   when no injected URL is present. Remove the local `http://127.0.0.1:8000` API-base setting
+   from production config for same-origin routing. If frontend/backend use separate origins, set
+   the HTTPS backend URL in the frontend API-base meta tag and allow the HTTPS frontend origin in
+   CORS. Keep `/api/health` available for readiness checks.
+5. From `backend/`, start with `python run_production.py`. Do not add workers or replicas:
+   locks, bot/demo state, and background tasks are process-local. A restart does not resume Bot
+   or Demo workers; graceful shutdown stops the Bot and pauses Demo without resetting accounts.
+6. Back up the auth database, all per-user databases, and separate legacy Paper/Demo databases
+   using SQLite's online backup API. Follow the verified backup/recovery procedure in
+   `backend/README.md`; keep backups outside the application volume and verify integrity and hashes.
 
-## Still pending / possible next steps
+### Single-origin deployment: Caddy + FastAPI + PostgreSQL/Neon (prepared, not deployed)
 
-- Verify authenticated GitHub access and the exact repository name before any push; no push has
-  been made and no remote repository has been created or confirmed.
-- Add automated browser-level UI tests and visual regression checks.
-- Add opt-in caching of historical data to reduce repeated network requests.
-- Add an optional dashboard control for resuming an intentionally paused bot session.
-- Decide on a backend host, persistent database, CORS origin, and worker model before deploying.
+The repository ships a single-origin deployment kit in `deploy/`. It has not been deployed or
+validated on a public host yet. The topology it targets is:
+
+```
+Browser --HTTPS/WSS--> Caddy --HTTP/WS--> FastAPI (exactly 1 worker) --TLS--> PostgreSQL/Neon
+                          |
+                          +-- static frontend (index.html, src/, assets/, vendor/)
+```
+
+Prepared files:
+
+| File | Purpose |
+| --- | --- |
+| `deploy/Caddyfile` | TLS, security headers, static frontend, `/api/*` HTTP + `/api/live/ticks` WebSocket proxy, active health check. |
+| `deploy/chattrader-backend.service` | systemd unit for the single-worker backend, `SIGTERM` graceful shutdown, filesystem hardening. |
+| `deploy/backend.env.example` | Production `EnvironmentFile` template (placeholders only, no secrets). |
+| `deploy/README.md` | Short operator runbook and health/WebSocket probes. |
+
+The examples assume Debian/Ubuntu, `/opt/chattrader` for the application, `/srv/chattrader/frontend`
+for static files, `/var/lib/chattrader` for optional SQLite storage, and `/etc/chattrader` for env
+files. Adjust paths consistently in the unit and Caddyfile if you choose different locations.
+
+1. **Create the service user and directories.**
+
+```bash
+sudo useradd --system --home /opt/chattrader --shell /usr/sbin/nologin chattrader
+sudo install -d -o chattrader -g chattrader /opt/chattrader/backend
+sudo install -d -o chattrader -g chattrader /srv/chattrader/frontend
+sudo install -d -o chattrader -g chattrader -m 0700 /var/lib/chattrader
+sudo install -d -o root -g chattrader -m 0750 /etc/chattrader
+```
+
+2. **Copy the code (never copy local databases or secrets) and install dependencies.**
+
+```bash
+# Run from the repository root. Excluded paths must not ship to the server.
+sudo rsync -a --exclude '.venv' --exclude 'backend/data' --exclude 'frontend/logs' \
+  ./ /opt/chattrader/
+sudo cp -a frontend/. /srv/chattrader/frontend/
+sudo -u chattrader python3 -m venv /opt/chattrader/backend/.venv
+sudo -u chattrader /opt/chattrader/backend/.venv/bin/pip install \
+  -r /opt/chattrader/backend/requirements.txt \
+  -r /opt/chattrader/backend/requirements-postgres.txt
+```
+
+3. **Configure the backend environment.**
+
+```bash
+sudo cp deploy/backend.env.example /etc/chattrader/backend.env
+sudo chmod 600 /etc/chattrader/backend.env
+sudoedit /etc/chattrader/backend.env
+```
+
+Set at minimum:
+
+- `APP_ENV=production`, `BACKEND_HOST=127.0.0.1`, `BACKEND_PORT=8000`.
+- `AUTH_SECRET` to a unique random value of at least 32 characters. Generate it locally with
+  `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`; never commit or reuse an example.
+- `AUTH_COOKIE_SECURE=true`, `AUTH_COOKIE_SAMESITE=lax` (same-origin, so do not use `none`).
+- `CORS_ORIGINS=https://<your-domain>` (required in production; the exact HTTPS origin).
+- `TRUSTED_PROXY_IPS=127.0.0.1,::1` because Caddy runs on the same host.
+- `DATABASE_URL=postgresql://USER:PASSWORD@HOST/DBNAME?sslmode=require` (or stronger) and
+  `DATABASE_SCHEMA=chattrader`.
+- Leave `CHART_APP_API_BASE_URL` unset so the browser uses its own origin.
+
+4. **Install and start the backend unit.**
+
+```bash
+sudo cp deploy/chattrader-backend.service /etc/systemd/system/chattrader-backend.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now chattrader-backend
+sudo systemctl status chattrader-backend
+```
+
+5. **Install Caddy and enable the site.** Use Caddy's official package repository, then copy the
+   prepared config and provide its environment variables through a systemd drop-in.
+
+```bash
+sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
+sudo install -d -m 0755 /etc/systemd/system/caddy.service.d
+sudo tee /etc/systemd/system/caddy.service.d/chattrader.conf >/dev/null <<'EOF'
+[Service]
+Environment=CHATTRADER_DOMAIN=app.example.com
+Environment=CHATTRADER_FRONTEND_ROOT=/srv/chattrader/frontend
+Environment=CHATTRADER_BACKEND=127.0.0.1:8000
+EOF
+sudo systemctl daemon-reload
+sudo CHATTRADER_DOMAIN=app.example.com \
+  CHATTRADER_FRONTEND_ROOT=/srv/chattrader/frontend \
+  CHATTRADER_BACKEND=127.0.0.1:8000 \
+  caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload-or-restart caddy
+```
+
+Caddy obtains and renews the TLS certificate automatically. The browser loads the frontend and calls
+`/api/*` on the same origin, preserving `Secure`, `HttpOnly`, and `SameSite=Lax` cookies. Caddy's
+`reverse_proxy` upgrades `/api/live/ticks` WebSocket connections and `flush_interval -1` prevents
+response buffering; no separate WebSocket server is needed.
+
+6. **Verify health and the WebSocket handshake.**
+
+```bash
+curl -fsS https://app.example.com/api/health
+curl -fsSI https://app.example.com/
+curl -i -N -H "Connection: Upgrade" -H "Upgrade: websocket" \
+  -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: SGVsbG8sIHdvcmxkIQ==" \
+  https://app.example.com/api/live/ticks
+```
+
+The last command is a handshake probe; a `101 Switching Protocols` response confirms the upgrade.
+Caddy also polls `/api/health` every 30 seconds as an active upstream check.
+
+#### PostgreSQL/Neon requirements
+
+- Create a **free Neon project** and copy the **pooled** connection string (the host containing
+  `-pooler`) with `sslmode=require`. Use the direct string only for manual migrations, which this
+  project does not run automatically.
+- Every non-loopback `DATABASE_URL` must use `sslmode=require` (or `verify-ca`/`verify-full`) in
+  production; startup fails otherwise. Install `backend/requirements-postgres.txt` (`psycopg`).
+- Tables are created idempotently at startup. **Do not run migration scripts against production**;
+  `app/services/migration.py` is an explicit, opt-in tool and is not invoked by the server.
+- Neon Free computes scale to zero after five minutes idle and resume in a few hundred milliseconds.
+  This does not stop the in-process Bot/Demo workers, but the first database query after idle is
+  slower. Free limits (December 2026): 100 CU-hours per project per month, 1 GB storage per project,
+  5 GB egress per project. Monitor usage; exceeding a limit suspends compute until the next month.
+- Neon Free provides a six-hour instant-restore window and one manual snapshot. Take a snapshot
+  before any schema or data change, and keep an off-provider backup of valuable data.
+
+#### Graceful shutdown and persistent data
+
+`systemctl stop chattrader-backend` sends `SIGTERM`; Uvicorn stops accepting connections, the
+FastAPI lifespan stops the Bot and pauses Demo without resetting accounts, and the unit allows 30
+seconds before a forced stop. Run exactly one worker and one replica. With PostgreSQL, persistence
+is managed by Neon; with the SQLite fallback, all four storage paths must be absolute, outside the
+checkout, on a persistent volume, and backed up with SQLite's online backup API as described in
+`backend/README.md`.
+
+#### Free hosting options (verified December 2026)
+
+The prepared stack runs on any Linux VM with a public IP and inbound WebSocket support. The honest
+constraint is that no verified provider offers **always-on compute + WebSockets + persistent storage
++ no credit card + $0** simultaneously:
+
+- **Neon Free (database):** $0, no card reported, 100 projects, pooled connections, scale-to-zero.
+  This is the recommended persistent database for any host below.
+- **Oracle Cloud Always Free (compute):** 2 × AMD micro (1 GB) or up to 2 OCPU / 12 GB Ampere A1,
+  200 GB block storage, always-on and WebSocket-capable. A card is normally required for identity
+  verification (not charged unless you upgrade), capacity varies by region, and Oracle may reclaim
+  instances that stay below its idle thresholds. Best fit for this Caddy + FastAPI stack if a card
+  is acceptable; keep off-host backups.
+- **Render Free (compute):** no card, supports WebSockets, but spins down after 15 minutes without
+  traffic, cannot attach a persistent disk, and its free Postgres expires after 30 days. With Neon
+  it can host a demo, but spin-down stops the in-process Bot/Demo workers, so it is **not suitable
+  for continuous automation**.
+- **Koyeb Free:** closed to new sign-ups as of late 2026 and requires a card; the free instance
+  scales to zero after one hour and cannot use volumes. Not recommended.
+- **Self-hosted existing hardware:** the only no-card, always-on option if you already own the
+  machine and electricity. Put Caddy in front for TLS and either forward ports or use a tunnel; a
+  public hostname/certificate still requires a domain, which is not free.
+
+The free-hosting notes above supersede the earlier generic guidance. No host, public URL, or cloud
+account has been configured, and nothing in `deploy/` has been deployed.
+
+### Hosting architecture and limitations (prepared, not yet validated)
+
+The single-origin `deploy/` kit addresses the cookie and WebSocket constraints in principle, but it
+has not been run on a public host. These constraints still apply to any deployment:
+
+- **Render free web services sleep.** A free Render web service spins down after inactivity and
+  cold-starts on the next request. While asleep the process is stopped, so the in-process Bot and
+  Demo workers do **not** run. After a cold start or restart, Bot and Demo are **not** resumed
+  automatically; the Bot stops and the Demo pauses, and the user must restart them. Account data is
+  preserved (in Neon when `DATABASE_URL` is set), but continuous automation during sleep must not be
+  claimed. A worker per user cannot run while the single process is asleep.
+- **Process-local workers.** Bot and Demo state lives in the backend process. A restart, redeploy,
+  or free-tier sleep interrupts them. Running more than one replica would split state and is
+  unsupported; keep exactly one backend worker/replica.
+- **Cookies need a single origin.** Session and CSRF cookies are `Secure`, `SameSite=Lax`, and
+  `HttpOnly`. Serving the static frontend and the API from different registrable domains breaks
+  cookie delivery under modern browser policies. Route frontend assets and `/api/*` through one
+  HTTPS origin via a reverse proxy, and set `CORS_ORIGINS` to that exact HTTPS origin (production
+  requires at least one entry, even when it is same-origin). Do not rely on `AUTH_COOKIE_DOMAIN` to
+  bridge unrelated hosts.
+- **Live WebSockets need proxy support.** The live market stream upgrades to WebSocket. It requires
+  a host/proxy that forwards `Upgrade`/`Connection` headers and does not buffer the connection.
+  Caddy's `reverse_proxy` handles this, but **Vercel rewrites do not proxy WebSocket upgrades**, so a
+  Vercel-hosted frontend that rewrites `/api/*` to Render is not sufficient on its own. Terminate
+  the WebSocket on the same backend origin, or use a proxy that explicitly supports WebSocket
+  upgrades.
+- **Single host vs split hosts.** Given the cookie and WebSocket constraints, one host that serves
+  both the static frontend and the API on the same HTTPS origin (with Neon as the database when a
+  durable managed store is wanted) is simpler and safer than Vercel + Render + Neon. The prepared
+  `deploy/Caddyfile` implements this single-origin layout; the Vercel + Render + Neon combination
+  remains unvalidated and adds cross-origin cookie and WebSocket failure modes.
+
+## Remaining production decisions
+
+- Choose and provision the host, persistent volume, HTTPS domains, and trusted proxy addresses.
+- Arrange off-host SQLite backups and test recovery before storing real user account data.
+- Email verification and password reset remain unimplemented; accounts currently use local
+  email/password credentials and cannot self-serve a forgotten password.
+- Automated browser-level authentication tests and visual regression checks are not yet part of
+  the frontend test suite.
 
 ## Educational disclaimer
 

@@ -1,0 +1,10 @@
+# Vercel serverless runtime dependencies for the FastAPI function.
+# Mirrors backend/requirements.txt plus the PostgreSQL driver
+# (backend/requirements-postgres.txt), minus test/dev-only tools
+# (pytest, httpx, watchfiles) and the local uvicorn launcher, which the
+# Vercel Python runtime replaces.
+fastapi>=0.115,<1.0
+pandas>=2.2,<4.0
+numpy>=2.0,<3.0
+pydantic>=2.8,<3.0
+psycopg[binary]>=3.1,<4

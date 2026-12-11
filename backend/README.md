@@ -226,9 +226,11 @@ unsupported market selections still stop explicitly instead of retrying.
 
 Each evaluation calls `get_ohlcv()`, validates at least 30 fresh OHLCV rows, reuses
 `build_analysis()` and `build_evidence_items()`, then applies a fixed 9-check strategy. Hard
-blockers are conflicting evidence, a bearish pattern in the latest three candles, high
-volatility, or missing indicators; at least 7 checks must agree before a long-only simulated buy
-is submitted through `PaperTradingAccount.buy()`. Exits use `sell()` when trend/momentum/RSI or
+blockers are a non-uptrend classification, a bearish pattern in the latest three candles, high or
+insufficient volatility, or missing indicators. Mixed (conflicting) bullish/bearish evidence is a
+score deduction that withholds the agreement confirmation, not an automatic blocker. At least 7
+checks must agree (6 of 8 when volume is unavailable) before a long-only simulated buy is
+submitted through `PaperTradingAccount.buy()`. Exits use `sell()` when trend/momentum/RSI or
 bearish evidence reverses. Each candle is processed once, entries have a 60-second cooldown, and
 caps of 2 open positions and 4 entries per session prevent runaway virtual orders. Every entry,
 exit, and rejection includes a plain-language explanation in capped in-memory activity.
@@ -320,3 +322,10 @@ card. It may work for a hobby deployment if resources are available, but is
 not a dependable production guarantee. A self-hosted always-on machine with
 tested off-host backups is the only no-hosting-fee option in the current
 SQLite design. No host has been selected or configured.
+
+When `DATABASE_URL` points at PostgreSQL/Neon, local disk persistence is not
+required. A single-origin Caddy + FastAPI deployment kit (Caddyfile, systemd
+unit, and environment template, with one Uvicorn worker and active health
+checks) is prepared under `deploy/`; see the top-level README section
+"Single-origin deployment: Caddy + FastAPI + PostgreSQL/Neon". Nothing has been
+deployed.

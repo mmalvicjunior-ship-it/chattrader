@@ -8,8 +8,10 @@ validation.
 Strategy summary (all decisions are rule based and repeatable):
 * Long-only entries on the selected symbol/timeframe.
 * Require at least 30 valid, reasonably fresh candles.
-* Hard blockers: conflicting evidence, a bearish pattern in the latest three
-  candles, high volatility, or insufficient indicator values.
+* Hard blockers: a bearish pattern in the latest three candles, high volatility,
+  a non-uptrend classification, or insufficient indicator values. Mixed
+  (conflicting) evidence is a score deduction that withholds the agreement
+  confirmation, not an automatic veto.
 * A bullish entry needs at least 7 of 9 transparent checks to agree.
 * Fill price is the latest close of the selected chart; fees and slippage are
   not simulated.
@@ -130,7 +132,8 @@ BOT_RISK_NOTES = [
 
 _FRESHNESS_NOTE = (
     "No trade is placed when candles are missing, stale, invalid, or when the indicator "
-    "history is too short. Conflicting or low-confidence signals are skipped with an explanation."
+    "history is too short. Mixed or low-confidence signals are explained and scored; they "
+    "withhold confirmation rather than overriding the documented safety blockers."
 )
 
 
@@ -512,8 +515,24 @@ def evaluate_signal(
 
     evidence_categories = [_field(item, "category") for item in (evidence or [])]
     bullish_count = evidence_categories.count("bullish")
+    bearish_count = evidence_categories.count("bearish")
     if "conflicting" in evidence_categories:
-        hard_blockers.append("Evidence is conflicting; the bot skips mixed signals.")
+        # Mixed evidence is a caution, not an automatic veto. The safety checks
+        # above already require an uptrend, aligned averages, positive momentum,
+        # a non-bearish candle pattern, and calm volatility. Treating "any
+        # bullish and any bearish observation coexist" as a hard stop made valid
+        # uptrends structurally impossible to trade on real synthetic-index data
+        # (a conflict appears in the overwhelming majority of windows), so the
+        # agreement confirmation is withheld and counted as a deduction instead.
+        notes.append(
+            "Bullish-leaning and bearish-leaning observations coexist, so the "
+            "agreement confirmation is withheld. This is a score deduction, not a "
+            "hard safety stop; the other safety checks still apply."
+        )
+        informational.append(
+            f"Evidence is mixed ({bullish_count} bullish vs {bearish_count} bearish "
+            "observations), so the agreement check was not awarded."
+        )
     elif bullish_count < 2:
         informational.append(
             f"Only {bullish_count} bullish evidence item(s) were available."

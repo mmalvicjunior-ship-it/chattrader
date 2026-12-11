@@ -20,6 +20,7 @@ from app.services.auth_storage import (
 # their process-wide SQLite-backed compatibility services.
 validate_auth_configuration()
 
+from app.api import account_connections as account_connections_api
 from app.api import analysis as analysis_api
 from app.api import auth as auth_api
 from app.api import bot as bot_api
@@ -34,6 +35,7 @@ from app.api import paper as paper_api
 from app.services.bot_trading import bot as legacy_bot
 from app.services.database import using_postgres
 from app.services.demo_simulation import demo_simulation as legacy_demo_simulation
+from app.services.provider_connections import get_provider_connection_store
 from app.services.user_services import (
     initialize_user_data_root,
     shutdown_user_services,
@@ -46,6 +48,8 @@ async def lifespan(_app: FastAPI):
     validate_auth_configuration()
     initialize_user_data_root()
     get_auth_store().initialize()
+    # Additive masked-connection registry; existing auth data is preserved.
+    get_provider_connection_store().initialize()
     try:
         yield
     finally:
@@ -104,6 +108,7 @@ app.add_middleware(
 
 app.include_router(health_api.router)
 app.include_router(auth_api.router)
+app.include_router(account_connections_api.router)
 app.include_router(integrations_api.router)
 app.include_router(live_api.router)
 app.include_router(market_api.router)

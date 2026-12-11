@@ -160,6 +160,38 @@ test("live client validates ticks, suppresses duplicates and reports live state"
   client.stop();
 });
 
+test("restarting an active identical market does not open a duplicate stream", () => {
+  resetClock();
+  FakeSocket.instances = [];
+  const { client } = makeClient();
+
+  client.start(target);
+  const first = FakeSocket.instances[0];
+  first.open();
+  client.start({ ...target });
+
+  assert.equal(FakeSocket.instances.length, 1);
+  assert.equal(first.closed, false);
+  client.stop();
+});
+
+test("live client preserves distinct same-time trades and rejects replayed or older ticks", () => {
+  resetClock();
+  FakeSocket.instances = [];
+  const { client, ticks } = makeClient();
+
+  client.start(target);
+  const socket = FakeSocket.instances[0];
+  socket.open();
+  socket.message({ type: "tick", epoch: 100, quote: 10, trade_id: "trade-a", volume: 0.2 });
+  socket.message({ type: "tick", epoch: 100, quote: 10, trade_id: "trade-b", volume: 0.3 });
+  socket.message({ type: "tick", epoch: 101, quote: 11, trade_id: "trade-a", volume: 0.2 });
+  socket.message({ type: "tick", epoch: 99, quote: 9, trade_id: "trade-c", volume: 0.5 });
+
+  assert.deepEqual(ticks.map((tick) => tick.trade_id), ["trade-a", "trade-b"]);
+  client.stop();
+});
+
 test("live client marks stale data when no valid tick arrives", () => {
   resetClock();
   FakeSocket.instances = [];
@@ -207,6 +239,28 @@ test("live client reconnects on close, switches targets and cleans up on stop", 
   advance(20000);
   assert.equal(FakeSocket.instances.length, countAfterStop);
   assert.equal(statuses.at(-1).status, "disconnected");
+});
+
+test("live client keeps retrying after repeated temporary disconnects", () => {
+  resetClock();
+  FakeSocket.instances = [];
+  const { client, statuses } = makeClient();
+
+  client.start(target);
+  for (let attempt = 0; attempt < 7; attempt += 1) {
+    FakeSocket.instances.at(-1).fail();
+    advance(8000);
+  }
+
+  assert.equal(FakeSocket.instances.length, 8);
+  assert.ok(statuses.some((status) => status.status === "reconnecting"));
+  assert.ok(!statuses.some((status) => status.status === "unavailable"));
+
+  const recoveredSocket = FakeSocket.instances.at(-1);
+  recoveredSocket.open();
+  recoveredSocket.message({ type: "status", status: "live" });
+  assert.equal(client.status, "live");
+  client.stop();
 });
 
 test("live client carries Kraken provider attribution on statuses and ticks", () => {

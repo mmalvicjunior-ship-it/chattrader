@@ -53,9 +53,12 @@ test("dashboard labels live, demo, fallback, and unavailable sources safely", ()
   assert.ok(dashboard.includes("values may be delayed"));
   assert.ok(dashboard.includes("Deriv candles have no volume"));
   assert.ok(dashboard.includes("Kraken public market data"));
+  assert.ok(dashboard.includes("Stale historical data"));
+  assert.ok(dashboard.includes("The latest historical candle is stale"));
   assert.ok(dashboard.includes("Kraken supplies volume"));
-  assert.ok(dashboard.includes("LIVE_PROVIDERS"));
   assert.ok(dashboard.includes("provider-select"));
+  assert.ok(dashboard.includes("api.getProviderDirectory()"));
+  assert.ok(dashboard.includes("state.providerDirectory"));
   assert.ok(!dashboard.includes("Validated Deriv tick at"));
   assert.ok(!dashboard.includes("Public data unavailable · demo fallback"));
   assert.ok(!/guaranteed real[- ]time/i.test(dashboard));
@@ -69,7 +72,8 @@ test("provider selector defaults to Deriv and offers Kraken opt-in", () => {
   assert.match(selector[1], /<option value="kraken">/);
   assert.ok(index.includes("Deriv is the default; Kraken supports curated crypto pairs."));
   assert.ok(dashboard.includes('provider: provider ? provider.value : "deriv"'));
-  assert.ok(dashboard.includes("providerSelect.addEventListener(\"change\", () => loadMarketAndAnalysis())"));
+  assert.ok(dashboard.includes("applyProviderChange(event.target.value)"));
+  assert.ok(dashboard.includes("loadProviderDirectory"));
 });
 
 test("timeframe selector offers the backend-supported 4h aggregation", () => {

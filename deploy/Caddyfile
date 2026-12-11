@@ -1,0 +1,76 @@
+# Chattrader single-origin production configuration (Caddy v2).
+#
+# Layout this file expects:
+#   https://<CHATTRADER_DOMAIN>/            -> static frontend (index.html, src/, assets/, vendor/)
+#   https://<CHATTRADER_DOMAIN>/api/*       -> FastAPI (HTTP)
+#   wss://<CHATTRADER_DOMAIN>/api/live/ticks -> FastAPI (WebSocket upgrade)
+#
+# Caddy obtains and renews the TLS certificate for CHATTRADER_DOMAIN
+# automatically. The FastAPI process must bind to a private loopback address
+# and must run with exactly one worker (see run_production.py).
+#
+# Environment variables (set them for the Caddy process, e.g. via a systemd
+# drop-in with EnvironmentFile=/etc/chattrader/caddy.env):
+#   CHATTRADER_DOMAIN         Public hostname, e.g. app.example.com
+#   CHATTRADER_FRONTEND_ROOT  Absolute path to the frontend directory
+#   CHATTRADER_BACKEND        FastAPI address, e.g. 127.0.0.1:8000
+#
+# Do not put database credentials or private addresses in this file.
+{
+	# The admin API is not needed on the public host; disable it.
+	admin off
+}
+
+# Caddy serves HTTPS automatically. For local testing the default hostname
+# "localhost" uses Caddy's internal CA; in production set a real domain.
+{$CHATTRADER_DOMAIN:localhost} {
+	encode zstd gzip
+
+	# Security headers. HSTS is scoped to this host only (no includeSubDomains)
+	# so sibling subdomains are not affected.
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# All API routes, including the live WebSocket stream.
+	#
+	# Caddy's reverse_proxy performs WebSocket upgrades transparently
+	# (Upgrade/Connection are handled by the proxy), so no custom header_up
+	# rules are required. flush_interval -1 disables response buffering so
+	# streamed responses and WebSocket frames are forwarded immediately.
+	handle /api/* {
+		reverse_proxy {$CHATTRADER_BACKEND:127.0.0.1:8000} {
+			# Active health check against the backend's liveness endpoint.
+			health_uri /api/health
+			health_interval 30s
+			health_timeout 5s
+
+			flush_interval -1
+
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 60s
+			}
+		}
+	}
+
+	# Everything else is the static vanilla-JavaScript frontend. The app is a
+	# single index.html; it does not need a catch-all rewrite. Missing files
+	# return 404 instead of being masked by index.html.
+	handle {
+		root * {$CHATTRADER_FRONTEND_ROOT:/srv/chattrader/frontend}
+		file_server
+	}
+
+	# Caddy logs to journald/stderr by default when run as a service.
+	log {
+		output stderr
+		format console
+		level INFO
+	}
+}

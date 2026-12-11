@@ -39,3 +39,24 @@ test("activity CSS classes use a fixed allow-list", () => {
   assert.ok(ui.includes('activityType = allowedTypes.has(rawType) ? rawType : "info"'));
   assert.ok(!ui.includes('bot-activity-${String(item.type'));
 });
+
+test("bot start errors are displayed in both feedback areas", () => {
+  const feedback = functionBody(dashboard, "function setBotFeedback", "function visibility");
+  assert.ok(feedback.includes('setText("bot-feedback", message)'));
+  assert.ok(feedback.includes('setText("overview-bot-feedback", message)'));
+
+  const start = functionBody(dashboard, "async function handleBotStart", "async function handleBotStop");
+  assert.ok(start.includes("catch (error)"));
+  assert.ok(start.includes("setBotFeedback(error.message)"));
+  assert.ok(index.includes('id="bot-feedback"'));
+  assert.ok(index.includes('id="overview-bot-feedback"'));
+});
+
+test("bot status displays its last successful evaluation and strategy signal", () => {
+  for (const id of ["bot-last-evaluated", "bot-last-signal", "bot-last-signal-detail"]) {
+    assert.ok(index.includes(`id="${id}"`), `${id} is missing from the bot dashboard`);
+    assert.ok(dashboard.includes(`"${id}"`), `${id} is not updated from bot status`);
+  }
+  assert.ok(dashboard.includes("session.last_evaluated_at"));
+  assert.ok(dashboard.includes("session.last_signal"));
+});

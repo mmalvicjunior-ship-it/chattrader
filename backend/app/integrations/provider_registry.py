@@ -203,11 +203,11 @@ class DerivProvider:
             capabilities={
                 "historical_candles": True,
                 "live_ticks": True,
-                "account_info": False,
+                "account_info": True,
                 "demo_account_documented": True,
                 "order_placement": False,
             },
-            credentials="None. Public market data only; no token or account is used.",
+            credentials="None for public market data. Optional existing-account recognition uses a read-only-scoped token once (never stored).",
             cost=(
                 "Free public endpoint today. Deriv documents limits and reserves the "
                 "right to change them; no permanent access is promised."
@@ -306,11 +306,11 @@ class KrakenProvider:
             capabilities={
                 "historical_candles": True,
                 "live_ticks": True,
-                "account_info": False,
+                "account_info": True,
                 "demo_account_documented": False,
                 "order_placement": False,
             },
-            credentials="None. Public market data only; no token or account is used.",
+            credentials="None for public market data. Optional existing-account recognition uses a read/query-only API key once (never stored).",
             cost=(
                 "Free public endpoints today. Kraken documents the endpoints as "
                 "unauthenticated and may change availability; no permanent access is promised."
@@ -586,14 +586,22 @@ class _LocalTerminalProvider:
 class MetaTrader5Provider(_LocalTerminalProvider):
     """Native read-only MT5 adapter using the official terminal package."""
 
+    capabilities: dict[str, bool] = {
+        "historical_candles": True,
+        "live_ticks": False,
+        "account_info": True,
+        "demo_account_documented": True,
+        "order_placement": False,
+    }
     client = mt5_client
     provider_id = MT5_PROVIDER_ID
     provider_name = MT5_PROVIDER
     connection_type = "local_terminal_api"
     documentation = "https://www.mql5.com/en/docs/python_metatrader5"
     credentials = (
-        "No credentials are collected by Chattrader. A locally installed, running "
-        "MetaTrader 5 terminal logged in to a broker demo account is required."
+        "No MT5 password is ever collected by Chattrader. A locally installed, "
+        "running MetaTrader 5 terminal logged in to a broker account inside "
+        "the terminal itself is recognized read-only (masked login only)."
     )
     cost = (
         "No Chattrader fee. MetaQuotes documents the Python integration without a "

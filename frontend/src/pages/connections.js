@@ -1,8 +1,15 @@
-// External trading platform discovery hub with two implemented read-only providers.
-// This module never connects to a broker, stores credentials, places an order, or
-// claims a provider is connected until a real public market-data request succeeds.
+// External trading platform discovery hub with five implemented read-only market-data
+// adapters. Market-data status is claimed only after a real request succeeds; local
+// MetaTrader adapters stay "unavailable" until a running terminal or bridge answers.
+// Existing-account recognition (MetaTrader 5 local terminal, Deriv read-only token,
+// Kraken read/query-only key) is verified once by the backend and stored only as a
+// masked identity — secrets are never kept, and no provider can trade from here.
 
 import {
+  activateProviderAccount,
+  connectProviderAccount,
+  disconnectProviderAccount,
+  getAccountConnections,
   getDerivIntegrationStatus,
   getProviderDirectory,
   getProviderStatus,
@@ -17,29 +24,41 @@ export const PLATFORMS = [
     category: "Forex & CFD",
     logo: "./assets/platforms/metatrader5.ico",
     logoSource: "https://www.metatrader5.com/",
-    description: "Multi-asset desktop, web and mobile terminal from MetaQuotes with an official Python bridge for terminal data.",
+    description: "Multi-asset desktop terminal from MetaQuotes whose official Python bridge supplies Chattrader with read-only symbol discovery, quote snapshots and historical candles from a locally running terminal.",
     markets: ["Forex", "Stocks", "Indices", "Commodities", "Crypto"],
     website: "https://www.metatrader5.com/en",
-    docs: "https://www.metatrader5.com/en/metaeditor/help/development/python",
+    docs: "https://www.mql5.com/en/docs/python_metatrader5",
     demoUrl: "https://www.metatrader5.com/en/terminal/help/startworking/acc_open",
     demo: true,
-    demoNote: "Demo accounts are opened through MetaQuotes brokers and are documented in the official terminal help.",
-    api: "Official MetaTrader5 Python package for reading terminal data and calling terminal functions.",
-    apiLabel: "Official Python integration",
-    readOnly: "Technically possible through the official terminal API using read-only investor access supplied by a broker.",
-    compatibility: "Medium — requires a locally installed terminal and broker-specific connection details.",
-    status: "Demo available",
-    readiness: 3,
-    overview: "MetaTrader 5 is a widely used multi-asset trading terminal. MetaQuotes publishes an official Python integration that can request quote and historical data from a running terminal, which makes it a realistic future research target for read-only market analysis.",
-    methods: ["Official Python terminal bridge", "MQL5 Expert Advisors / scripts", "Broker-provided demo accounts"],
+    demoNote: "Demo accounts are opened through MetaQuotes brokers. Chattrader never collects your MT5 password; it recognizes only the account already logged in inside your local terminal.",
+    api: "The official MetaTrader5 Python package reads discovered symbols, quote snapshots and historical OHLC from a running local terminal, and can recognize the logged-in account's login/server/company. No order or trade endpoint is called.",
+    apiLabel: "Implemented official Python bridge (read-only)",
+    readOnly: "Yes — symbol discovery, quotes, historical candles and masked account recognition (login suffix, server, company, currency) only. No balance, order, deposit or withdrawal data is read.",
+    compatibility: "Implemented — requires the official package and a locally running MetaTrader 5 terminal logged in to a broker; availability depends on that terminal.",
+    status: "Supported",
+    readiness: 5,
+    integration: "metatrader-5",
+    integrationNote: "Local MetaTrader 5 terminal data implemented · read-only snapshots · masked account recognition · no trading access",
+    integrationSummary: "MetaTrader 5 local terminal market data",
+    timeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk", "1mo"],
+    capabilities: {
+      historical_candles: true,
+      live_ticks: false,
+      account_info: true,
+      demo_account_documented: true,
+      order_placement: false,
+    },
+    overview: "Chattrader reads MetaTrader 5 through MetaQuotes' official Python package and only from a terminal running on this machine. It discovers the symbols that terminal exposes, requests on-demand quote snapshots and validated historical OHLC candles, and labels every snapshot with its provider and timestamp. Connection status becomes connected only after a real terminal request succeeds; with no package, terminal or broker session it stays unavailable and no different provider is substituted. Account recognition reads only the login/server/company the terminal is already logged in with (masked in Chattrader); there is no persistent tick stream, credential collection or order access.",
+    methods: ["Official MetaTrader5 Python package", "Local terminal symbol discovery", "On-demand quote and historical OHLC snapshots", "Provider-aware cache and stale detection", "Explicit unavailable state without substitution"],
     limitations: [
-      "Requires a desktop terminal process and a broker server connection.",
-      "Available instruments and history depth depend on the broker.",
-      "Demo access is broker-specific, not a single global Chattrader demo.",
-      "No credentials are requested or stored in this discovery build.",
+      "Requires a locally installed, running MetaTrader 5 terminal and the official Python package in a supported Python environment.",
+      "Symbols, history depth and quote freshness depend on the broker and terminal session; nothing is invented when they are unavailable.",
+      "Snapshots only: Chattrader does not open a persistent live tick stream for MetaTrader 5.",
+      "Your MT5 password is never requested; recognition stores only a masked login suffix, and no balance, order, deposit or withdrawal data is read or stored.",
+      "If the terminal or package is unavailable, explicit errors are shown instead of substituting Deriv, Kraken or Yahoo data.",
     ],
-    retrieve: ["Symbol metadata", "Historical OHLC candles", "Current quote snapshots", "Read-only account summaries if separately authorised"],
-    development: ["Terminal lifecycle and local bridge design", "Broker/server configuration research", "Read-only data normalisation", "Consent and credential-handling review before any implementation"],
+    retrieve: ["Discovered terminal symbols and native codes", "Validated historical OHLC candles", "Current quote snapshots on demand", "Provider attribution, timestamps, status and last error"],
+    development: ["Official package and terminal detection", "Read-only symbol discovery and native code resolution", "Strict candle and quote validation", "Snapshot cache, stale detection and honest unavailable states", "Separate MT4 and MT5 registry adapters"],
   },
   {
     id: "metatrader-4",
@@ -47,29 +66,41 @@ export const PLATFORMS = [
     category: "Forex & CFD",
     logo: "./assets/platforms/metatrader4.ico",
     logoSource: "https://www.metatrader4.com/",
-    description: "Legacy MetaQuotes forex terminal with MQL4 automation, but no official public REST or WebSocket API for external applications.",
-    markets: ["Forex", "Indices", "Commodities", "Crypto"],
+    description: "Legacy MetaQuotes forex terminal whose bundled read-only MQL4 file-bridge expert advisor supplies Chattrader with local symbol discovery, quote snapshots and historical candles.",
+    markets: ["Forex", "Stocks", "Indices", "Commodities", "Crypto"],
     website: "https://www.metatrader4.com/en",
     docs: "https://docs.mql4.com/",
     demoUrl: "https://www.metatrader4.com/en/trading-platform/open-demo",
     demo: true,
-    demoNote: "Official demo accounts are documented and available through participating brokers.",
-    api: "MQL4 Expert Advisors and scripts are documented; there is no official general-purpose external web API.",
-    apiLabel: "MQL4 automation only",
-    readOnly: "Not established through an official external API. Any bridge would need independent verification.",
-    compatibility: "Low — automation is terminal-bound and broker-dependent.",
-    status: "Research required",
-    readiness: 1,
-    overview: "MetaTrader 4 remains common in forex, but its automation model is based on MQL4 programs inside the terminal. Unlike MetaTrader 5, it does not expose a documented official Python data bridge suitable for this application, so compatibility has not been established.",
-    methods: ["MQL4 Expert Advisors / scripts", "Broker-provided demo accounts"],
+    demoNote: "Demo accounts are opened through participating brokers. Chattrader collects no login and reads only the files the bundled read-only bridge writes.",
+    api: "A bundled MQL4 expert advisor writes read-only status, symbol, quote-response and candle files inside the terminal's MQL4/Files folder. Chattrader validates every file and never sends orders or credentials through the bridge.",
+    apiLabel: "Implemented read-only MQL4 file bridge",
+    readOnly: "Yes — the included expert advisor only writes market-data files and cannot trade. Chattrader never reads account, order, deposit or withdrawal data.",
+    compatibility: "Implemented — requires a locally running MetaTrader 4 terminal with the bundled bridge EA attached to a chart; coverage depends on that terminal.",
+    status: "Supported",
+    readiness: 5,
+    integration: "metatrader-4",
+    integrationNote: "Local MetaTrader 4 bridge implemented · read-only snapshots · no account or trading access",
+    integrationSummary: "MetaTrader 4 local terminal bridge market data",
+    timeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk", "1mo"],
+    capabilities: {
+      historical_candles: true,
+      live_ticks: false,
+      account_info: false,
+      demo_account_documented: true,
+      order_placement: false,
+    },
+    overview: "MetaTrader 4 has no official external data API, so Chattrader uses the bundled read-only MQL4 bridge expert advisor. Once the EA is compiled and attached in a locally running terminal, it publishes a heartbeat, discovered symbols and requested quote/candle files under MQL4/Files. Chattrader validates the files, labels snapshots with their provider and timestamps, and reports connected only after a real bridge request succeeds. The EA contains no trading functions; no credentials, account details, balances, deposits, withdrawals or orders are exchanged. Snapshot-only: no persistent tick stream is opened.",
+    methods: ["Bundled read-only MQL4 expert advisor", "Local heartbeat and symbol discovery files", "Validated quote and historical OHLC file requests", "Provider-aware cache and stale detection", "Explicit unavailable state without substitution"],
     limitations: [
-      "No official public REST or WebSocket data API.",
-      "Any local bridge would be custom work tied to a terminal instance.",
-      "Crypto availability is broker-specific and often CFD-based.",
-      "No read-only integration path has been verified.",
+      "Requires a locally installed, running MetaTrader 4 terminal with Chattrader_ReadOnly_Bridge.mq4 compiled and attached to a chart.",
+      "Symbols, history depth and heartbeat freshness depend on the broker, terminal and EA; nothing is fabricated when the bridge is absent or stale.",
+      "Snapshots only: Chattrader does not open a persistent live tick stream through the bridge.",
+      "The bundled EA has no order functions; Chattrader requests no MetaTrader login, password, account, deposit or withdrawal data.",
+      "If the bridge is missing or stale, explicit errors are shown instead of substituting Deriv, Kraken or Yahoo data.",
     ],
-    retrieve: ["Potential future symbol and OHLC access through a verified local adapter"],
-    development: ["Confirm a supported read-only transport", "Define a safe local adapter boundary", "Broker compatibility testing", "Security review before any credential handling"],
+    retrieve: ["Discovered bridge symbols and native codes", "Validated historical OHLC candles", "Current quote snapshots on demand", "Provider attribution, heartbeat age, timestamps, status and last error"],
+    development: ["Read-only MQL4 bridge protocol and schema validation", "Heartbeat, staleness and reconnection detection", "Strict candle and quote validation", "Provider-aware cache and honest unavailable states", "Separate MT4 and MT5 registry adapters"],
   },
   {
     id: "ctrader",
@@ -113,24 +144,25 @@ export const PLATFORMS = [
     docs: "https://developers.deriv.com/docs/data/ticks-history/",
     demoUrl: "https://developers.deriv.com/docs/intro/api-overview",
     demo: true,
-    demoNote: "Official documentation states users receive a default demo account and documents demo-balance reset workflows. Chattrader does not use any account.",
-    api: "Official public WebSocket ticks_history and ticks calls return validated historical OHLC candles and live quotes with no authentication, token, app registration, or brokerage account.",
+    demoNote: "Official documentation states users receive a default demo account and documents demo-balance reset workflows. Public market data uses no account; optional recognition below can recognize your Deriv login read-only.",
+    api: "Official public WebSocket ticks_history and ticks calls return validated historical OHLC candles and live quotes with no authentication, token, app registration, or brokerage account. Separately, the documented authorize call can recognize an existing account from a read-only-scope token.",
     apiLabel: "Implemented public WebSocket (read-only)",
-    readOnly: "Yes — Chattrader uses only public market-data calls. No account, order, balance, deposit, withdrawal, or leverage endpoint is used.",
+    readOnly: "Yes — public market data uses only public calls, and optional account recognition uses only the documented authorize call. No order, balance, deposit, withdrawal, or leverage endpoint is used.",
     compatibility: "High — implemented, rate-limit paced and verified against the free public market-data endpoint.",
     status: "Supported",
     readiness: 5,
     integration: "deriv",
-    integrationNote: "Read-only market data implemented · no account or trading access",
+    integrationNote: "Read-only market data implemented · optional read-only account recognition · no trading access",
+    integrationSummary: "Deriv public market data",
     timeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk", "1mo"],
-    overview: "Deriv publishes a free public WebSocket endpoint for market data. Chattrader uses it for a curated set of Deriv-facing symbols, with strict candle validation, source attribution, short-lived caching and Yahoo Finance or labelled demo fallback. Validated ticks update only the chart's current candle; indicators stay on completed historical candles. The connection badge reflects real requests only; no private credential is ever requested.",
+    overview: "Deriv publishes a free public WebSocket endpoint for market data. Chattrader uses it for a curated set of Deriv-facing symbols, with strict candle validation, source attribution, short-lived caching and Yahoo Finance or labelled demo fallback. Validated ticks update only the chart's current candle; indicators stay on completed historical candles. The connection badge reflects real requests only. No credential is needed for market data; optional account recognition below uses a read-only-scope token once to authorize and then discards it.",
     methods: ["Public WebSocket ticks_history", "Public WebSocket tick subscription", "Historical OHLC and live tick validation", "Cached and paced requests", "Yahoo Finance / labelled demo fallback"],
     limitations: [
       "Only approved Deriv-facing symbols are enabled; existing stocks and forex pairs keep their established behaviour.",
       "Deriv candles do not include volume, so volume indicators are unavailable for these feeds.",
       "Weekly and monthly candles are aggregated locally from complete daily Deriv candles and do not receive tick updates.",
       "Unauthenticated WebSocket calls are documented at 220 requests per minute; Chattrader caches, paces and reuses one stream per browser socket.",
-      "No brokerage account, token, password, order, deposit or withdrawal is used.",
+      "No brokerage account, token, password, order, deposit or withdrawal is used. Optional existing-account recognition below is separate: a read-only token is used once to authorize, then discarded.",
     ],
     retrieve: ["Validated historical OHLC candles", "Native 1m to 1d candles", "Validated public live ticks for the current candle", "Locally aggregated weekly/monthly candles", "Last verified request status for this server process"],
     development: ["Public endpoint request/response handling", "Strict OHLC and timestamp validation", "Rate-limit pacing and short-lived cache", "Provider attribution and honest fallback labelling", "Bounded live socket lifecycle and stale detection"],
@@ -147,17 +179,25 @@ export const PLATFORMS = [
     docs: "https://docs.kraken.com/api/docs/rest-api/get-ohlc-data",
     demoUrl: "https://docs.kraken.com/",
     demo: false,
-    demoNote: "Kraken does not offer a separate public demo API for this read-only integration; Chattrader requests no account and supplies no credentials.",
-    api: "The unauthenticated Spot REST /public/OHLC endpoint returns validated candles, and the public v2 WebSocket trade channel streams matched trades. No API key, account, order, deposit or withdrawal endpoint is used.",
+    demoNote: "Kraken does not offer a separate public demo API for this read-only integration. Public data supplies no credentials; optional recognition below verifies a read/query-only key once and discards it.",
+    api: "The unauthenticated Spot REST /public/OHLC endpoint returns validated candles, and the public v2 WebSocket trade channel streams matched trades. Separately, Kraken's signed private authentication can verify a read/query-only API key; no order, deposit or withdrawal endpoint is used.",
     apiLabel: "Implemented public REST + WebSocket (read-only)",
-    readOnly: "Yes — Chattrader uses only public market-data endpoints. No account, order, balance, deposit, withdrawal or leverage endpoint is used.",
+    readOnly: "Yes — public market data uses only public endpoints, and optional key verification uses only a signed Balance read whose values are discarded. No order, deposit, withdrawal or leverage endpoint is used, and balances are never returned to the browser.",
     compatibility: "High — implemented for curated USD crypto pairs with native 1m to 1d candles, bounded history, provider attribution and live current-candle updates.",
     status: "Supported",
     readiness: 5,
     integration: "kraken",
-    integrationNote: "Read-only market data implemented · no account or trading access",
+    integrationNote: "Read-only market data implemented · optional read-only account recognition · no trading access",
+    integrationSummary: "Kraken public market data",
     timeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk"],
-    overview: "Kraken publishes a free public OHLC endpoint and a public v2 trade stream. Chattrader uses them for a curated set of USD crypto symbols with strict candle validation, short-lived caching and explicit provider attribution. Public trades update only the chart's current candle; indicators stay on completed historical candles. Kraken does not expose a calendar-month candle through this endpoint, so 1mo is rejected instead of being mislabelled. The status badge reflects real requests only; no private credential is ever requested.",
+    capabilities: {
+      historical_candles: true,
+      live_ticks: true,
+      account_info: true,
+      demo_account_documented: false,
+      order_placement: false,
+    },
+    overview: "Kraken publishes a free public OHLC endpoint and a public v2 trade stream. Chattrader uses them for a curated set of USD crypto symbols with strict candle validation, short-lived caching and explicit provider attribution. Public trades update only the chart's current candle; indicators stay on completed historical candles. Kraken does not expose a calendar-month candle through this endpoint, so 1mo is rejected instead of being mislabelled. The status badge reflects real requests only. No credential is needed for market data; optional account recognition below verifies a read/query-only key once and discards it.",
     methods: ["Public REST OHLC candles", "Public v2 trade subscription", "OHLC and trade validation", "Short-lived cache and explicit provider routing", "Honest unavailable state instead of silent substitution"],
     limitations: [
       "Only curated USD crypto symbols are enabled for Kraken; the default Deriv path and existing stock/forex behaviour are unchanged.",
@@ -165,10 +205,53 @@ export const PLATFORMS = [
       "Kraken's 1wk candle is a rolling 10080-minute interval, not a calendar-aligned week; 1mo is not supported.",
       "The newest REST candle is the current, not-yet-committed interval and is never used for bot decisions.",
       "Live trades update the current chart candle only; indicators keep using completed historical candles.",
-      "No Kraken account, token, password, order, deposit or withdrawal is used.",
+      "No Kraken account, token, password, order, deposit or withdrawal is used for market data. Optional recognition below uses a read/query-only key once, then discards it; balances are never returned.",
     ],
     retrieve: ["Validated historical OHLCV candles", "Up to 720 recent candles per supported interval", "Validated public trades for the current candle", "Last verified historical request status for this server process", "Bounded live-stream status with stale detection"],
     development: ["Public REST and WebSocket request handling", "Strict OHLC, trade timestamp and duplicate validation", "Native interval and symbol mapping", "Provider-aware cache and honest status labelling", "Bounded live socket lifecycle and cleanup"],
+  },
+  {
+    id: "yahoo-finance",
+    name: "Yahoo Finance",
+    category: "Historical data",
+    logo: "./assets/platforms/yahoo.svg",
+    logoSource: "https://finance.yahoo.com/",
+    description: "Public finance charts whose unauthenticated chart endpoint supplies Chattrader with delayed historical OHLC candles for curated stocks, indices, crypto, commodities and forex symbols only.",
+    markets: ["Stocks", "Indices", "Crypto", "Commodities", "Forex"],
+    website: "https://finance.yahoo.com/",
+    docs: "https://finance.yahoo.com/",
+    demoUrl: "",
+    demo: false,
+    demoNote: "Yahoo Finance charts are public, but Chattrader has no demo environment, account or token for this endpoint; all delayed historical requests are read-only.",
+    api: "An unauthenticated public chart endpoint returns delayed historical OHLC snapshots. Chattrader uses it only as a read-only source with validation, source labels and short-lived caching; there is no live tick subscription, account, order or authenticated endpoint.",
+    apiLabel: "Unofficial public chart endpoint (delayed, read-only)",
+    readOnly: "Yes — delayed historical chart data only. No live ticks, account, token, password, order, deposit or withdrawal endpoint is used.",
+    compatibility: "High — implemented for curated symbols as delayed historical snapshots with provider attribution, validation and explicit no-live-ticks labelling.",
+    status: "Supported",
+    readiness: 5,
+    integration: "yahoo-finance",
+    integrationNote: "Delayed historical charts implemented · read-only · no live ticks, credentials or orders",
+    integrationSummary: "delayed Yahoo Finance historical charts",
+    timeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk", "1mo"],
+    capabilities: {
+      historical_candles: true,
+      live_ticks: false,
+      account_info: false,
+      demo_account_documented: false,
+      order_placement: false,
+    },
+    overview: "Yahoo Finance publishes public chart pages, but Chattrader deliberately uses only a narrow, unofficial read-only endpoint. It fetches delayed historical OHLC candles for a curated set of stocks, indices, crypto, commodities and forex symbols. Every snapshot is labelled and cached briefly; there is no live tick stream, no account or token, and no order, balance or deposit access. Delays and availability are outside Chattrader's control, so delayed values are never presented as live prices.",
+    methods: ["Unofficial public chart request for delayed historical OHLC", "Strict candle and timestamp validation", "Short-lived cache with request timeouts", "Provider attribution and delayed-data labelling", "No tick subscription or authenticated endpoint"],
+    limitations: [
+      "Values may be delayed and are labelled as historical snapshots; they are never presented as live ticks or live prices.",
+      "No live ticks: no WebSocket, tick subscription or current-candle update is implemented for Yahoo Finance.",
+      "No credentials: no Yahoo account, token, password, API key or broker login is requested or stored.",
+      "No orders: no account, balance, deposit, withdrawal or order endpoint is used.",
+      "The chart endpoint is unofficial; there is no documented no-auth quota and availability can change without notice.",
+      "No separate demo environment is used; public historical charts are read only.",
+    ],
+    retrieve: ["Validated but potentially delayed historical OHLC candles", "Curated stocks, indices, crypto, commodities and forex symbols", "Source label and timestamp for each snapshot", "Last verified historical request status for this server process"],
+    development: ["Curated symbol and native code mapping", "Late and partial candle validation", "Delayed-data labelling and cache policy", "Registry-backed status and capability reporting"],
   },
   {
     id: "oanda",
@@ -331,6 +414,13 @@ function supportedPlatforms() {
   return PLATFORMS.filter((platform) => platform.status === "Supported");
 }
 
+function joinSummaries(items) {
+  const values = (items || []).filter(Boolean);
+  if (values.length <= 1) return values[0] || "";
+  if (values.length === 2) return `${values[0]} and ${values[1]}`;
+  return `${values.slice(0, -1).join(", ")} and ${values[values.length - 1]}`;
+}
+
 const CONNECTION_LABELS = {
   connected: "Connected (verified)",
   not_tested: "Not tested",
@@ -348,6 +438,10 @@ const CONNECTION_CLASSES = {
 };
 
 function connectionLabel(status) {
+  if (status && typeof status === "object") {
+    if (status.implemented === false || status.status === "not_implemented") return "NOT IMPLEMENTED";
+    return CONNECTION_LABELS[status.status] || "Not tested";
+  }
   return CONNECTION_LABELS[status] || "Not tested";
 }
 
@@ -396,7 +490,10 @@ function freshnessFor(status) {
   return Math.max(0, (Date.now() - timestamp) / 1000);
 }
 
-function liveStreamLabel(stream) {
+function liveStreamLabel(stream, status) {
+  if (status?.capabilities?.live_ticks === false || stream?.supported === false) {
+    return "Not implemented (historical-only)";
+  }
   if (stream?.active) return `Active · ${stream.last_symbol || "symbol unavailable"}`;
   const state = stream?.status;
   if (state === "connecting") return "Inactive (connecting)";
@@ -416,11 +513,28 @@ function capabilityText(status) {
         ? "Live ticks documented (not enabled in charts)"
         : "Live ticks enabled in charts"
     );
+  } else if (capabilities.live_ticks === false) {
+    labels.push("No live ticks");
   }
-  if (capabilities.account_info) labels.push("Read-only account info documented");
+  if (capabilities.account_info) labels.push("Existing account recognition (read-only)");
+  else if (capabilities.account_info === false) labels.push("No account access");
   if (capabilities.demo_account_documented) labels.push("Demo environment documented");
   labels.push("Order placement disabled");
   return labels.join(" · ");
+}
+
+function dataModeText(status) {
+  if (status?.implemented === false) return "No data connection implemented";
+  if (String(status?.connection_type || "").startsWith("local_terminal")) {
+    return "Local terminal snapshots only (no live tick stream)";
+  }
+  if (status?.capabilities?.live_ticks === false || status?.streaming?.supported === false) {
+    return "Historical snapshots only (delayed; no live ticks)";
+  }
+  if (status?.streaming?.enabled_in_charts === false) {
+    return "Historical snapshots (live ticks documented, not enabled in charts)";
+  }
+  return "Historical snapshots + live tick updates";
 }
 
 function fallbackConnectionStatus(platform) {
@@ -432,7 +546,8 @@ function fallbackConnectionStatus(platform) {
 
 const CONNECTION_TYPES = {
   kraken: "public_https",
-  "metatrader-5": "local_terminal_bridge",
+  "yahoo-finance": "public_https",
+  "metatrader-5": "local_terminal_api",
   "metatrader-4": "local_terminal_bridge",
   ctrader: "authenticated_websocket",
   oanda: "authenticated_rest",
@@ -450,7 +565,7 @@ function derivProviderStatus() {
     capabilities: {
       historical_candles: true,
       live_ticks: true,
-      account_info: false,
+      account_info: true,
       demo_account_documented: true,
       order_placement: false,
     },
@@ -472,7 +587,7 @@ function derivProviderStatus() {
           ?? derivStatus.streaming?.enabled_in_charts) !== false,
     },
     documentation: "https://developers.deriv.com/docs/intro/api-overview/",
-    credentials: "None. Public market data only; no token or account is used.",
+    credentials: "None for public market data. Optional account recognition uses a read-only-scope token once; it is never stored.",
     cost: "Free public endpoint today; limits can change without notice.",
   };
 }
@@ -480,21 +595,27 @@ function derivProviderStatus() {
 function statusForPlatform(platform) {
   if (platform.id === "deriv") return derivProviderStatus();
   const descriptor = providerDirectory.get(platform.id);
+  const capabilities = descriptor?.capabilities || platform.capabilities || {};
+  const streaming = capabilities.live_ticks
+    ? descriptor?.streaming || {}
+    : { supported: false, enabled: false, note: "No live tick stream is implemented for this provider." };
+  const implemented = Boolean(platform.integration);
   const fallback = {
     provider_id: platform.id,
     provider: platform.name,
     status: fallbackConnectionStatus(platform),
-    detail: platform.integration
+    detail: implemented
       ? "Status has not been checked in this browser session."
-      : platform.status,
-    implemented: Boolean(platform.integration),
-    capabilities: descriptor?.capabilities || {},
+      : `NOT IMPLEMENTED — Chattrader has no read-only adapter for ${platform.name} (${platform.status}).`,
+    implemented,
+    capabilities,
     last_success_at: null,
     last_error: null,
-    markets: platform.markets,
-    timeframes: platform.timeframes || [],
+    markets: descriptor?.markets || platform.markets,
+    timeframes: descriptor?.timeframes || platform.timeframes || [],
     connection_type: descriptor?.connection_type || CONNECTION_TYPES[platform.id] || "not_available",
-    documentation: platform.docs,
+    streaming,
+    documentation: descriptor?.documentation || platform.docs,
     credentials: descriptor?.credentials || "None are requested or stored by Chattrader.",
     cost: descriptor?.cost || "No paid plan is used by Chattrader.",
   };
@@ -545,7 +666,7 @@ function renderConnectionStatus(platform) {
   const badge = make(
     "span",
     `connection-status-badge ${connectionClass(status.status)}`,
-    connectionLabel(status.status)
+    connectionLabel(status)
   );
   badge.id = statusId(prefix, "connection-badge");
   wrap.append(badge);
@@ -591,9 +712,7 @@ function renderConnectionStatus(platform) {
   addConnectionFact(
     facts,
     "Data mode",
-    status.streaming?.enabled_in_charts === false
-      ? "Historical snapshots"
-      : "Historical snapshots + live tick updates",
+    dataModeText(status),
     statusId(prefix, "data-mode")
   );
   addConnectionFact(
@@ -626,7 +745,7 @@ function renderConnectionStatus(platform) {
     addConnectionFact(
       facts,
       "Live tick stream",
-      liveStreamLabel(status.streaming),
+      liveStreamLabel(status.streaming, status),
       statusId(prefix, "live-stream")
     );
     addConnectionFact(
@@ -668,7 +787,11 @@ function renderConnectionStatus(platform) {
       "p",
       "fine-print",
       status.implemented
-        ? "Test connection makes one real, read-only public historical-candle request. Live ticks start from the chart and stay read-only. It never logs in, requests a token or password, or places an order."
+        ? String(status.connection_type || "").startsWith("local_terminal")
+          ? "Test connection makes one real, read-only request to the local terminal or bridge and only reports connected when it succeeds. No login, token, password, account or order is used; snapshots only, no live tick stream."
+          : status.capabilities?.live_ticks === false
+            ? "Test connection makes one real, read-only public historical-candle request. This provider is delayed historical-only: no live ticks start from the chart. It never logs in, requests a token or password, or places an order."
+            : "Test connection makes one real, read-only public historical-candle request. Live ticks start from the chart and stay read-only. It never logs in, requests a token or password, or places an order."
         : "No credential-free connection is implemented for this provider. The test action stays disabled; no password, token or order request is made."
     )
   );
@@ -680,7 +803,7 @@ function updateStatusDom(platform, status) {
   const badge = document.getElementById(statusId(prefix, "connection-badge"));
   if (!badge) return;
   badge.className = `connection-status-badge ${connectionClass(status.status)}`;
-  badge.textContent = connectionLabel(status.status);
+  badge.textContent = connectionLabel(status);
   setText(statusId(prefix, "connection-detail"), status.detail || "Status is unavailable.");
   setText(statusId(prefix, "provider"), status.provider || platform.name);
   setText(statusId(prefix, "readiness"), platform.status);
@@ -690,6 +813,7 @@ function updateStatusDom(platform, status) {
   setText(statusId(prefix, "markets"), (status.markets || []).join(", ") || "Not available");
   setText(statusId(prefix, "timeframes"), (status.timeframes || []).join(", ") || "Not available");
   setText(statusId(prefix, "connection-type"), status.connection_type || "Not available");
+  setText(statusId(prefix, "data-mode"), dataModeText(status));
   setText(statusId(prefix, "freshness"), formatFreshness(freshnessFor(status)));
   setText(statusId(prefix, "last-success"), formatConnectionTime(status.last_success_at));
   setText(statusId(prefix, "last-error"), status.last_error || "None");
@@ -701,7 +825,7 @@ function updateStatusDom(platform, status) {
         : "No verified request yet"
     );
     setText(statusId(prefix, "success-count"), String(status.success_count || 0));
-    setText(statusId(prefix, "live-stream"), liveStreamLabel(status.streaming));
+    setText(statusId(prefix, "live-stream"), liveStreamLabel(status.streaming, status));
     setText(
       statusId(prefix, "live-last-tick"),
       status.streaming?.last_success_at
@@ -844,6 +968,477 @@ async function runProviderTest(platform) {
   }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Existing-account connection (read-only/paper only)
+//
+// The backend verifies an account the user already owns and stores only a
+// masked identity per signed-in user. This UI never receives a balance, never
+// stores a secret in the browser, offers no connect action for providers that
+// cannot genuinely recognize an account (MT4 bridge, Yahoo historical feed,
+// planned providers), and clears every secret field immediately after submit.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const ACCOUNT_PROVIDER_IDS = new Set(["metatrader-5", "deriv", "kraken"]);
+
+const ACCOUNT_FALLBACK_DETAIL = {
+  "metatrader-5":
+    "Uses the account already logged in inside your locally running MetaTrader 5 terminal. Chattrader never asks for your MT5 password and stores only a masked recognition (login suffix, server and company).",
+  deriv:
+    "Paste a Deriv API token created with the read-only scope only (no trading, payments or admin scopes). It is used once to authorize and recognize your account, then discarded — never stored or shown again.",
+  kraken:
+    "Paste a Kraken API key/secret pair created with read/query permissions only (no trading, funding or withdrawal permissions). The pair is used once to verify the key, then discarded — never stored, and your balances are never returned to the browser.",
+  "metatrader-4":
+    "The MetaTrader 4 read-only bridge EA publishes market data only; it deliberately does not publish account identity, so Chattrader cannot genuinely recognize an MT4 account yet. MT4 market data still works when the bridge EA is running in your terminal.",
+  "yahoo-finance":
+    "Yahoo Finance is a historical market-data source only. It has no Chattrader trading account to connect, and no account connection is offered for it.",
+};
+
+let accountConnections = [];
+let accountCapabilities = new Map();
+let accountConnectionsLoaded = false;
+let accountConnectionsError = null;
+let accountBusyProviders = new Set();
+let accountBusyConnections = new Set();
+let currentAccountPlatformId = null;
+
+function accountTypeLabel(accountType, providerId) {
+  if (accountType === "demo") return "Demo account";
+  if (accountType === "real") return "Real account recognized (trading stays simulated)";
+  if (providerId === "kraken") return "Read/query API key";
+  return "Account type not reported";
+}
+
+function accountCapabilityFor(platform) {
+  const loaded = accountCapabilities.get(platform.id);
+  if (loaded) return loaded;
+  const supported = ACCOUNT_PROVIDER_IDS.has(platform.id);
+  return {
+    provider_id: platform.id,
+    name: platform.name,
+    account_connection_supported: supported,
+    auth_method:
+      platform.id === "metatrader-5"
+        ? "local_terminal"
+        : platform.id === "deriv"
+          ? "api_token_readonly"
+          : platform.id === "kraken"
+            ? "api_key_readonly"
+            : "none",
+    detail:
+      ACCOUNT_FALLBACK_DETAIL[platform.id] ||
+      "No account connection is implemented for this provider in this build. Chattrader will not pretend to connect an account it cannot verify.",
+    secret_fields:
+      platform.id === "deriv"
+        ? ["api_token"]
+        : platform.id === "kraken"
+          ? ["api_key", "api_secret"]
+          : [],
+    capabilities: platform.capabilities || {},
+  };
+}
+
+function accountSectionId(platform) {
+  return `${statusPrefix(platform)}-account-section`;
+}
+
+function accountFeedbackId(platform) {
+  return `${statusPrefix(platform)}-account-feedback`;
+}
+
+function accountErrorMessage(error) {
+  const detail = error?.payload?.detail;
+  if (detail && typeof detail === "object" && detail.message) return String(detail.message);
+  return error?.message || "Account connection failed. Please try again.";
+}
+
+function setAccountFeedback(platform, text) {
+  const node = document.getElementById(accountFeedbackId(platform));
+  if (node) node.textContent = text || "";
+  return node;
+}
+
+function setAccountSummaryFeedback(text) {
+  const node = document.getElementById("account-connections-feedback");
+  if (node) node.textContent = text || "";
+  return node;
+}
+
+function applyAccountPayload(payload) {
+  if (!payload || typeof payload !== "object") return;
+  if (Array.isArray(payload.connections)) {
+    accountConnections = payload.connections.filter((item) => item && item.provider_id);
+  }
+  if (Array.isArray(payload.capabilities)) {
+    accountCapabilities = new Map(
+      payload.capabilities.filter((item) => item?.provider_id).map((item) => [item.provider_id, item])
+    );
+  }
+  accountConnectionsLoaded = true;
+  accountConnectionsError = null;
+}
+
+async function refreshAccountConnections(feedbackText = "") {
+  try {
+    const payload = await getAccountConnections({ timeoutMs: 8000 });
+    applyAccountPayload(payload);
+  } catch (error) {
+    accountConnectionsError = error;
+    accountConnectionsLoaded = false;
+  }
+  paintAccountSummary();
+  refreshProviderAccountHint();
+  repaintAccountSection(feedbackText);
+}
+
+function repaintAccountSection(feedbackText = "") {
+  if (!currentAccountPlatformId) return;
+  const platform = PLATFORMS.find((item) => item.id === currentAccountPlatformId);
+  if (!platform) return;
+  const existing = document.getElementById(accountSectionId(platform));
+  if (!existing) return;
+  existing.replaceWith(renderAccountConnectionSection(platform));
+  if (feedbackText) setAccountFeedback(platform, feedbackText);
+}
+
+function accountConnectionRow(connection, { compact = false } = {}) {
+  const platform = PLATFORMS.find((item) => item.id === connection.provider_id);
+  const row = make("div", "account-connection-row");
+  const identity = make("div", "account-connection-identity");
+  identity.append(
+    make(
+      "strong",
+      "",
+      `${platform?.name || connection.provider_id} · ${connection.masked_identifier || "••••"}`
+    ),
+    make(
+      "span",
+      "muted fine-print",
+      `${connection.display_name || ""}${connection.display_name ? " · " : ""}${accountTypeLabel(connection.account_type, connection.provider_id)}${connection.currency ? ` · ${connection.currency}` : ""}${connection.is_active ? " · Active" : ""}`
+    )
+  );
+  row.append(identity);
+
+  const badge = make(
+    "span",
+    `connection-status-badge ${connection.is_active ? "connection-status-connected" : "connection-status-not-tested"}`,
+    connection.is_active ? "Connected (verified)" : "Recognized (inactive)"
+  );
+  row.append(badge);
+
+  const actions = make("div", "account-connection-actions");
+  if (!connection.is_active) {
+    const activate = make("button", "button button-ghost account-connection-action", "Make active");
+    activate.type = "button";
+    activate.disabled = accountBusyConnections.has(connection.id);
+    activate.addEventListener("click", () => runAccountActivate(connection));
+    actions.append(activate);
+  }
+  const disconnect = make(
+    "button",
+    "button button-ghost account-connection-action",
+    "Disconnect"
+  );
+  disconnect.type = "button";
+  disconnect.disabled = accountBusyConnections.has(connection.id);
+  disconnect.addEventListener("click", () => runAccountDisconnect(connection));
+  actions.append(disconnect);
+  if (!compact && platform) {
+    const details = make("button", "button button-ghost account-connection-action", "Details");
+    details.type = "button";
+    details.addEventListener("click", () => openDetails(platform.id));
+    actions.append(details);
+  }
+  row.append(actions);
+  return row;
+}
+
+async function runAccountDisconnect(connection) {
+  if (accountBusyConnections.has(connection.id)) return;
+  accountBusyConnections.add(connection.id);
+  repaintAccountSection();
+  paintAccountSummary();
+  let message = "";
+  try {
+    const payload = await disconnectProviderAccount(connection.id);
+    applyAccountPayload(payload);
+    message = `${connection.masked_identifier} disconnected.`;
+    paintAccountSummary();
+    refreshProviderAccountHint();
+  } catch (error) {
+    if (error?.status !== 401) message = accountErrorMessage(error); // 401: auth gate handles it
+  } finally {
+    accountBusyConnections.delete(connection.id);
+    paintAccountSummary();
+    setAccountSummaryFeedback(message);
+    repaintAccountSection(message);
+  }
+}
+
+async function runAccountActivate(connection) {
+  if (accountBusyConnections.has(connection.id)) return;
+  accountBusyConnections.add(connection.id);
+  let message = "";
+  try {
+    const payload = await activateProviderAccount(connection.id);
+    applyAccountPayload(payload);
+    message = `${connection.masked_identifier} is now the active ${PLATFORMS.find((item) => item.id === connection.provider_id)?.name || "provider"} account.`;
+    paintAccountSummary();
+    refreshProviderAccountHint();
+  } catch (error) {
+    if (error?.status !== 401) message = accountErrorMessage(error);
+  } finally {
+    accountBusyConnections.delete(connection.id);
+    paintAccountSummary();
+    setAccountSummaryFeedback(message);
+    repaintAccountSection(message);
+  }
+}
+
+async function runAccountConnect(platform, payload) {
+  if (accountBusyProviders.has(platform.id)) return;
+  accountBusyProviders.add(platform.id);
+  const button = document.getElementById(`${statusPrefix(platform)}-account-connect-button`);
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Verifying…";
+  }
+  setAccountFeedback(platform, "Verifying with the provider (read-only)…");
+  let message = "";
+  try {
+    const result = await connectProviderAccount(platform.id, payload);
+    await refreshAccountConnections("");
+    const symbols = Array.isArray(result?.symbols) ? result.symbols.length : 0;
+    const recognized = result?.connection?.masked_identifier || "Account";
+    message = `${recognized} recognized.${symbols ? ` ${symbols} symbol${symbols === 1 ? "" : "s"} available from this provider/terminal.` : ""} ${result?.detail || ""}`.trim();
+    paintAccountSummary();
+    refreshProviderAccountHint();
+  } catch (error) {
+    if (error?.status !== 401) message = accountErrorMessage(error); // 401: auth gate handles it
+  } finally {
+    accountBusyProviders.delete(platform.id);
+    repaintAccountSection(message);
+  }
+}
+
+function secretField(platform, suffix, labelText, placeholder, onSubmit) {
+  const fieldId = `${statusPrefix(platform)}-account-${suffix}`;
+  const label = make("label", "account-secret-field");
+  label.append(make("span", "", labelText));
+  const input = make("input", "account-secret-input");
+  input.id = fieldId;
+  input.type = "password";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.placeholder = placeholder;
+  input.setAttribute("aria-label", labelText);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      onSubmit();
+    }
+  });
+  label.append(input);
+  return { label, input };
+}
+
+function renderAccountConnectionSection(platform) {
+  const prefix = statusPrefix(platform);
+  const capability = accountCapabilityFor(platform);
+  const supported = Boolean(capability.account_connection_supported);
+  const connections = accountConnections.filter((item) => item.provider_id === platform.id);
+  const activeConnection = connections.find((item) => item.is_active) || null;
+
+  const sectionEl = make("section", "detail-section connection-status-section account-connection-section");
+  sectionEl.id = accountSectionId(platform);
+  sectionEl.append(make("h3", "", "Existing account"));
+
+  const statusLine = make("p", "account-connection-status", "");
+  if (!accountConnectionsLoaded && !accountConnectionsError) {
+    statusLine.textContent = "Checking account-connection support…";
+  } else if (accountConnectionsError) {
+    statusLine.textContent =
+      accountConnectionsError.status === 401
+        ? "Sign in to connect an existing account. Public market data and preview need no account."
+        : "Account connections could not be loaded from the backend right now.";
+  } else if (activeConnection) {
+    statusLine.textContent = `Connected account: ${activeConnection.masked_identifier} · ${activeConnection.display_name || platform.name} · ${accountTypeLabel(activeConnection.account_type, platform.id)}`;
+  } else if (connections.length > 0) {
+    statusLine.textContent = `${connections.length} recognized account${connections.length === 1 ? "" : "s"} saved (none active).`;
+  } else if (supported) {
+    statusLine.textContent = "No existing account connected yet.";
+  } else {
+    statusLine.textContent = "Account connection is not available for this provider.";
+  }
+  sectionEl.append(statusLine);
+
+  if (connections.length > 0) {
+    const list = make("div", "account-connection-list");
+    connections.forEach((connection) => list.append(accountConnectionRow(connection, { compact: true })));
+    sectionEl.append(list);
+  }
+
+  sectionEl.append(make("p", "fine-print", capability.detail || ACCOUNT_FALLBACK_DETAIL[platform.id] || ""));
+
+  const feedback = make("p", "connection-feedback account-connection-feedback", "");
+  feedback.id = accountFeedbackId(platform);
+  feedback.setAttribute("role", "status");
+
+  if (!supported) {
+    sectionEl.append(
+      make(
+        "p",
+        "fine-print account-connection-unavailable",
+        "No connect action is offered for this provider — Chattrader will not pretend to connect an account it cannot verify."
+      )
+    );
+    sectionEl.append(feedback);
+    return sectionEl;
+  }
+
+  const busy = accountBusyProviders.has(platform.id);
+  const button = make(
+    "button",
+    "button button-primary account-connect-button",
+    connections.length > 0
+      ? platform.id === "metatrader-5"
+        ? "Re-check terminal account"
+        : "Connect / re-verify account"
+      : platform.id === "metatrader-5"
+        ? "Recognize logged-in terminal account"
+        : "Connect existing account"
+  );
+  button.type = "button";
+  button.id = `${prefix}-account-connect-button`;
+  button.disabled = busy || !accountConnectionsLoaded;
+  if (busy) button.textContent = "Verifying…";
+
+  if (platform.id === "metatrader-5") {
+    const guidance = make("ul", "plain-list account-connection-guidance");
+    [
+      "Install MetaTrader 5 from your broker or MetaQuotes and start the terminal on this machine.",
+      "Log in inside the terminal itself (File > Login to Trade Account) — never type your MT5 password into Chattrader.",
+      "If the official MetaTrader5 Python package or a running logged-in terminal is missing, Chattrader reports that honestly instead of inventing an account.",
+    ].forEach((item) => guidance.append(make("li", "", item)));
+    sectionEl.append(guidance);
+    button.addEventListener("click", () => runAccountConnect(platform, {}));
+    sectionEl.append(button);
+  } else if (platform.id === "deriv") {
+    let tokenInput = null;
+    const submit = () => {
+      const value = tokenInput?.value || "";
+      if (tokenInput) tokenInput.value = "";
+      runAccountConnect(platform, { api_token: value });
+    };
+    const field = secretField(platform, "token", "Deriv API token (read-only scope)", "Read-only-scope API token", submit);
+    tokenInput = field.input;
+    sectionEl.append(field.label);
+    sectionEl.append(
+      make(
+        "p",
+        "fine-print",
+        "Create the token in Deriv with the read-only scope only — no trading, payments or admin access. It is used once to authorize, then discarded; only a masked identity (•••• + last 4) is saved."
+      )
+    );
+    button.addEventListener("click", submit);
+    sectionEl.append(button);
+  } else if (platform.id === "kraken") {
+    let keyInput = null;
+    let secretInput = null;
+    const submit = () => {
+      const apiKey = keyInput?.value || "";
+      const apiSecret = secretInput?.value || "";
+      if (keyInput) keyInput.value = "";
+      if (secretInput) secretInput.value = "";
+      runAccountConnect(platform, { api_key: apiKey, api_secret: apiSecret });
+    };
+    const keyField = secretField(platform, "api-key", "Kraken API key", "Read/query-only API key", submit);
+    keyInput = keyField.input;
+    const secretFieldNode = secretField(platform, "api-secret", "Kraken API secret", "API secret (used once, never stored)", submit);
+    secretInput = secretFieldNode.input;
+    sectionEl.append(keyField.label, secretFieldNode.label);
+    sectionEl.append(
+      make(
+        "p",
+        "fine-print",
+        "Create the key with Query funds (read) permission only — no trading, funding or withdrawal permissions. Kraken verifies the signature once; balances are discarded in-process and never returned to this browser."
+      )
+    );
+    button.addEventListener("click", submit);
+    sectionEl.append(button);
+  }
+
+  sectionEl.append(feedback);
+  return sectionEl;
+}
+
+function paintAccountSummary() {
+  const summary = document.getElementById("account-connections-summary");
+  if (!summary) return;
+  summary.replaceChildren();
+
+  if (!accountConnectionsLoaded && !accountConnectionsError) {
+    summary.append(make("p", "muted", "Loading your connected accounts…"));
+    return;
+  }
+  if (accountConnectionsError) {
+    summary.append(
+      make(
+        "p",
+        "muted",
+        "Your connected accounts could not be loaded. Sign in and check your connection, then reopen Connections."
+      )
+    );
+    return;
+  }
+  if (accountConnections.length === 0) {
+    summary.append(
+      make(
+        "p",
+        "muted",
+        "No existing account is connected yet. Open MetaTrader 5, Deriv or Kraken in the directory below to recognize an account you already own — read-only recognition only; trading stays paper."
+      )
+    );
+    return;
+  }
+  const list = make("div", "account-connection-list");
+  [...accountConnections]
+    .sort((a, b) => Number(b.is_active) - Number(a.is_active) || String(a.provider_id).localeCompare(String(b.provider_id)))
+    .forEach((connection) => list.append(accountConnectionRow(connection)));
+  summary.append(list);
+}
+
+function refreshProviderAccountHint(event) {
+  const hint = document.getElementById("provider-account-hint");
+  if (!hint) return;
+  // Prefer the select that actually fired the change event: the dashboard
+  // synchronizes provider-select programmatically (without firing its own
+  // change event), so reading provider-select alone would be stale when the
+  // Overview/Workspace selector is the one the user changed.
+  const select = document.getElementById("provider-select");
+  const providerId = event?.target?.value || select?.value || "deriv";
+  const platform = PLATFORMS.find((item) => item.id === providerId);
+  const providerName = platform?.name || "Selected provider";
+  if (!accountConnectionsLoaded) {
+    hint.textContent =
+      "Public market data needs no login. Existing-account recognition (read-only) is available in Connections where supported.";
+    return;
+  }
+  const connections = accountConnections.filter((item) => item.provider_id === providerId);
+  const active = connections.find((item) => item.is_active);
+  if (active) {
+    hint.textContent = `${providerName} account recognized: ${active.masked_identifier} (${accountTypeLabel(active.account_type, providerId)}). Recognition is read-only; trading stays paper.`;
+  } else if (connections.length > 0) {
+    hint.textContent = `${providerName}: a recognized account is saved but not active. Manage it in Connections.`;
+  } else if (providerId === "deriv" || providerId === "kraken") {
+    hint.textContent = `Optional: connect an existing ${providerName} account read-only in Connections. No token is needed for public market data.`;
+  } else if (providerId === "metatrader-5") {
+    hint.textContent =
+      "MetaTrader 5 market data comes from your local terminal. Recognize its logged-in account read-only in Connections.";
+  } else {
+    hint.textContent = "Public market data needs no account. Existing-account recognition is available in Connections where supported.";
+  }
+}
+
 function renderCard(platform) {
   const card = make("article", "platform-card");
   card.tabIndex = 0;
@@ -933,7 +1528,7 @@ function renderDetails(platform, container) {
   const banner = make("div", "detail-note");
   if (platform.integration) {
     banner.append(make("strong", "", "Read-only market data is implemented; trading is not."));
-    banner.append(make("p", "", "Connection status is shown only after a real public market-data request succeeds. No account, token, password or order endpoint is used."));
+    banner.append(make("p", "", "Connection status is shown only after a real public market-data request succeeds. Existing-account recognition below (where offered) is read-only, stores only a masked identity, and never enables trading, deposits or withdrawals. Delayed providers remain labelled as historical-only."));
   } else {
     banner.append(make("strong", "", "API availability does not mean Chattrader support."));
     banner.append(make("p", "", "A provider may publish an API or demo environment. That does not mean Chattrader can use it today. No connection is implemented for this platform."));
@@ -949,6 +1544,7 @@ function renderDetails(platform, container) {
   container.append(markets);
 
   container.append(renderConnectionStatus(platform));
+  container.append(renderAccountConnectionSection(platform));
 
   const grid = make("div", "detail-grid");
   const methods = section("Integration methods");
@@ -974,11 +1570,12 @@ function renderDetails(platform, container) {
   const workflow = section("Connection workflow", "detail-workflow");
   if (platform.integration) {
     workflow.append(make("strong", "", "Implemented public market-data workflow."));
-    workflow.append(make("p", "muted", "Charts and analysis request validated historical candles through the backend read-only provider chain. A selected provider with a supported chart can open one public tick stream that updates only the current candle. The default Deriv path keeps its Yahoo Finance or labelled demo fallback; an explicit Kraken selection never substitutes a different provider."));
+    workflow.append(make("p", "muted", "Charts and analysis request validated historical candles through the backend read-only provider chain. Deriv and Kraken can open one public tick stream for supported charts; Yahoo Finance supplies delayed historical snapshots only and never opens a tick stream. The default Deriv path keeps its Yahoo Finance or labelled demo fallback; an explicit Kraken selection never substitutes a different provider."));
     addList(workflow, [
       "Public read-only request for historical OHLC candles and optional public ticks only.",
-      "No brokerage password, API secret, private key or account number is requested.",
-      "Live ticks are validated, deduplicated, bounded per browser socket and closed when the chart view exits.",
+      "Market data needs no brokerage password. Where account recognition is offered (MT5 local terminal, Deriv read-only token, Kraken read/query key), any secret is used once to verify and is never stored or shown again; MT5 passwords are never asked for.",
+      "Where a provider documents live ticks, they are validated, deduplicated, bounded per browser socket and closed when the chart view exits.",
+      "Yahoo Finance has no live ticks, no credentials and no orders; its delayed candles stay labelled as historical snapshots.",
       "Indicators and reports stay on completed historical candles; live ticks never silently replace them.",
       "Test connection verifies a real public request; no live trading or orders are possible.",
       "Paper trading stays virtual and its database is untouched by this integration.",
@@ -1023,8 +1620,10 @@ let derivTestBusy = false;
 function openDetails(id) {
   const platform = PLATFORMS.find((item) => item.id === id);
   if (!platform || !dialog || !detailsContainer) return;
+  currentAccountPlatformId = id;
   renderDetails(platform, detailsContainer);
   refreshProviderStatus(platform);
+  refreshAccountConnections();
   if (typeof dialog.showModal === "function") dialog.showModal();
   else dialog.setAttribute("open", "");
 }
@@ -1115,10 +1714,16 @@ export function initConnections() {
 
   const supportNote = document.getElementById("platform-supported-count");
   if (supportNote) {
-    supportNote.textContent = supportedPlatforms().length === 0
-      ? "No live Chattrader integrations are implemented in this build."
-      : `${supportedPlatforms().length} live Chattrader integrations implemented: Deriv public market data and Kraken public market data (read-only).`;
+    const supported = supportedPlatforms();
+    supportNote.textContent = supported.length === 0
+      ? "No read-only Chattrader market-data integrations are implemented in this build."
+      : `${supported.length} read-only Chattrader market-data integrations implemented: ${joinSummaries(supported.map((platform) => platform.integrationSummary || platform.name))} (all read-only; MetaTrader requires a running local terminal).`;
   }
   renderDirectory();
   refreshProviderDirectory();
+  refreshAccountConnections();
+  ["provider-select", "overview-provider-select", "workspace-provider-select"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", refreshProviderAccountHint);
+  });
+  refreshProviderAccountHint();
 }

@@ -5,6 +5,7 @@
 const INTRADAY_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h", "4h"]);
 const INTERVAL_SECONDS = { "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400 };
 const MAX_PATTERN_MARKERS = 12;
+const MAX_LIVE_TICK_KEYS = 2000;
 
 const PATTERN_SHAPES = {
   bullish: "arrowUp",
@@ -109,12 +110,119 @@ export function liveCandleTime(tick, interval) {
     : bucketEpoch;
 }
 
+function legendValue(value, digits = 2) {
+  return Number.isFinite(Number(value)) ? Number(value).toFixed(digits) : "—";
+}
+
+export function applyChartLegend(element, candle, meta = {}) {
+  if (!element) return;
+  const prefix = [meta.symbol, meta.interval].filter(Boolean).join(" · ");
+  if (!candle) {
+    element.textContent = prefix ? `${prefix} · waiting for candles` : "Waiting for candles";
+    return;
+  }
+  const parts = [
+    prefix,
+    `O ${legendValue(candle.open)}`,
+    `H ${legendValue(candle.high)}`,
+    `L ${legendValue(candle.low)}`,
+    `C ${legendValue(candle.close)}`,
+  ].filter(Boolean);
+  element.textContent = parts.join("  ");
+}
+
+export function subscribeChartLegend(state, element) {
+  if (!element || !state?.price || typeof state.price.subscribeCrosshairMove !== "function") {
+    return;
+  }
+  // Calling this during a re-render must not accumulate crosshair handlers.
+  if (typeof state.legendUnsubscribe === "function") state.legendUnsubscribe();
+  const handler = (param) => {
+    const hovered = param?.seriesData?.get?.(state.candleSeries) || null;
+    const key = hovered ? param.time : undefined;
+    const candle = hovered || (key === undefined ? null : state.candleMap?.get(String(key))) || null;
+    applyChartLegend(element, candle, state.legendMeta);
+  };
+  state.price.subscribeCrosshairMove(handler);
+  state.legendUnsubscribe = () => {
+    if (typeof state.price.unsubscribeCrosshairMove === "function") {
+      state.price.unsubscribeCrosshairMove(handler);
+    }
+  };
+  applyChartLegend(
+    element,
+    state.liveCandle || state.lastHistoricalCandle || null,
+    state.legendMeta
+  );
+}
+
+// Reparenting the shared chart can invalidate its measured size. Fit only after
+// the destination view is visible; hidden panels are resized but not fitted.
+export function fitCharts(state, visibility = {}) {
+  if (!state) return;
+  const charts = [
+    [state.price, true],
+    [state.rsi, visibility.rsi !== false],
+    [state.macd, visibility.macd !== false],
+    [state.volume, visibility.volume !== false],
+    [state.atr, visibility.atr !== false],
+  ];
+  charts.forEach(([chart, enabled]) => {
+    if (!chart) return;
+    if (typeof chart.resize === "function") chart.resize();
+    const scale = typeof chart.timeScale === "function" ? chart.timeScale() : chart.timeScale;
+    if (enabled && typeof scale?.fitContent === "function") {
+      scale.fitContent();
+    }
+  });
+}
+
 export function resetLiveCandleState(state) {
   if (!state) return;
+  state.liveRenderGeneration = (state.liveRenderGeneration || 0) + 1;
+  if (state.liveRenderFrame !== null && state.liveRenderFrame !== undefined) {
+    const cancelFrame = state.cancelAnimationFrame || globalThis.cancelAnimationFrame;
+    if (typeof cancelFrame === "function") cancelFrame(state.liveRenderFrame);
+  }
+  state.liveRenderFrame = null;
+  state.pendingLiveCandle = null;
+  state.newestLiveTickEpoch = null;
   state.liveCandle = null;
   state.chartLastTime = null;
   state.lastHistoricalCandle = null;
   state.lastLiveTickKey = null;
+  state.liveTickKeys = new Set();
+  state.liveTickKeyOrder = [];
+  state.candleMap = new Map();
+}
+
+function flushLiveCandleRender(state, candle) {
+  state.candleSeries.update(candle);
+  if (state.volumeHistogram?.update && state.volumeVisible !== false) {
+    state.volumeHistogram.update({ time: candle.time, value: candle.volume });
+  }
+  applyChartLegend(state.legendElement, candle, state.legendMeta);
+}
+
+function scheduleLiveCandleRender(state, candle) {
+  state.pendingLiveCandle = candle;
+  if (state.liveRenderFrame !== null && state.liveRenderFrame !== undefined) return;
+
+  const requestFrame = state.requestAnimationFrame || globalThis.requestAnimationFrame;
+  if (typeof requestFrame !== "function") {
+    state.pendingLiveCandle = null;
+    flushLiveCandleRender(state, candle);
+    return;
+  }
+
+  const generation = state.liveRenderGeneration || 0;
+  state.liveRenderFrame = requestFrame(() => {
+    state.liveRenderFrame = null;
+    if ((state.liveRenderGeneration || 0) !== generation) return;
+    const pending = state.pendingLiveCandle;
+    state.pendingLiveCandle = null;
+    if (pending) flushLiveCandleRender(state, pending);
+  });
 }
 
 export function updateLiveCandle(state, tick, interval) {
@@ -126,8 +234,18 @@ export function updateLiveCandle(state, tick, interval) {
     return false;
   }
 
-  const tickKey = `${epoch}:${quote}`;
-  if (state.lastLiveTickKey === tickKey) return false;
+  if (state.newestLiveTickEpoch !== null && state.newestLiveTickEpoch !== undefined &&
+      epoch < state.newestLiveTickEpoch) {
+    return false;
+  }
+
+  const tradeId = tick?.trade_id;
+  const tickKey = tradeId !== null && tradeId !== undefined
+    ? `trade:${String(tradeId)}`
+    : `${epoch}:${quote}`;
+  if (!state.liveTickKeys) state.liveTickKeys = new Set();
+  if (!state.liveTickKeyOrder) state.liveTickKeyOrder = [];
+  if (state.liveTickKeys.has(tickKey)) return false;
   if (state.chartLastTime !== null && time < state.chartLastTime) return false;
 
   let previous = state.liveCandle || null;
@@ -137,22 +255,35 @@ export function updateLiveCandle(state, tick, interval) {
   if (previous && time < previous.time) return false;
 
   const sameBucket = Boolean(previous && previous.time === time);
+  const rawVolume = Number(tick?.volume);
+  const tradeVolume = Number.isFinite(rawVolume) && rawVolume >= 0 ? rawVolume : 0;
+  const previousVolume = sameBucket ? Number(previous.volume) : 0;
+  const baseVolume = Number.isFinite(previousVolume) && previousVolume >= 0 ? previousVolume : 0;
   const candle = {
     time,
     open: sameBucket ? Number(previous.open) : quote,
     high: sameBucket ? Math.max(Number(previous.high), quote) : quote,
     low: sameBucket ? Math.min(Number(previous.low), quote) : quote,
     close: quote,
-    volume: 0,
+    volume: baseVolume + tradeVolume,
   };
   if (![candle.open, candle.high, candle.low, candle.close].every(Number.isFinite)) {
     return false;
   }
 
-  state.candleSeries.update(candle);
   state.liveCandle = candle;
   state.chartLastTime = time;
+  state.newestLiveTickEpoch = epoch;
+  if (state.liveTickKeyOrder.length >= MAX_LIVE_TICK_KEYS) {
+    const oldest = state.liveTickKeyOrder.shift();
+    if (oldest !== undefined) state.liveTickKeys.delete(oldest);
+  }
+  state.liveTickKeys.add(tickKey);
+  state.liveTickKeyOrder.push(tickKey);
   state.lastLiveTickKey = tickKey;
+  if (!state.candleMap) state.candleMap = new Map();
+  state.candleMap.set(String(time), candle);
+  scheduleLiveCandleRender(state, candle);
   return true;
 }
 
@@ -225,6 +356,7 @@ export function createCharts({
   macdElement,
   volumeElement,
   atrElement,
+  legendElement = null,
 }) {
   if (typeof LightweightCharts === "undefined") {
     throw new Error("Chart library failed to load. Check frontend/vendor/lightweight-charts.standalone.production.js");
@@ -309,11 +441,14 @@ export function createCharts({
     volumeHistogram,
     volumeAverage,
     atrLine,
+    legendElement,
   };
 }
 
 export function clearAllCharts(state) {
   resetLiveCandleState(state);
+  state.legendMeta = {};
+  applyChartLegend(state.legendElement, null, state.legendMeta);
   state.candleSeries.setData([]);
   state.candleSeries.setMarkers([]);
   state.maSeries.forEach((series) => {
@@ -329,17 +464,37 @@ export function clearAllCharts(state) {
   state.atrLine.setData([]);
 }
 
-export function renderAllCharts(state, { market, analysis, interval, visibility }) {
+export function renderAllCharts(state, { market, analysis = {}, interval, visibility }) {
   const maKeys = Object.keys(analysis.moving_averages || {});
   const candles = cleanCandles(market.candles || [], interval);
+  const volumePoints = cleanPoints(
+    (market.candles || []).map((candle) => ({ time: candle.time, value: candle.volume })),
+    interval
+  );
+  const historicalVolumeByTime = new Map(
+    volumePoints.map((point) => [String(point.time), point.value])
+  );
 
-  state.lastHistoricalCandle = candles.length ? candles[candles.length - 1] : null;
+  const lastCandle = candles.length ? candles[candles.length - 1] : null;
+  state.lastHistoricalCandle = lastCandle
+    ? { ...lastCandle, volume: historicalVolumeByTime.get(String(lastCandle.time)) ?? 0 }
+    : null;
   state.chartLastTime = state.lastHistoricalCandle?.time ?? null;
+  state.candleMap = new Map(candles.map((candle) => [String(candle.time), candle]));
+  state.legendMeta = { symbol: market.symbol, interval };
   if (state.liveCandle && state.chartLastTime !== null && state.liveCandle.time < state.chartLastTime) {
     state.liveCandle = null;
   }
   state.candleSeries.setData(candles);
-  if (state.liveCandle) state.candleSeries.update(state.liveCandle);
+  if (state.liveCandle) {
+    state.candleSeries.update(state.liveCandle);
+    state.candleMap.set(String(state.liveCandle.time), state.liveCandle);
+  }
+  applyChartLegend(
+    state.legendElement,
+    state.liveCandle || state.lastHistoricalCandle || null,
+    state.legendMeta
+  );
   state.candleSeries.setMarkers(
     visibility.patternMarkers ? patternMarkers(analysis, interval, candles) : []
   );
@@ -367,15 +522,22 @@ export function renderAllCharts(state, { market, analysis, interval, visibility 
   state.macdSignal.setData(visibility.macd ? cleanPoints(macdData.signal || [], interval) : []);
   if (visibility.macd) state.macd.timeScale().fitContent();
 
-  const volumePoints = cleanPoints(
-    (market.candles || []).map((candle) => ({ time: candle.time, value: candle.volume })),
-    interval
-  );
-  state.volumeHistogram.setData(visibility.volume ? volumePoints : []);
+  const displayVolumePoints = volumePoints.slice();
+  if (state.liveCandle && Number.isFinite(Number(state.liveCandle.volume))) {
+    const livePoint = { time: state.liveCandle.time, value: Number(state.liveCandle.volume) };
+    const existingIndex = displayVolumePoints.findIndex(
+      (point) => point.time === livePoint.time
+    );
+    if (existingIndex >= 0) displayVolumePoints[existingIndex] = livePoint;
+    else displayVolumePoints.push(livePoint);
+    displayVolumePoints.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  }
+  state.volumeVisible = visibility.volume !== false;
+  state.volumeHistogram.setData(state.volumeVisible ? displayVolumePoints : []);
   state.volumeAverage.setData(
-    visibility.volume ? cleanPoints(analysis.volume_ma || [], interval) : []
+    state.volumeVisible ? cleanPoints(analysis.volume_ma || [], interval) : []
   );
-  if (visibility.volume) state.volume.timeScale().fitContent();
+  if (state.volumeVisible) state.volume.timeScale().fitContent();
 
   state.atrLine.setData(visibility.atr ? cleanPoints(analysis.atr || [], interval) : []);
   if (visibility.atr) state.atr.timeScale().fitContent();

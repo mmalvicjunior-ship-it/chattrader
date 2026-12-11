@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -488,7 +489,7 @@ def test_valid_signal_creates_explained_virtual_buy(service, monkeypatch):
     assert any("45-65 range" in reason for reason in entry_activity[0].reasons)
 
 
-def test_conflicting_signal_is_skipped_with_explanation(service, monkeypatch):
+def test_mixed_evidence_is_explained_and_withholds_agreement_confirmation(service, monkeypatch):
     holder = install_market(monkeypatch)
     install_bullish(monkeypatch)
     monkeypatch.setattr(
@@ -503,16 +504,18 @@ def test_conflicting_signal_is_skipped_with_explanation(service, monkeypatch):
     )
 
     status = service.status()
-    assert status.session.entries == 0
     decision_messages = " ".join(
         item.message + " " + " ".join(item.reasons)
         for item in status.activity
         if item.type in ("analysis", "rejection")
     )
-    assert "conflicting" in decision_messages.lower()
-    assert not any(trade["side"] == "buy" for trade in service.account.snapshot()["trades"])
+    # Mixed evidence is reported and withholds the agreement confirmation, but it
+    # is no longer an automatic veto: an otherwise-qualified setup still trades.
+    assert "mixed" in decision_messages.lower() or "conflicting" in decision_messages.lower()
+    assert status.session.entries == 1
+    assert any(trade["side"] == "buy" for trade in service.account.snapshot()["trades"])
     # One visible strategy decision per candle: no second rejection row for the
-    # same HOLD evaluation.
+    # same evaluation.
     candle_time = status.session.last_candle_time
     decision_rows = [
         item
@@ -646,6 +649,67 @@ def test_realized_exit_is_recorded_with_explanation(service, monkeypatch):
     assert status.completed_trades[0].explanation
     assert status.realized_pnl > 0
     assert status.realized_pnl == pytest.approx(1.0, abs=0.05)
+
+
+def test_isolated_live_lifecycle_open_mark_exit_updates_balances(service, monkeypatch, tmp_path):
+    """One complete live-bot trade on an isolated DB: entry, mark, exit, P/L.
+
+    The real ``data/paper_trading.sqlite3`` account is read-only in this suite;
+    the bot is bound to the fixture's temporary database instead.
+    """
+    live_db = Path(__file__).resolve().parents[1] / "data" / "paper_trading.sqlite3"
+    live_before = live_db.stat().st_mtime_ns if live_db.exists() else None
+
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+    starting = service.account.snapshot()["starting_balance"]
+
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.entries == 1)
+    assert (tmp_path / "bot.sqlite3").exists()
+
+    after_entry = service.status()
+    assert after_entry.open_positions
+    assert after_entry.realized_pnl == pytest.approx(0.0, abs=1e-6)
+    assert after_entry.unrealized_pnl == pytest.approx(0.0, abs=0.05)
+    # Buying the target notional moves cash out but leaves total equity flat.
+    assert after_entry.account.cash == pytest.approx(starting - 100.0, abs=2.0)
+    assert after_entry.current_equity == pytest.approx(starting, abs=1.0)
+
+    # Mark-to-market loss before any exit: unrealized only, cash unchanged.
+    holder["frame"] = lower_close(holder["frame"], 0.005)
+
+    def marked_loss_visible() -> bool:
+        current = service.status().unrealized_pnl
+        return current is not None and pytest.approx(-0.5, abs=0.05) == current
+
+    assert wait_until(marked_loss_visible, timeout=1.5)
+    marked = service.status()
+    assert marked.session.exits == 0
+    assert marked.unrealized_pnl == pytest.approx(-0.5, abs=0.05)
+    assert marked.realized_pnl == pytest.approx(0.0, abs=1e-6)
+    assert marked.account.total_pnl == pytest.approx(-0.5, abs=0.05)
+    assert marked.current_equity == pytest.approx(starting - 0.5, abs=0.1)
+
+    # A bearish completed candle closes the position and realizes the gain.
+    install_bearish(monkeypatch)
+    holder["frame"] = next_candle(holder["frame"], 0.01)
+    assert wait_until(lambda: service.status().session.exits == 1)
+
+    closed = service.status()
+    assert closed.open_positions == []
+    assert len(closed.completed_trades) == 1
+    assert closed.completed_trades[0].side == "sell"
+    # Net gain is ~+0.5%: the exit candle is 1% above the marked-down close,
+    # which was 0.5% below entry.
+    assert closed.realized_pnl == pytest.approx(0.5, abs=0.05)
+    assert closed.unrealized_pnl == pytest.approx(0.0, abs=1e-6)
+    assert closed.account.cash == pytest.approx(starting + closed.realized_pnl, abs=0.05)
+    assert closed.current_equity == pytest.approx(closed.account.cash, abs=0.05)
+    assert closed.account.total_pnl == pytest.approx(closed.realized_pnl, abs=0.05)
+
+    live_after = live_db.stat().st_mtime_ns if live_db.exists() else None
+    assert live_before == live_after, "the live paper database must not be touched"
 
 
 def test_max_loss_stops_bot_and_closes_bot_positions(service, monkeypatch):
@@ -807,19 +871,29 @@ def test_valid_settings_and_active_settings_change(service):
         service._status = "Stopped"
 
 
-def test_signal_evaluator_is_deterministic_and_conflict_is_a_blocker():
+def test_signal_evaluator_is_deterministic_and_conflict_is_a_score_deduction():
     frame = demo_frame()
-    decision_a = evaluate_signal(bullish_analysis(frame), bullish_evidence(), float(frame["close"].iloc[-1]))
-    decision_b = evaluate_signal(bullish_analysis(frame), bullish_evidence(), float(frame["close"].iloc[-1]))
+    close = float(frame["close"].iloc[-1])
+    decision_a = evaluate_signal(bullish_analysis(frame), bullish_evidence(), close)
+    decision_b = evaluate_signal(bullish_analysis(frame), bullish_evidence(), close)
     assert decision_a.action == "buy"
     assert decision_a.score == decision_b.score
     assert decision_a.reasons == decision_b.reasons
 
     conflicting = evaluate_signal(
-        bullish_analysis(frame), conflicting_evidence(), float(frame["close"].iloc[-1])
+        bullish_analysis(frame), conflicting_evidence(), close
     )
-    assert conflicting.action == "hold"
-    assert any("conflicting" in reason.lower() for reason in conflicting.blockers)
+    # Conflict no longer vetoes the trade; it withholds the agreement
+    # confirmation, so it is reported as a deduction rather than a hard stop.
+    assert not any(
+        "conflicting" in reason.lower() or "mixed" in reason.lower()
+        for reason in conflicting.hard_blockers
+    )
+    assert any("mixed" in reason.lower() for reason in conflicting.informational_signals)
+    # With one fewer confirmation the score is exactly one lower than a clean
+    # two-bullish-evidence sample.
+    clean = evaluate_signal(bullish_analysis(frame), bullish_evidence(), close)
+    assert clean.score == conflicting.score + 1
 
 
 # ---------------------------------------------------------------------------
@@ -1032,11 +1106,9 @@ def test_archived_risk_stop_sessions_remain_unchanged(service, monkeypatch):
 def test_reset_detection_without_trade_ids(service, monkeypatch):
     install_market(monkeypatch)
     install_bullish(monkeypatch)
-    monkeypatch.setattr(
-        bot_service,
-        "build_evidence_items",
-        lambda analysis, interval: conflicting_evidence(),
-    )
+    # Keep the bot Running without opening a position so the account can be
+    # reset mid-session and the reset detection exercised.
+    install_bearish(monkeypatch)
     service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
     assert wait_until(lambda: service.status().status == "Running")
     assert service.account.snapshot()["trades"] == []
@@ -1602,16 +1674,21 @@ def test_missing_indicator_values_are_hard_blockers():
     assert "macd" in joined
 
 
-def test_conflicting_evidence_is_a_hard_blocker_not_just_a_score_deduction():
+def test_conflicting_evidence_is_a_score_deduction_not_a_hard_blocker():
     frame = demo_frame()
 
     decision = evaluate_signal(
         bullish_analysis(frame), conflicting_evidence(), float(frame["close"].iloc[-1])
     )
 
-    assert decision.action == "hold"
-    assert any("conflicting" in reason.lower() for reason in decision.hard_blockers)
-    assert not any("conflicting" in reason.lower() for reason in decision.informational_signals)
+    assert decision.hard_blockers == []
+    assert any("mixed" in reason.lower() for reason in decision.informational_signals)
+    assert not any(
+        "conflicting" in reason.lower() for reason in decision.hard_blockers
+    )
+    # All other checks still agree, so the trade is allowed with a caution.
+    assert decision.action == "buy"
+    assert decision.decision_reason.startswith("BUY:")
 
 
 def test_valid_entry_reports_buy_reason_and_confirmed_volume():

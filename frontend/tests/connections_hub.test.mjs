@@ -8,6 +8,7 @@ const index = await readFile(new URL("../index.html", import.meta.url), "utf8");
 const main = await readFile(new URL("../src/main.js", import.meta.url), "utf8");
 const css = await readFile(new URL("../src/styles/main.css", import.meta.url), "utf8");
 const connections = await readFile(new URL("../src/pages/connections.js", import.meta.url), "utf8");
+const api = await readFile(new URL("../src/services/api.js", import.meta.url), "utf8");
 
 const EXPECTED_NAMES = [
   "MetaTrader 5",
@@ -15,6 +16,7 @@ const EXPECTED_NAMES = [
   "cTrader",
   "Deriv",
   "Kraken",
+  "Yahoo Finance",
   "OANDA",
   "Interactive Brokers",
   "TradingView",
@@ -51,25 +53,46 @@ test("every platform card has complete, honest directory data", () => {
 
 test("only implemented read-only providers are marked supported", () => {
   const supported = PLATFORMS.filter((platform) => platform.status === "Supported");
-  assert.deepEqual(supported.map((platform) => platform.id), ["deriv", "kraken"]);
+  assert.deepEqual(supported.map((platform) => platform.id), [
+    "metatrader-5",
+    "metatrader-4",
+    "deriv",
+    "kraken",
+    "yahoo-finance",
+  ]);
   assert.ok(supported.every((platform) => platform.readiness === 5));
+  assert.ok(supported.every((platform) => platform.integration));
+  assert.deepEqual(supported.map((platform) => platform.integrationSummary), [
+    "MetaTrader 5 local terminal market data",
+    "MetaTrader 4 local terminal bridge market data",
+    "Deriv public market data",
+    "Kraken public market data",
+    "delayed Yahoo Finance historical charts",
+  ]);
   assert.ok(!/Connection successful|Connected successfully|Connect now|You are connected/i.test(JSON.stringify(PLATFORMS)));
-  assert.ok(index.includes("2 live Chattrader integrations implemented: Deriv public market data and Kraken public market data (read-only)."));
-  assert.ok(connections.includes("live Chattrader integrations implemented"));
-  assert.ok(connections.includes("Deriv public market data and Kraken public market data (read-only)"));
+  assert.ok(index.includes("5 read-only Chattrader market-data integrations implemented: Deriv public market data, Kraken public market data, MetaTrader 5 local terminal market data, MetaTrader 4 local terminal bridge market data and delayed Yahoo Finance historical charts (all read-only; MetaTrader requires a running local terminal)."));
+  assert.ok(connections.includes("read-only Chattrader market-data integrations implemented"));
+  assert.ok(connections.includes("MetaTrader requires a running local terminal"));
+  assert.ok(connections.includes("integrationSummary: \"delayed Yahoo Finance historical charts\""));
+  assert.ok(connections.includes("(all read-only"));
+  assert.ok(!connections.includes("2 live Chattrader integrations implemented"));
+  assert.ok(!connections.includes("Deriv public market data and Kraken public market data (read-only)"));
 });
 
 test("documented API and demo capabilities are reflected in statuses", () => {
   const byName = new Map(PLATFORMS.map((platform) => [platform.name, platform]));
-  assert.equal(byName.get("MetaTrader 5").status, "Demo available");
+  assert.equal(byName.get("MetaTrader 5").status, "Supported");
   assert.equal(byName.get("cTrader").status, "Planned");
   assert.equal(byName.get("Deriv").status, "Supported");
   assert.equal(byName.get("Kraken").status, "Supported");
+  assert.equal(byName.get("Yahoo Finance").status, "Supported");
   assert.equal(byName.get("Kraken").demo, false);
+  assert.equal(byName.get("Yahoo Finance").demo, false);
   assert.match(byName.get("Kraken").docs, /docs\.kraken\.com/);
+  assert.match(byName.get("Yahoo Finance").docs, /finance\.yahoo\.com/);
   assert.equal(byName.get("OANDA").status, "Planned");
   assert.equal(byName.get("Interactive Brokers").status, "Research required");
-  assert.equal(byName.get("MetaTrader 4").status, "Research required");
+  assert.equal(byName.get("MetaTrader 4").status, "Supported");
   assert.equal(byName.get("TradingView").status, "Not supported");
 
   for (const name of ["MetaTrader 5", "MetaTrader 4", "cTrader", "Deriv", "OANDA", "Interactive Brokers"]) {
@@ -189,6 +212,80 @@ test("Kraken details expose honest public REST and live trade status", () => {
   assert.ok(!/Connect broker|Real money|You are connected/i.test(JSON.stringify(kraken)));
 });
 
+test("MetaTrader adapters are implemented local-terminal, read-only integrations", () => {
+  const mt5 = PLATFORMS.find((platform) => platform.id === "metatrader-5");
+  const mt4 = PLATFORMS.find((platform) => platform.id === "metatrader-4");
+  for (const [platform, summary] of [
+    [mt5, "MetaTrader 5 local terminal market data"],
+    [mt4, "MetaTrader 4 local terminal bridge market data"],
+  ]) {
+    assert.equal(platform.status, "Supported");
+    assert.equal(platform.readiness, 5);
+    assert.equal(platform.integration, platform.id);
+    assert.equal(platform.integrationSummary, summary);
+    assert.match(platform.readOnly, /^Yes/);
+    assert.equal(platform.capabilities.historical_candles, true);
+    assert.equal(platform.capabilities.live_ticks, false);
+    assert.equal(platform.capabilities.order_placement, false);
+    assert.ok(platform.limitations.some((item) => /local/i.test(item) && /terminal/i.test(item)));
+    assert.ok(platform.limitations.some((item) => /no.*order/i.test(item)));
+    assert.ok(!/You are connected|Connect now/i.test(JSON.stringify(platform)));
+  }
+  // MT5 can genuinely recognize its locally logged-in account (masked,
+  // read-only); the MT4 file bridge publishes market data only and cannot.
+  assert.equal(mt5.capabilities.account_info, true);
+  assert.equal(mt4.capabilities.account_info, false);
+  assert.equal(mt5.connectionType, undefined);
+  for (const token of [
+    '"metatrader-5": "local_terminal_api"',
+    '"metatrader-4": "local_terminal_bridge"',
+    "Local terminal snapshots only (no live tick stream)",
+    "Test connection makes one real, read-only request to the local terminal or bridge",
+    "No login, token, password, account or order is used",
+  ]) {
+    assert.ok(connections.includes(token), `${token} is missing from the MetaTrader status UI`);
+  }
+});
+
+test("Yahoo Finance is an honest delayed historical-only integration", () => {
+  const yahoo = PLATFORMS.find((platform) => platform.id === "yahoo-finance");
+  assert.equal(yahoo.name, "Yahoo Finance");
+  assert.equal(yahoo.category, "Historical data");
+  assert.equal(yahoo.logo, "./assets/platforms/yahoo.svg");
+  assert.equal(yahoo.website, "https://finance.yahoo.com/");
+  assert.equal(yahoo.status, "Supported");
+  assert.equal(yahoo.integration, "yahoo-finance");
+  assert.equal(yahoo.integrationSummary, "delayed Yahoo Finance historical charts");
+  assert.equal(yahoo.demo, false);
+  assert.match(yahoo.readOnly, /^Yes/);
+  assert.equal(yahoo.capabilities.historical_candles, true);
+  assert.equal(yahoo.capabilities.live_ticks, false);
+  assert.equal(yahoo.capabilities.account_info, false);
+  assert.equal(yahoo.capabilities.order_placement, false);
+  for (const market of ["Stocks", "Indices", "Crypto", "Commodities", "Forex"]) {
+    assert.ok(yahoo.markets.includes(market), `${market} is missing from Yahoo Finance markets`);
+  }
+  assert.ok(yahoo.description.includes("delayed historical"));
+  assert.ok(yahoo.api.includes("delayed historical"));
+  assert.ok(yahoo.limitations.some((item) => /delayed/i.test(item)));
+  assert.ok(yahoo.limitations.some((item) => /no live ticks/i.test(item)));
+  assert.ok(yahoo.limitations.some((item) => /no credentials/i.test(item)));
+  assert.ok(yahoo.limitations.some((item) => /no orders/i.test(item)));
+  assert.ok(yahoo.integrationNote.includes("no live ticks, credentials or orders"));
+
+  for (const token of [
+    '"yahoo-finance": "public_https"',
+    "No live ticks",
+    "Historical snapshots only (delayed; no live ticks)",
+    "Not implemented (historical-only)",
+    "delayed historical-only: no live ticks start from the chart",
+    "Yahoo Finance supplies delayed historical snapshots only and never opens a tick stream.",
+  ]) {
+    assert.ok(connections.includes(token), `${token} is missing from the Yahoo Finance status UI`);
+  }
+  assert.ok(!/Connect broker|You are connected|live tick stream is enabled/i.test(JSON.stringify(yahoo)));
+});
+
 test("Deriv integration copy never promises brokerage or trading access", () => {
   const deriv = PLATFORMS.find((platform) => platform.id === "deriv");
   const text = JSON.stringify(deriv) + connections;
@@ -197,6 +294,32 @@ test("Deriv integration copy never promises brokerage or trading access", () => 
   assert.ok(!/Connect broker|Real money|live trading|place an order/i.test(JSON.stringify(deriv)));
   assert.ok(text.includes("No brokerage account, token, password, order, deposit or withdrawal is used."));
   assert.ok(text.includes("Validated public live ticks"));
+});
+
+test("broker platforms remain planned/not implemented with no connection claim", () => {
+  const brokerNames = [
+    "cTrader",
+    "OANDA",
+    "Interactive Brokers",
+    "TradingView",
+  ];
+  for (const name of brokerNames) {
+    const platform = PLATFORMS.find((item) => item.name === name);
+    assert.ok(platform, `${name} is missing from the directory`);
+    assert.notEqual(platform.status, "Supported", `${name} must not be marked supported`);
+    assert.ok(platform.readiness < 5, `${name} must not claim implementation`);
+    assert.equal(platform.integration, undefined, `${name} must not claim an integration`);
+    assert.ok(!/Connection successful|Connected successfully|You are connected/i.test(JSON.stringify(platform)));
+  }
+  for (const token of [
+    "NOT IMPLEMENTED",
+    "No data connection implemented",
+    "button.disabled = !status.implemented || busy;",
+    "if (!statusForPlatform(platform).implemented) return;",
+    "No credential-free connection is implemented for this provider.",
+  ]) {
+    assert.ok(connections.includes(token), `${token} is missing from the planned-provider safety UI`);
+  }
 });
 
 test("generic provider status UI covers every honest connection state", () => {
@@ -218,6 +341,8 @@ test("generic provider status UI covers every honest connection state", () => {
     "Data freshness",
     "Latest successful update",
     "Test unavailable",
+    "NOT IMPLEMENTED",
+    "No data connection implemented",
     "renderConnectionStatus(platform)",
     "refreshProviderStatus(platform)",
   ]) {
@@ -230,11 +355,101 @@ test("generic provider status UI covers every honest connection state", () => {
 
 test("planned providers expose a disabled test action without fake success", () => {
   const planned = PLATFORMS.filter((platform) => platform.status !== "Supported");
-  assert.equal(planned.length, 6);
+  assert.equal(planned.length, 4);
   for (const platform of planned) {
     const text = JSON.stringify(platform);
     assert.ok(!/Connection successful|Connected successfully|You are connected/i.test(text));
+    assert.equal(platform.integration, undefined, `${platform.name} must not expose an integration`);
+    assert.ok(platform.readiness < 5, `${platform.name} must not claim implementation`);
   }
   assert.ok(connections.includes('button.disabled = !status.implemented || busy;'));
   assert.ok(connections.includes("No credential-free connection is implemented for this provider."));
+});
+
+test("existing-account recognition is offered only where genuinely supported", () => {
+  const byId = new Map(PLATFORMS.map((platform) => [platform.id, platform]));
+  assert.equal(byId.get("metatrader-5").capabilities.account_info, true);
+  assert.equal(byId.get("kraken").capabilities.account_info, true);
+  assert.equal(byId.get("metatrader-4").capabilities.account_info, false);
+  assert.equal(byId.get("yahoo-finance").capabilities.account_info, false);
+  // MT5 platform, Kraken platform and the Deriv status builder all advertise it.
+  assert.ok((connections.match(/account_info: true/g) || []).length >= 3);
+
+  for (const token of [
+    "renderAccountConnectionSection",
+    "refreshAccountConnections",
+    "paintAccountSummary",
+    "refreshProviderAccountHint",
+    "getAccountConnections",
+    "connectProviderAccount",
+    "disconnectProviderAccount",
+    "activateProviderAccount",
+    "Existing account",
+    "Connect existing account",
+    "Recognize logged-in terminal account",
+    "Make active",
+    "Disconnect",
+    "Connected (verified)",
+    "No existing account connected yet.",
+  ]) {
+    assert.ok(connections.includes(token), `${token} is missing from the account-connection UI`);
+  }
+
+  // Honest no-connect explanations for providers that cannot verify an account.
+  assert.ok(connections.includes("No connect action is offered for this provider"));
+  assert.ok(connections.includes("Yahoo Finance is a historical market-data source only"));
+  assert.ok(connections.includes("does not publish account identity"));
+  assert.ok(!/localStorage|sessionStorage/.test(connections + api), "account secrets must never touch browser storage");
+});
+
+test("account secrets use password fields and are cleared immediately after submit", () => {
+  assert.ok(connections.includes('input.type = "password"'));
+  assert.ok(connections.includes('input.autocomplete = "off"'));
+  assert.ok(connections.includes("account-secret-input"));
+  assert.ok(connections.includes("tokenInput.value = \"\""));
+  assert.ok(connections.includes("keyInput.value = \"\""));
+  assert.ok(connections.includes("secretInput.value = \"\""));
+  assert.ok(connections.includes("never type your MT5 password into Chattrader"));
+  assert.ok(connections.includes("read-only scope only"));
+  assert.ok(connections.includes("Query funds (read) permission only"));
+  for (const selector of [
+    ".account-connection-section",
+    ".account-connection-row",
+    ".account-secret-input",
+    ".account-connections-panel",
+    ".provider-account-hint",
+  ]) {
+    assert.ok(css.includes(selector), `${selector} is missing from main.css`);
+  }
+});
+
+test("account-connections summary panel and Markets provider hint are present", () => {
+  for (const id of [
+    "account-connections-heading",
+    "account-connections-summary",
+    "account-connections-feedback",
+    "provider-account-hint",
+    "provider-account-connect-button",
+  ]) {
+    assert.ok(index.includes(`id="${id}"`), `${id} is missing from index.html`);
+  }
+  assert.ok(index.includes("Your connected accounts"));
+  assert.ok(index.includes("trading stays simulated/paper"));
+  assert.ok(index.includes('data-view-target="connections"'));
+});
+
+test("account-connection API client targets the authenticated endpoints", () => {
+  for (const token of [
+    '"/api/account-connections"',
+    "/connect`",
+    "/disconnect`",
+    "/activate`",
+    "connectProviderAccount",
+    "disconnectProviderAccount",
+    "activateProviderAccount",
+    "getAccountConnections",
+    "ACCOUNT_CONNECTION_TIMEOUT_MS",
+  ]) {
+    assert.ok(api.includes(token), `${token} is missing from api.js`);
+  }
 });

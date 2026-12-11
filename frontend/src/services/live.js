@@ -7,6 +7,7 @@ export const LIVE_STALE_AFTER_MS = 30000;
 const CONNECT_TIMEOUT_MS = 8000;
 const STALE_CHECK_MS = 5000;
 const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 8000];
+const MAX_SEEN_TICK_KEYS = 2000;
 
 export function liveSocketUrl(base = backendBaseUrl, target = {}) {
   const parsed = new URL(String(base || "http://127.0.0.1:8000"));
@@ -40,7 +41,9 @@ export function createLiveTickClient({
   let reconnectTimer = null;
   let staleTimer = null;
   let reconnectAttempts = 0;
-  let lastTickKey = null;
+  let seenTickKeys = new Set();
+  let seenTickKeyOrder = [];
+  let newestTickEpoch = null;
   let lastTickAt = null;
   let status = "disconnected";
 
@@ -79,13 +82,9 @@ export function createLiveTickClient({
 
   function scheduleReconnect() {
     if (intentionalStop || !desired || reconnectTimer) return;
-    if (reconnectAttempts >= RECONNECT_DELAYS.length) {
-      emitStatus("unavailable", {
-        message: "Live ticks are unavailable after repeated connection attempts.",
-      });
-      return;
-    }
-    const delay = RECONNECT_DELAYS[reconnectAttempts];
+    const delay = RECONNECT_DELAYS[
+      Math.min(reconnectAttempts, RECONNECT_DELAYS.length - 1)
+    ];
     reconnectAttempts += 1;
     emitStatus("reconnecting", { message: `Retrying live ticks in ${delay / 1000}s…` });
     reconnectTimer = window.setTimeout(() => {
@@ -156,9 +155,19 @@ export function createLiveTickClient({
       if (!Number.isFinite(epoch) || epoch <= 0 || !Number.isFinite(quote) || quote <= 0) {
         return;
       }
-      const key = `${epoch}:${quote}`;
-      if (key === lastTickKey) return;
-      lastTickKey = key;
+      if (newestTickEpoch !== null && epoch < newestTickEpoch) return;
+      const tradeId = frame.trade_id;
+      const key = tradeId !== null && tradeId !== undefined
+        ? `trade:${String(tradeId)}`
+        : `${epoch}:${quote}`;
+      if (seenTickKeys.has(key)) return;
+      if (seenTickKeyOrder.length >= MAX_SEEN_TICK_KEYS) {
+        const oldest = seenTickKeyOrder.shift();
+        if (oldest !== undefined) seenTickKeys.delete(oldest);
+      }
+      seenTickKeys.add(key);
+      seenTickKeyOrder.push(key);
+      newestTickEpoch = epoch;
       lastTickAt = now();
       if (status !== "live") emitStatus("live", { message: "Live ticks arriving." });
       onTick(frame);
@@ -203,7 +212,9 @@ export function createLiveTickClient({
     closeSocket();
     desired = next;
     reconnectAttempts = 0;
-    lastTickKey = null;
+    seenTickKeys = new Set();
+    seenTickKeyOrder = [];
+    newestTickEpoch = null;
     lastTickAt = null;
     status = "disconnected";
     open();
@@ -215,7 +226,9 @@ export function createLiveTickClient({
     clearTimers();
     closeSocket();
     desired = null;
-    lastTickKey = null;
+    seenTickKeys = new Set();
+    seenTickKeyOrder = [];
+    newestTickEpoch = null;
     reconnectAttempts = 0;
     emitStatus("disconnected", { message: "Live ticks stopped." });
   }

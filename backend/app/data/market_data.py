@@ -234,17 +234,12 @@ class LatestClose(tuple[float, str]):
     Subclassing tuple keeps every existing caller that unpacks or indexes the
     result working, while price-marking callers can read timestamp metadata when
     the data layer supplies it.
-    """
 
-    __slots__ = (
-        "provider",
-        "symbol",
-        "provider_symbol",
-        "fetched_at_iso",
-        "freshness_seconds",
-        "price_timestamp_iso",
-        "price_age_seconds",
-    )
+    Note: this deliberately does not declare ``__slots__``. Python rejects a
+    non-empty ``__slots__`` on subtypes of variable-length builtins such as
+    ``tuple`` (allowed only from Python 3.15), and the deployment runtime is
+    Python 3.12, so provenance attributes live in the instance ``__dict__``.
+    """
 
     def __new__(
         cls,

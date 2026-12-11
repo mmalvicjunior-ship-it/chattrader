@@ -345,6 +345,49 @@ class ProviderDirectoryResponse(BaseModel):
     statuses: list[ProviderStatusResponse] = Field(default_factory=list)
 
 
+class ProviderAccountCapability(BaseModel):
+    """Whether an existing provider account can genuinely be recognized."""
+
+    provider_id: str
+    name: str
+    account_connection_supported: bool
+    auth_method: str
+    detail: str
+    secret_fields: list[str] = Field(default_factory=list)
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+
+
+class ProviderAccountConnection(BaseModel):
+    """One masked, per-user account recognition. Never carries secrets."""
+
+    id: int
+    provider_id: str
+    masked_identifier: str
+    display_name: str
+    account_type: str = "unknown"
+    currency: str | None = None
+    is_active: bool = False
+    created_at: str | None = None
+    updated_at: str | None = None
+    last_verified_at: str | None = None
+
+
+class ProviderAccountConnectionsResponse(BaseModel):
+    connections: list[ProviderAccountConnection] = Field(default_factory=list)
+    capabilities: list[ProviderAccountCapability] = Field(default_factory=list)
+    note: str = (
+        "Existing-account recognition only (read-only/paper trading). No "
+        "balance, order, deposit or withdrawal data is read or returned, "
+        "and no provider secret is ever stored or echoed."
+    )
+
+
+class ProviderAccountConnectResponse(BaseModel):
+    connection: ProviderAccountConnection
+    detail: str = ""
+    symbols: list[str] = Field(default_factory=list)
+
+
 class MarketCatalogItem(BaseModel):
     """One registered, curated instrument from one implemented provider."""
 

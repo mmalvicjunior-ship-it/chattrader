@@ -790,6 +790,53 @@ def describe_live_stream() -> dict[str, Any]:
     }
 
 
+def authorize_account(api_token: str, *, request_fn: Any | None = None) -> dict[str, Any]:
+    """Verify a user-supplied Deriv token with the documented ``authorize`` call.
+
+    The token is used once, in memory only: it is never logged, persisted or
+    returned. Only account-recognition fields (loginid, currency, landing
+    company, virtual/demo flag) are returned; email, balances and every
+    trading/payment scope remain unused. Callers must prompt for a token
+    created with the read-only scope only.
+    """
+    token = str(api_token or "").strip()
+    if not token or len(token) > 256 or any(ch.isspace() or ord(ch) < 0x20 for ch in token):
+        raise DerivError("Enter a valid Deriv API token with read-only scope.")
+    request = request_fn or _request
+    response = request({"authorize": token})
+    if not isinstance(response, dict):
+        raise DerivError("Provider response could not be parsed.")
+    if response.get("error") or response.get("msg_type") == "error":
+        raise DerivError(_error_message(response))
+    authorization = response.get("authorize")
+    if not isinstance(authorization, dict):
+        raise DerivError("Provider rejected the request.")
+    loginid = str(authorization.get("loginid") or "").strip()
+    if not loginid:
+        raise DerivError("Provider rejected the request.")
+    raw_virtual = authorization.get("is_virtual")
+    if isinstance(raw_virtual, bool):
+        is_virtual: bool | None = raw_virtual
+    elif isinstance(raw_virtual, (int, float)):
+        is_virtual = int(raw_virtual) == 1
+    elif loginid.upper().startswith("VRTC"):
+        is_virtual = True
+    elif loginid.upper().startswith("CR") or loginid.upper().startswith("MF"):
+        is_virtual = False
+    else:
+        is_virtual = None
+    return {
+        "loginid": loginid,
+        "currency": str(authorization.get("currency") or "").strip() or None,
+        "company": str(
+            authorization.get("landing_company_name")
+            or authorization.get("landing_company_fullname")
+            or ""
+        ).strip(),
+        "is_virtual": is_virtual,
+    }
+
+
 def probe_connection() -> dict[str, Any]:
     """Make one genuine read-only request for the Connections page test action."""
     try:

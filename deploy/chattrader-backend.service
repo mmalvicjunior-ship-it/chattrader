@@ -1,0 +1,43 @@
+[Unit]
+Description=Chattrader FastAPI backend (single worker)
+Documentation=file:/opt/chattrader/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chattrader
+Group=chattrader
+WorkingDirectory=/opt/chattrader/backend
+EnvironmentFile=/etc/chattrader/backend.env
+
+# run_production.py enforces APP_ENV=production, validates the auth/security
+# configuration, and starts exactly one Uvicorn worker. Never add --workers.
+ExecStart=/opt/chattrader/backend/.venv/bin/python run_production.py
+
+# Graceful shutdown: Uvicorn handles SIGTERM, the FastAPI lifespan stops the
+# in-process Bot and pauses Demo workers, then the process exits. Give it a
+# little more than the 20-second worker shutdown budget.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# Hardening. /var/lib/chattrader is only needed for the SQLite fallback; it is
+# harmless when DATABASE_URL points at PostgreSQL/Neon. Create it before start:
+#   install -d -o chattrader -g chattrader -m 0700 /var/lib/chattrader
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/chattrader
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

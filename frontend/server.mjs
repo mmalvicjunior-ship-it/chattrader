@@ -8,6 +8,37 @@ import { fileURLToPath } from "node:url";
 const rootDir = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const host = process.env.FRONTEND_HOST || "127.0.0.1";
 const port = Number(process.env.FRONTEND_PORT || 5173);
+const isProduction = ["production", "prod"].includes(
+  (process.env.APP_ENV || "").trim().toLowerCase()
+);
+let configuredApiBase = (process.env.CHART_APP_API_BASE_URL || "").trim();
+if (isProduction && configuredApiBase) {
+  let parsedApiBase;
+  try {
+    parsedApiBase = new URL(configuredApiBase);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    throw new Error("CHART_APP_API_BASE_URL must be an HTTPS origin in production.");
+  }
+  if (
+    parsedApiBase.protocol !== "https:" ||
+    parsedApiBase.username ||
+    parsedApiBase.password ||
+    parsedApiBase.pathname !== "/" ||
+    parsedApiBase.search ||
+    parsedApiBase.hash
+  ) {
+    throw new Error("CHART_APP_API_BASE_URL must be an HTTPS origin in production.");
+  }
+  configuredApiBase = parsedApiBase.origin;
+}
+const apiBaseUrl =
+  configuredApiBase || (isProduction ? "" : "http://127.0.0.1:8000");
+// Preview mode is an explicit opt-in for static-only demos with no backend.
+// A missing API base means same-origin production routing, NOT preview.
+const previewMode = ["1", "true"].includes(
+  (process.env.CHATTRADER_PREVIEW || "").trim().toLowerCase(),
+);
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -42,7 +73,20 @@ const server = createServer(async (request, response) => {
       filePath = join(filePath, "index.html");
     }
 
-    const body = await readFile(filePath);
+    let body = await readFile(filePath);
+    if (extname(filePath).toLowerCase() === ".html") {
+      let html = body.toString("utf8");
+      html = html.replaceAll(
+        "__CHATTRADER_API_BASE_URL__",
+        apiBaseUrl,
+      );
+      // Preview requires the explicit CHATTRADER_PREVIEW opt-in (see above).
+      html = html.replaceAll(
+        "__CHATTRADER_PREVIEW__",
+        String(previewMode),
+      );
+      body = html;
+    }
     response.writeHead(200, {
       "Content-Type": MIME_TYPES[extname(filePath).toLowerCase()] || "application/octet-stream",
       "Cache-Control": "no-cache",

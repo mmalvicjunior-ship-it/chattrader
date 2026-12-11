@@ -1,0 +1,72 @@
+# Chattrader local-origin Caddyfile for TEMPORARY Windows hosting behind a tunnel.
+#
+# Topology:
+#   Internet --HTTPS/WSS--> tunnel edge (Cloudflare Quick Tunnel or Tailscale Funnel)
+#            --HTTP--------- 127.0.0.1:8080 (this Caddy, loopback only)
+#            --HTTP/WS------> 127.0.0.1:8000 (FastAPI, one worker)
+#
+# TLS is terminated at the tunnel edge, so this listener is plain HTTP and is
+# bound to loopback only. Do NOT open firewall ports or forward 8080; the
+# tunnel makes outbound connections to the edge.
+#
+# IMPORTANT: the site address is hostless (`:PORT`) and matching is done with
+# `bind` to 127.0.0.1. A site address that names a host (e.g. 127.0.0.1:8080)
+# would only match that exact Host header and break requests arriving through
+# the tunnel (which carry the public tunnel hostname). `bind 127.0.0.1` keeps
+# the listener unreachable from the LAN while accepting any Host header.
+#
+# Environment variables (set them in the same shell/session as Caddy):
+#   CHATTRADER_LOCAL_PORT    Loopback listen port (default 8080)
+#   CHATTRADER_BIND          Loopback bind address (default 127.0.0.1)
+#   CHATTRADER_FRONTEND_ROOT Absolute path to the frontend directory
+#   CHATTRADER_BACKEND       FastAPI address (default 127.0.0.1:8000)
+{
+	# No admin API and no automatic HTTPS: the tunnel edge owns TLS.
+	admin off
+	auto_https off
+}
+
+:{$CHATTRADER_LOCAL_PORT:8080} {
+	# Bind to loopback only; never expose the origin to the LAN or internet.
+	bind {$CHATTRADER_BIND:127.0.0.1}
+
+	encode zstd gzip
+
+	# Sent to the browser over the tunnel's HTTPS connection (HSTS is scoped to
+	# the tunnel hostname only). Never weakens cookie security.
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# API, including the /api/live/ticks WebSocket upgrade.
+	handle /api/* {
+		reverse_proxy {$CHATTRADER_BACKEND:127.0.0.1:8000} {
+			health_uri /api/health
+			health_interval 30s
+			health_timeout 5s
+			flush_interval -1
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 60s
+			}
+		}
+	}
+
+	# Static vanilla-JavaScript frontend. Directory listing stays off; missing
+	# files return 404 rather than being masked by index.html.
+	handle {
+		root * {$CHATTRADER_FRONTEND_ROOT}
+		file_server
+	}
+
+	log {
+		output stderr
+		format console
+		level INFO
+	}
+}

@@ -7,10 +7,12 @@ No database details are exposed through the HTTP API.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,7 +26,7 @@ from app.services.database import (
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _BACKEND_DIR / "data" / "paper_trading.sqlite3"
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 _SCHEMA_SQL = (
     """
@@ -77,6 +79,16 @@ _SCHEMA_SQL = (
         PRIMARY KEY (idempotency_key, account_epoch)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS bot_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        owner_id TEXT,
+        lease_expires_at TEXT,
+        state_version INTEGER NOT NULL DEFAULT 0
+    )
+    """,
 )
 
 # Each key is the version produced by its statements. Migrations are additive and
@@ -97,10 +109,26 @@ _IDEMPOTENCY_MIGRATION = (
     )
     """,
 )
+_BOT_STATE_MIGRATION = (
+    """
+    CREATE TABLE IF NOT EXISTS bot_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+)
+_BOT_LEASE_MIGRATION = (
+    "ALTER TABLE bot_state ADD COLUMN owner_id TEXT",
+    "ALTER TABLE bot_state ADD COLUMN lease_expires_at TEXT",
+    "ALTER TABLE bot_state ADD COLUMN state_version INTEGER NOT NULL DEFAULT 0",
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_SQL,
     2: (_ACCOUNT_EPOCH_MIGRATION,),
     3: _IDEMPOTENCY_MIGRATION,
+    4: _BOT_STATE_MIGRATION,
+    5: _BOT_LEASE_MIGRATION,
 }
 
 # PostgreSQL schema. A single account row per (user_id, namespace); the SQLite
@@ -167,6 +195,22 @@ _PG_SCHEMA_SQL = (
         PRIMARY KEY (user_id, namespace, idempotency_key, account_epoch)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS bot_state (
+        user_id INTEGER NOT NULL,
+        namespace TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        owner_id TEXT,
+        lease_expires_at TEXT,
+        state_version INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, namespace)
+    )
+    """,
+    # Existing PostgreSQL tables gain the lease/version columns additively.
+    "ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS owner_id TEXT",
+    "ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS lease_expires_at TEXT",
+    "ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS state_version INTEGER NOT NULL DEFAULT 0",
 )
 
 _paper_schema = SchemaInitializer("paper")
@@ -225,11 +269,19 @@ def initialize_database(connection: sqlite3.Connection) -> None:
             for statement in _MIGRATIONS[version]:
                 # A version-0 database may already have the newest columns; all
                 # migration statements remain additive and idempotent.
-                if (
-                    statement == _ACCOUNT_EPOCH_MIGRATION
-                    and "account_epoch" in _account_state_columns(connection)
-                ):
-                    continue
+                upper = statement.upper()
+                if "ADD COLUMN" in upper:
+                    table_match = re.search(r"ALTER TABLE\s+(\w+)", upper)
+                    column_match = re.search(r"ADD COLUMN\s+(\w+)", upper)
+                    if table_match and column_match:
+                        table = table_match.group(1).lower()
+                        column = column_match.group(1).lower()
+                        existing = {
+                            str(row[1]).lower()
+                            for row in connection.execute(f"PRAGMA table_info({table})")
+                        }
+                        if column in existing:
+                            continue
                 connection.execute(statement)
             connection.execute(
                 "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?) "
@@ -310,3 +362,276 @@ def connect(
         yield connection
     finally:
         connection.close()
+
+
+def _lease_expiry(ttl_seconds: float) -> tuple[str, str]:
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(seconds=max(1.0, float(ttl_seconds)))
+    return now.isoformat(), expires.isoformat()
+
+
+def load_bot_state_record(
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    postgres: bool = False,
+    user_id: int = 0,
+    namespace: str = "paper",
+) -> dict[str, Any] | None:
+    """Return payload + lease + optimistic-concurrency version for one account.
+
+    ``state_version`` starts at 0 for a missing row and is incremented by every
+    save. Coordination writers save with ``expected_version`` so a stale writer
+    (for example a worker whose session was just stopped via the API) fails
+    its compare-and-swap instead of overwriting newer durable intent.
+    """
+    with connect(db_path, postgres=postgres) as connection:
+        if postgres:
+            row = connection.execute(
+                "SELECT payload, owner_id, lease_expires_at, state_version, updated_at "
+                "FROM bot_state WHERE user_id = ? AND namespace = ?",
+                (int(user_id), str(namespace)),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT payload, owner_id, lease_expires_at, state_version, updated_at "
+                "FROM bot_state WHERE id = 1"
+            ).fetchone()
+    if row is None:
+        return None
+    data = dict(row)
+    payload: Any = None
+    try:
+        parsed = json.loads(data.get("payload") or "")
+        payload = parsed if isinstance(parsed, dict) else None
+    except (TypeError, ValueError):
+        payload = None
+    return {
+        "payload": payload,
+        "owner_id": data.get("owner_id"),
+        "lease_expires_at": data.get("lease_expires_at"),
+        "state_version": int(data.get("state_version") or 0),
+        "updated_at": data.get("updated_at"),
+    }
+
+
+def load_bot_state(
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    postgres: bool = False,
+    user_id: int = 0,
+    namespace: str = "paper",
+) -> dict[str, Any] | None:
+    """Return the persisted bot-state payload for one paper account, if any.
+
+    The payload is the bot service's own JSON snapshot (settings, current and
+    archived sessions, activity, counters). It is stored beside the paper
+    ledger it belongs to: one row in the SQLite file, or one
+    ``(user_id, namespace)`` row in PostgreSQL, so accounts never share state.
+    A missing or malformed payload is treated as "no saved bot state".
+    """
+    record = load_bot_state_record(
+        db_path, postgres=postgres, user_id=user_id, namespace=namespace
+    )
+    return None if record is None else record["payload"]
+
+
+def save_bot_state(
+    payload: dict[str, Any],
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    postgres: bool = False,
+    user_id: int = 0,
+    namespace: str = "paper",
+    expected_version: int | None = None,
+) -> bool:
+    """Persist one bot-state payload, replacing only that account's own row.
+
+    With ``expected_version`` the save is a compare-and-swap: it succeeds only
+    when the stored version still matches, increments the version, and returns
+    False (writing nothing) when another writer moved first. Without it (the
+    historical single-process path) the save is unconditional. Both forms
+    return True on success.
+    """
+    encoded = json.dumps(payload, separators=(",", ":"), default=str)
+    updated_at = utc_now()
+    with connect(db_path, postgres=postgres) as connection:
+        with connection:
+            if postgres:
+                if expected_version is None:
+                    connection.execute(
+                        "INSERT INTO bot_state "
+                        "(user_id, namespace, payload, updated_at, state_version) "
+                        "VALUES (?, ?, ?, ?, 1) "
+                        "ON CONFLICT (user_id, namespace) DO UPDATE SET "
+                        "payload = excluded.payload, updated_at = excluded.updated_at, "
+                        "state_version = bot_state.state_version + 1",
+                        (int(user_id), str(namespace), encoded, updated_at),
+                    )
+                    return True
+                cursor = connection.execute(
+                    "UPDATE bot_state SET payload = ?, updated_at = ?, "
+                    "state_version = state_version + 1 "
+                    "WHERE user_id = ? AND namespace = ? AND state_version = ?",
+                    (encoded, updated_at, int(user_id), str(namespace), int(expected_version)),
+                )
+                if cursor.rowcount == 1:
+                    return True
+                if int(expected_version) != 0:
+                    return False
+                cursor = connection.execute(
+                    "INSERT INTO bot_state "
+                    "(user_id, namespace, payload, updated_at, state_version) "
+                    "VALUES (?, ?, ?, ?, 1) ON CONFLICT (user_id, namespace) DO NOTHING",
+                    (int(user_id), str(namespace), encoded, updated_at),
+                )
+                return cursor.rowcount == 1
+            if expected_version is None:
+                connection.execute(
+                    "INSERT INTO bot_state (id, payload, updated_at, state_version) "
+                    "VALUES (1, ?, ?, 1) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "payload = excluded.payload, updated_at = excluded.updated_at, "
+                    "state_version = bot_state.state_version + 1",
+                    (encoded, updated_at),
+                )
+                return True
+            cursor = connection.execute(
+                "UPDATE bot_state SET payload = ?, updated_at = ?, "
+                "state_version = state_version + 1 WHERE id = 1 AND state_version = ?",
+                (encoded, updated_at, int(expected_version)),
+            )
+            if cursor.rowcount == 1:
+                return True
+            if int(expected_version) != 0:
+                return False
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO bot_state (id, payload, updated_at, state_version) "
+                "VALUES (1, ?, ?, 1)",
+                (encoded, updated_at),
+            )
+            return cursor.rowcount == 1
+
+
+def acquire_bot_lease(
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    owner_id: str,
+    ttl_seconds: float = 30.0,
+    postgres: bool = False,
+    user_id: int = 0,
+    namespace: str = "paper",
+) -> bool:
+    """Atomically claim the bot lease for one account when it is free/expired.
+
+    Exactly one caller wins: the conditional update only applies when there is
+    no owner, the caller already owns it, or the stored lease has expired
+    (ISO-8601 UTC timestamps compare lexicographically). Returns True for the
+    single winner; every concurrent loser returns False and writes nothing.
+    """
+    now_iso, expires_iso = _lease_expiry(ttl_seconds)
+    with connect(db_path, postgres=postgres) as connection:
+        with connection:
+            if postgres:
+                cursor = connection.execute(
+                    "INSERT INTO bot_state "
+                    "(user_id, namespace, payload, updated_at, owner_id, "
+                    " lease_expires_at, state_version) "
+                    "VALUES (?, ?, '', ?, ?, ?, 0) "
+                    "ON CONFLICT (user_id, namespace) DO UPDATE SET "
+                    "owner_id = EXCLUDED.owner_id, "
+                    "lease_expires_at = EXCLUDED.lease_expires_at "
+                    "WHERE bot_state.owner_id IS NULL "
+                    "OR bot_state.owner_id = EXCLUDED.owner_id "
+                    "OR bot_state.lease_expires_at IS NULL "
+                    "OR bot_state.lease_expires_at < ?",
+                    (
+                        int(user_id),
+                        str(namespace),
+                        now_iso,
+                        str(owner_id),
+                        expires_iso,
+                        now_iso,
+                    ),
+                )
+                return cursor.rowcount == 1
+            connection.execute(
+                "INSERT OR IGNORE INTO bot_state "
+                "(id, payload, updated_at, owner_id, lease_expires_at, state_version) "
+                "VALUES (1, '', ?, NULL, NULL, 0)",
+                (now_iso,),
+            )
+            cursor = connection.execute(
+                "UPDATE bot_state SET owner_id = ?, lease_expires_at = ? "
+                "WHERE id = 1 AND (owner_id IS NULL OR owner_id = ? "
+                "OR lease_expires_at IS NULL OR lease_expires_at < ?)",
+                (str(owner_id), expires_iso, str(owner_id), now_iso),
+            )
+            return cursor.rowcount == 1
+
+
+def renew_bot_lease(
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    owner_id: str,
+    ttl_seconds: float = 30.0,
+    postgres: bool = False,
+    user_id: int = 0,
+    namespace: str = "paper",
+) -> bool:
+    """Extend the lease only while this caller is still the recorded owner."""
+    _now_iso, expires_iso = _lease_expiry(ttl_seconds)
+    with connect(db_path, postgres=postgres) as connection:
+        with connection:
+            if postgres:
+                cursor = connection.execute(
+                    "UPDATE bot_state SET lease_expires_at = ? "
+                    "WHERE user_id = ? AND namespace = ? AND owner_id = ?",
+                    (expires_iso, int(user_id), str(namespace), str(owner_id)),
+                )
+            else:
+                cursor = connection.execute(
+                    "UPDATE bot_state SET lease_expires_at = ? "
+                    "WHERE id = 1 AND owner_id = ?",
+                    (expires_iso, str(owner_id)),
+                )
+            return cursor.rowcount == 1
+
+
+def release_bot_lease(
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    owner_id: str,
+    postgres: bool = False,
+    user_id: int = 0,
+    namespace: str = "paper",
+) -> None:
+    """Release the lease only when this caller still owns it (no-op otherwise)."""
+    with connect(db_path, postgres=postgres) as connection:
+        with connection:
+            if postgres:
+                connection.execute(
+                    "UPDATE bot_state SET owner_id = NULL, lease_expires_at = NULL "
+                    "WHERE user_id = ? AND namespace = ? AND owner_id = ?",
+                    (int(user_id), str(namespace), str(owner_id)),
+                )
+            else:
+                connection.execute(
+                    "UPDATE bot_state SET owner_id = NULL, lease_expires_at = NULL "
+                    "WHERE id = 1 AND owner_id = ?",
+                    (str(owner_id),),
+                )
+
+
+def list_bot_state_scopes(
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    postgres: bool = False,
+) -> list[tuple[int, str]]:
+    """List (user_id, namespace) scopes that have a bot_state row (PostgreSQL)."""
+    if not postgres:
+        return [(0, "paper")]
+    with connect(db_path, postgres=True) as connection:
+        rows = connection.execute(
+            "SELECT user_id, namespace FROM bot_state ORDER BY user_id, namespace"
+        ).fetchall()
+    return [(int(row["user_id"]), str(row["namespace"])) for row in rows]

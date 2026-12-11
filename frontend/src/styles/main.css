@@ -556,6 +556,7 @@ h3 {
 }
 
 .bot-activity-source { border-left-color: var(--pending); }
+.bot-activity-correction { border-left-color: var(--pending); }
 .bot-activity-provider-error {
   margin: 0.25rem 0 0;
   color: var(--error);

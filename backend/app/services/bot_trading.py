@@ -23,8 +23,18 @@ Strategy summary (all decisions are rule based and repeatable):
   $1.50) pauses new entries, requires a manual restart, and can close only
   bot-managed virtual quantity. Manual paper-trading P/L never hides bot losses
   or triggers the bot stop.
-* Lifecycle guards are process-local; run a single backend worker so two
-  processes cannot share one paper account with independent bot singletons.
+* Lifecycle state (session, settings, activity, processed candle, bot-owned
+  quantities) is persisted beside the paper ledger, so START survives browser
+  close and a backend restart recovers the same session without duplicating
+  trades. For the separate-worker deployment (``run_bot_worker.py`` with
+  ``BOT_EXECUTION_MODE=external`` on the API), a durable per-account lease
+  plus compare-and-swap saves guarantee exactly one worker owns an account;
+  the legacy in-process mode still requires a single backend process.
+* Bounded self-correction: two consecutive losing bot exits tighten the entry
+  threshold by one check and pause new entries for a few candles while the
+  strategy keeps reassessing completed candles. A profitable exit relaxes the
+  level by one. Corrections only ever tighten within the existing controls;
+  the loss limit and risk stop are never loosened or bypassed.
 
 The loss limit is an educational control, not a guarantee: gaps, delayed data,
 and the no-slippage simulation can produce different results in real markets.
@@ -34,6 +44,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -71,7 +82,14 @@ from app.models.schemas import (
 from app.services.analysis_service import build_analysis
 from app.services.database import PostgresError
 from app.services.evidence_service import build_evidence_items
-from app.services.paper_storage import utc_now
+from app.services.paper_storage import (
+    acquire_bot_lease,
+    load_bot_state_record,
+    release_bot_lease,
+    renew_bot_lease,
+    save_bot_state,
+    utc_now,
+)
 from app.services.paper_trading import (
     PaperTradingAccount,
     PaperTradingError,
@@ -95,6 +113,27 @@ MAX_CONSECUTIVE_DATA_FAILURES = 2
 MIN_SIGNAL_SCORE = 7
 TOTAL_SIGNAL_CHECKS = 9
 BOT_SHUTDOWN_JOIN_SECONDS = 20.0
+
+# Separate-worker coordination. A worker process that owns an account's bot
+# holds a durable lease (bot_state.owner_id, schema v5) so exactly one worker
+# can trade for that account; payload saves are compare-and-swap on
+# state_version so a stale writer cannot overwrite a newer STOP intent. The
+# API process runs with BOT_EXECUTION_MODE=external: it only writes durable
+# START/STOP/settings intent and never spawns the trading thread.
+BOT_LEASE_TTL_SECONDS = 30.0
+BOT_LEASE_RENEW_SECONDS = 10.0
+
+
+def _env_manages_worker_thread() -> bool:
+    return (os.getenv("BOT_EXECUTION_MODE") or "").strip().lower() != "external"
+
+# Bounded self-correction. Two consecutive losing bot exits trigger one level
+# of tightening (entry threshold +1 check, capped at the available checks)
+# plus a short candle-count pause on new entries. Levels are capped and only
+# ever tighten; the session loss limit is never changed by a correction.
+MAX_CORRECTION_LEVEL = 2
+CORRECTION_LOSS_STREAK_TRIGGER = 2
+CORRECTION_PAUSE_CANDLES = {1: 2, 2: 3}
 
 # Timestamps from a public provider can differ slightly from the local clock.
 # A candle newer than this tolerance is rejected as future-dated instead of
@@ -127,7 +166,7 @@ BOT_RISK_NOTES = [
     "Demo data, when shown, is deterministic simulated data and is not real market prices.",
     "The bot is long-only, uses one small notional per idea, and enforces a cooldown and entry cap.",
     "The loss limit uses only bot-attributable P/L; manual paper trades are reported separately.",
-    "Lifecycle locks are process-local. Run one backend worker to avoid duplicate bots sharing an account.",
+    "Bot state is persisted with the virtual account and recovered after a backend restart. In the separate-worker deployment a durable per-account lease ensures only one worker trades for an account.",
 ]
 
 _FRESHNESS_NOTE = (
@@ -230,6 +269,11 @@ class _Session:
     last_entry_clock: float | None = None
     last_entry_time: str | None = None
     rejections: int = 0
+    # Bounded self-correction state (persisted with the session).
+    correction_level: int = 0
+    consecutive_losing_exits: int = 0
+    correction_pause_candles_remaining: int = 0
+    last_correction_reason: str | None = None
     owned: dict[str, float] = field(default_factory=dict)
     owned_cost: dict[str, float] = field(default_factory=dict)
     bot_realized: float = 0.0
@@ -399,6 +443,8 @@ def evaluate_signal(
     analysis: dict[str, Any],
     evidence: list[Any],
     latest_close: float,
+    *,
+    required_score_bonus: int = 0,
 ) -> SignalDecision:
     """Apply the documented, deterministic entry rules to one analysis result.
 
@@ -544,9 +590,12 @@ def evaluate_signal(
     # Keep the documented 7-of-9 proportion without making an unavailable
     # provider field impossible to satisfy. With 8 available checks the
     # threshold is 6; with all 9 it remains 7.
-    required_score = max(
-        1, round(MIN_SIGNAL_SCORE * available_checks / TOTAL_SIGNAL_CHECKS)
-    )
+    # Bounded self-correction may raise (never lower) the entry threshold by a
+    # capped bonus, so a recovering strategy must clear a stricter bar. The
+    # bonus can never exceed the checks actually available.
+    bonus = max(0, min(MAX_CORRECTION_LEVEL, int(required_score_bonus or 0)))
+    base_required = round(MIN_SIGNAL_SCORE * available_checks / TOTAL_SIGNAL_CHECKS)
+    required_score = max(1, min(available_checks, base_required + bonus))
     qualifies = not hard_blockers and len(checks) >= required_score
 
     if qualifies:
@@ -579,6 +628,11 @@ def evaluate_signal(
         decision_reason += (
             " Volume is unavailable from this provider and was excluded from the "
             "denominator (not treated as confirmed)."
+        )
+    if bonus:
+        decision_reason += (
+            f" Self-correction level {bonus} raised the entry threshold by "
+            f"{bonus} check(s); the session loss limit is unchanged."
         )
     return SignalDecision(
         action="buy" if qualifies else "hold",
@@ -656,7 +710,17 @@ class AutomatedPaperTradingService:
         clock: Callable[[], float] = time.monotonic,
         utc_now_fn: Callable[[], str] = utc_now,
         stop_join_seconds: float = 2.0,
+        worker_id: str | None = None,
+        manage_worker_thread: bool | None = None,
     ) -> None:
+        """Create a bot service for one paper account.
+
+        ``manage_worker_thread`` defaults to the ``BOT_EXECUTION_MODE`` env
+        (external = API-only intent writer, no thread). ``worker_id`` marks a
+        dedicated worker process: it must hold the durable per-account lease
+        before recovering/trading, and its saves are CAS-guarded. With neither
+        (the historical in-process default) behaviour is unchanged.
+        """
         self.account = account if account is not None else paper_account
         self._poll_seconds = max(0.01, float(poll_seconds))
         self._stop_join_seconds = max(0.0, float(stop_join_seconds))
@@ -674,6 +738,509 @@ class AutomatedPaperTradingService:
         self._next_activity_id = 1
         self._next_session_number = 1
         self._next_trade_record_id = 1
+        # Persistence identity mirrors the paper account's own storage scope,
+        # so bot state lives beside (and only beside) its owner's ledger.
+        self._pg = bool(getattr(self.account, "_pg", False))
+        self._bot_user_id = (
+            int(getattr(self.account, "user_id", 0) or 0) if self._pg else 0
+        )
+        self._bot_namespace = str(
+            getattr(self.account, "namespace", "paper") or "paper"
+        )
+        self._bot_db_path = None if self._pg else getattr(self.account, "db_path", None)
+        # Set by shutdown(): the thread exits for process teardown but the
+        # durable desired state is preserved for recovery on the next start.
+        self._shutdown_preserve_desired = False
+        self._worker_id = str(worker_id) if worker_id else None
+        self._manage_worker_thread = (
+            _env_manages_worker_thread()
+            if manage_worker_thread is None
+            else bool(manage_worker_thread)
+        )
+        # CAS/lease coordination is active only in the distributed deployment
+        # (dedicated worker, or API with BOT_EXECUTION_MODE=external). The
+        # legacy single-process path keeps unconditional saves exactly.
+        self._coordination = bool(self._worker_id) or not self._manage_worker_thread
+        self._lease_owned = False
+        self._lease_lost = False
+        self._last_lease_renew_monotonic = 0.0
+        self._persisted_version = 0
+        self._load_persisted_state()
+
+    # ------------------------------------------------------------------
+    # Durable bot state (settings, session, activity, dedup markers)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _jsonable_value(value: Any) -> Any:
+        if hasattr(value, "model_dump"):
+            return value.model_dump()
+        if isinstance(value, dict):
+            return {str(k): AutomatedPaperTradingService._jsonable_value(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [AutomatedPaperTradingService._jsonable_value(v) for v in value]
+        return value
+
+    @classmethod
+    def _session_to_payload(cls, session: _Session) -> dict[str, Any]:
+        return {key: cls._jsonable_value(value) for key, value in vars(session).items()}
+
+    @staticmethod
+    def _tupleize(value: Any) -> Any:
+        if isinstance(value, list):
+            return tuple(AutomatedPaperTradingService._tupleize(item) for item in value)
+        return value
+
+    @classmethod
+    def _session_from_payload(cls, payload: Any) -> _Session | None:
+        if not isinstance(payload, dict):
+            return None
+        allowed = set(_Session.__dataclass_fields__)
+        kwargs: dict[str, Any] = {
+            key: value for key, value in payload.items() if key in allowed
+        }
+        if kwargs.get("last_signal") is not None:
+            kwargs["last_signal"] = BotSignalRecord(**kwargs["last_signal"])
+        for key, model in (("recent_signals", BotSignalRecord), ("entries", BotTradeRecord), ("exits", BotTradeRecord)):
+            items = kwargs.get(key) or []
+            kwargs[key] = [model(**item) for item in items if isinstance(item, dict)]
+        if kwargs.get("expected_fingerprint") is not None:
+            kwargs["expected_fingerprint"] = cls._tupleize(kwargs["expected_fingerprint"])
+        for key in ("owned", "owned_cost"):
+            raw = kwargs.get(key) or {}
+            kwargs[key] = {str(k): float(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+        raw_candle = kwargs.get("entry_candle") or {}
+        kwargs["entry_candle"] = (
+            {str(k): str(v) for k, v in raw_candle.items()} if isinstance(raw_candle, dict) else {}
+        )
+        return _Session(**kwargs)
+
+    def _state_payload_locked(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "status": self._status,
+            "error": self._error,
+            "settings": {
+                "max_session_loss": self._settings.max_session_loss,
+                "stop_policy": self._settings.stop_policy,
+            },
+            "next_activity_id": self._next_activity_id,
+            "next_session_number": self._next_session_number,
+            "next_trade_record_id": self._next_trade_record_id,
+            "activity": list(self._activity),
+            "sessions": [self._session_to_payload(item) for item in self._sessions],
+            "session": self._session_to_payload(self._session) if self._session else None,
+            "saved_at": self._utc_now(),
+        }
+
+    def _reset_state_in_memory(self) -> None:
+        self._status = "Stopped"
+        self._error = None
+        self._settings = _Settings()
+        self._session = None
+        self._sessions = []
+        self._activity = []
+        self._next_activity_id = 1
+        self._next_session_number = 1
+        self._next_trade_record_id = 1
+
+    def _adopt_payload_locked(
+        self, payload: dict[str, Any], *, preserve_session_identity: bool = False
+    ) -> bool:
+        """Replace in-memory state from a durable payload (all-or-nothing)."""
+        previous_session = self._session
+        try:
+            settings = payload.get("settings") or {}
+            loss = _finite(settings.get("max_session_loss"))
+            if loss is not None and round(loss, 2) in ALLOWED_LOSS_LIMITS:
+                new_loss = float(round(loss, 2))
+            else:
+                new_loss = self._settings.max_session_loss
+            new_policy = (
+                str(settings["stop_policy"])
+                if settings.get("stop_policy") in ("close_positions", "keep_positions")
+                else self._settings.stop_policy
+            )
+            status = payload.get("status")
+            new_status: BotStatus = status if isinstance(status, str) else "Stopped"  # type: ignore[assignment]
+            activity = payload.get("activity") or []
+            new_activity = [dict(item) for item in activity if isinstance(item, dict)][
+                -MAX_ACTIVITY_RECORDS:
+            ]
+            sessions = [
+                restored
+                for restored in (
+                    self._session_from_payload(item)
+                    for item in (payload.get("sessions") or [])
+                )
+                if restored is not None
+            ]
+            parsed_session = self._session_from_payload(payload.get("session"))
+        except Exception:
+            self._reset_state_in_memory()
+            return False
+        self._settings.max_session_loss = new_loss
+        self._settings.stop_policy = new_policy
+        self._status = new_status
+        self._error = payload.get("error")
+        self._next_activity_id = max(1, int(payload.get("next_activity_id") or 1))
+        self._next_session_number = max(1, int(payload.get("next_session_number") or 1))
+        self._next_trade_record_id = max(1, int(payload.get("next_trade_record_id") or 1))
+        self._activity = new_activity
+        self._sessions = sessions[-MAX_SESSION_RECORDS:]
+        if (
+            preserve_session_identity
+            and previous_session is not None
+            and parsed_session is not None
+            and parsed_session.id == previous_session.id
+        ):
+            previous_session.__dict__.update(parsed_session.__dict__)
+            self._session = previous_session
+        else:
+            self._session = parsed_session
+        return True
+
+    def _load_record_locked(self) -> dict[str, Any] | None:
+        try:
+            return load_bot_state_record(
+                self._bot_db_path,
+                postgres=self._pg,
+                user_id=self._bot_user_id,
+                namespace=self._bot_namespace,
+            )
+        except Exception:
+            return None
+
+    def _persist_locked(self, *, strict: bool = False) -> bool:
+        """Persist durable bot state beside this account's paper ledger.
+
+        Best-effort by default (a storage hiccup must not crash the worker
+        loop); ``strict`` re-raises so START can refuse to run unpersisted.
+        After ``shutdown()`` persistence is suppressed so process teardown
+        never overwrites the durable running state it must preserve. In
+        coordination mode the save is a CAS on ``state_version``: on conflict
+        the durable record is adopted (a newer STOP intent always wins) and
+        nothing stale is written.
+        """
+        if self._shutdown_preserve_desired or self._lease_lost:
+            return False
+        if self._worker_id and not self._lease_owned:
+            return False
+        try:
+            if self._coordination:
+                saved = save_bot_state(
+                    self._state_payload_locked(),
+                    self._bot_db_path,
+                    postgres=self._pg,
+                    user_id=self._bot_user_id,
+                    namespace=self._bot_namespace,
+                    expected_version=self._persisted_version,
+                )
+                if saved:
+                    self._persisted_version += 1
+                    return True
+                self._handle_persist_conflict_locked()
+                return False
+            save_bot_state(
+                self._state_payload_locked(),
+                self._bot_db_path,
+                postgres=self._pg,
+                user_id=self._bot_user_id,
+                namespace=self._bot_namespace,
+            )
+        except Exception:
+            if strict:
+                raise
+            return False
+        return True
+
+    def _handle_persist_conflict_locked(self) -> None:
+        """Adopt the durable record after a CAS conflict; signal a worker stop."""
+        record = self._load_record_locked()
+        if record is None or record.get("payload") is None:
+            return
+        self._persisted_version = int(record.get("state_version") or 0)
+        payload = record["payload"]
+        if self._adopt_payload_locked(payload, preserve_session_identity=True):
+            if self._worker is not None:
+                self._worker.event.set()
+
+    # ------------------------------------------------------------------
+    # Durable lease + cross-process authority (separate worker deployment)
+    # ------------------------------------------------------------------
+    @property
+    def lease_owned(self) -> bool:
+        return bool(self._lease_owned)
+
+    @property
+    def worker_id(self) -> str | None:
+        return self._worker_id
+
+    @property
+    def manages_worker_thread(self) -> bool:
+        return bool(self._manage_worker_thread)
+
+    def _acquire_lease_locked(self) -> bool:
+        if not self._worker_id:
+            return True
+        try:
+            acquired = acquire_bot_lease(
+                self._bot_db_path,
+                owner_id=self._worker_id,
+                ttl_seconds=BOT_LEASE_TTL_SECONDS,
+                postgres=self._pg,
+                user_id=self._bot_user_id,
+                namespace=self._bot_namespace,
+            )
+        except Exception:
+            return False
+        if acquired:
+            self._lease_owned = True
+            self._lease_lost = False
+            self._last_lease_renew_monotonic = time.monotonic()
+        return acquired
+
+    def _renew_lease_locked(self, *, force: bool = False) -> bool:
+        if not self._worker_id:
+            return True
+        if self._lease_lost or not self._lease_owned:
+            return False
+        now = time.monotonic()
+        if not force and now - self._last_lease_renew_monotonic < BOT_LEASE_RENEW_SECONDS:
+            return True
+        try:
+            renewed = renew_bot_lease(
+                self._bot_db_path,
+                owner_id=self._worker_id,
+                ttl_seconds=BOT_LEASE_TTL_SECONDS,
+                postgres=self._pg,
+                user_id=self._bot_user_id,
+                namespace=self._bot_namespace,
+            )
+        except Exception:
+            renewed = False
+        if renewed:
+            self._last_lease_renew_monotonic = now
+            return True
+        self._lease_owned = False
+        self._lease_lost = True
+        if self._worker is not None:
+            self._worker.event.set()
+        return False
+
+    def release_lease(self) -> None:
+        """Release the durable lease if this service still owns it."""
+        with self._lock:
+            if self._worker_id and self._lease_owned:
+                try:
+                    release_bot_lease(
+                        self._bot_db_path,
+                        owner_id=self._worker_id,
+                        postgres=self._pg,
+                        user_id=self._bot_user_id,
+                        namespace=self._bot_namespace,
+                    )
+                except Exception:
+                    pass
+                self._lease_owned = False
+
+    def _lease_is_live(self, record: dict[str, Any] | None) -> bool:
+        if not record or not record.get("owner_id") or not record.get("lease_expires_at"):
+            return False
+        try:
+            expires = datetime.fromisoformat(
+                str(record["lease_expires_at"]).replace("Z", "+00:00")
+            )
+        except ValueError:
+            return False
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        return expires >= datetime.now(timezone.utc)
+
+    def _check_durable_authority_locked(self, candle_time: str | None = None) -> bool:
+        """Verify (worker mode) this worker may still trade for this session.
+
+        Reloads the durable record: a STOP written by the API, a different
+        session, an already-processed candle from another owner, or a lost
+        lease all abort the order before any paper fill is submitted. A
+        durable ``Stopping`` is finalised to ``Stopped`` by the lease owner.
+        """
+        if not self._worker_id:
+            return True
+        if self._lease_lost or not self._lease_owned:
+            return False
+        record = self._load_record_locked()
+        if record is None or record.get("payload") is None:
+            self._lease_lost = True
+            self._lease_owned = False
+            return False
+        payload = record["payload"]
+        self._persisted_version = int(record.get("state_version") or 0)
+        durable_status = payload.get("status")
+        durable_session = payload.get("session") or {}
+        durable_session_id = durable_session.get("id") if isinstance(durable_session, dict) else None
+        current_id = self._session.id if self._session is not None else None
+        if durable_status == "Stopping" and durable_session_id == current_id:
+            self._adopt_payload_locked(payload, preserve_session_identity=True)
+            self._status = "Stopped"
+            if self._session is not None:
+                self._session.status = "Stopped"
+                self._session.stopped_at = self._session.stopped_at or self._utc_now()
+                self._session.stop_reason = self._session.stop_reason or "Manual stop"
+                self._archive_locked()
+            self._persist_locked()
+            if self._worker is not None:
+                self._worker.event.set()
+            return False
+        if durable_status not in ACTIVE_STATUSES or durable_session_id != current_id:
+            self._adopt_payload_locked(payload, preserve_session_identity=True)
+            if self._worker is not None:
+                self._worker.event.set()
+            return False
+        if (
+            candle_time is not None
+            and isinstance(durable_session, dict)
+            and durable_session.get("processed_candle") == candle_time
+            and durable_session.get("processed_candle")
+            != (self._session.processed_candle if self._session else None)
+        ):
+            # Another owner already processed/took this candle; adopt its
+            # counters so this candle is never evaluated twice.
+            self._adopt_payload_locked(payload, preserve_session_identity=True)
+            return False
+        return self._renew_lease_locked(force=True)
+
+    def _refresh_from_storage_locked(self) -> None:
+        """External (API) mode: adopt the worker's latest durable record."""
+        if self._manage_worker_thread:
+            return
+        record = self._load_record_locked()
+        if record is None or record.get("payload") is None:
+            if record is not None:
+                self._persisted_version = int(record.get("state_version") or 0)
+            return
+        self._persisted_version = int(record.get("state_version") or 0)
+        self._adopt_payload_locked(record["payload"])
+
+    def _load_persisted_state(self) -> None:
+        record = self._load_record_locked()
+        if record is None:
+            return
+        self._persisted_version = int(record.get("state_version") or 0)
+        payload = record.get("payload")
+        if not payload:
+            return
+        if not self._adopt_payload_locked(payload):
+            self._persisted_version = int(record.get("state_version") or 0)
+            return
+        if not self._manage_worker_thread:
+            # API/external mode never spawns recovery work; the dedicated
+            # worker owns (and finalises) the session lifecycle.
+            return
+        with self._lock:
+            if self._worker_id and self._status in (
+                ACTIVE_STATUSES | {"Stopping"}
+            ):
+                if not self._acquire_lease_locked():
+                    # Another worker holds this account. Trade nothing and
+                    # persist nothing; the supervisor retries after expiry.
+                    return
+            self._recover_after_restart()
+
+    def _restore_entry_cooldown_after_restart(self, session: _Session) -> None:
+        """Re-anchor the monotonic entry cooldown to wall-clock time."""
+        if session.last_entry_clock is None:
+            return
+        raw = session.last_entry_time
+        if not raw:
+            session.last_entry_clock = None
+            return
+        try:
+            parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            session.last_entry_clock = None
+            return
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        elapsed = (datetime.now(timezone.utc) - parsed).total_seconds()
+        if elapsed >= COOLDOWN_SECONDS:
+            session.last_entry_clock = None
+        elif elapsed <= 0:
+            session.last_entry_clock = self._clock()
+        else:
+            session.last_entry_clock = self._clock() - elapsed
+
+    def _create_worker_locked(self, session: _Session, *, start_thread: bool = True) -> _Worker:
+        worker = _Worker(event=threading.Event(), session=session)
+        worker.thread = threading.Thread(
+            target=self._run_loop,
+            args=(worker,),
+            name=f"educational-paper-bot-{session.id}",
+            daemon=True,
+        )
+        self._worker = worker
+        if start_thread:
+            worker.thread.start()
+        return worker
+
+    def _recover_after_restart(self) -> None:
+        """Resume a durably active session exactly once, after reconciliation.
+
+        Runs when a fresh service instance loads persisted state (backend
+        restart, new process, or first request after a recycle). Stopped and
+        terminal sessions stay stopped; a session interrupted mid-stop is
+        finalised as Stopped. Active sessions are reconciled against the
+        persisted paper account first: a reset/replaced account, uncertain
+        bot ownership, or an already-breached loss limit pauses/stops safely
+        instead of resuming.
+        """
+        session = self._session
+        if session is None:
+            if self._status in ACTIVE_STATUSES or self._status == "Stopping":
+                self._status = "Stopped"
+            return
+        if self._status == "Stopping":
+            self._status = "Stopped"
+            session.status = "Stopped"
+            session.stopped_at = session.stopped_at or self._utc_now()
+            session.stop_reason = session.stop_reason or "Manual stop"
+            self._archive_locked()
+            self._persist_locked()
+            return
+        if self._status not in ACTIVE_STATUSES:
+            session.status = self._status
+            return
+        session.status = self._status
+        self._restore_entry_cooldown_after_restart(session)
+        try:
+            info = self._sync_metrics_locked()
+        except Exception:
+            return
+        if info is None:
+            return
+        if info.get("reset_detected"):
+            self._handle_external_change_locked(
+                "The virtual account was reset or replaced while the bot was active; "
+                "the session was stopped to protect P/L accounting.",
+                session=session,
+            )
+            return
+        if self._ownership_uncertain_locked(session, info["snapshot"]):
+            return
+        if self._risk_limit_reached_locked(info):
+            self._trigger_risk_stop_locked(info, session=session)
+            return
+        self._create_worker_locked(session)
+        self._log_locked(
+            "start",
+            "Bot recovered after a backend restart; the persisted session resumed "
+            "without duplicating any simulated order.",
+            symbol=session.symbol,
+            interval=session.interval,
+            source=session.last_price_source,
+            provider_status=session.provider_status,
+            provider_error=session.provider_error,
+        )
+        self._persist_locked()
 
     # ------------------------------------------------------------------
     # Public lifecycle API
@@ -684,6 +1251,8 @@ class AutomatedPaperTradingService:
         This keeps a page refresh from showing a permanent Starting or Stopping
         badge after the process or the background loop has already finished.
         """
+        if self._shutdown_preserve_desired:
+            return
         worker = self._worker
         if worker is None or worker.thread is None or worker.thread.is_alive():
             return
@@ -693,6 +1262,7 @@ class AutomatedPaperTradingService:
                 self._session.status = "Stopped"
                 self._session.stopped_at = self._session.stopped_at or self._utc_now()
                 self._archive_locked()
+            self._persist_locked()
         elif self._status == "Starting":
             self._error_locked(
                 "The bot worker exited before the session became ready. No further "
@@ -702,9 +1272,10 @@ class AutomatedPaperTradingService:
 
     def status(self) -> BotStatusResponse:
         with self._lock:
+            self._refresh_from_storage_locked()
             self._reconcile_worker_locked()
             info = self._sync_metrics_locked()
-            if info and info.get("reset_detected"):
+            if info and info.get("reset_detected") and not self._shutdown_preserve_desired:
                 self._handle_external_change_locked(
                     "The virtual account was reset or replaced while the bot was active; "
                     "the session was stopped to protect P/L accounting."
@@ -718,6 +1289,7 @@ class AutomatedPaperTradingService:
 
     def history(self) -> BotHistoryResponse:
         with self._lock:
+            self._refresh_from_storage_locked()
             return BotHistoryResponse(
                 sessions=[self._session_record_locked(item) for item in self._sessions],
                 activity=[BotActivity(**item) for item in self._activity],
@@ -742,6 +1314,11 @@ class AutomatedPaperTradingService:
             else _validate_stop_policy(stop_policy)
         )
         with self._lock:
+            self._refresh_from_storage_locked()
+            if max_session_loss is None:
+                normalized_loss = self._settings.max_session_loss
+            if stop_policy is None:
+                normalized_policy = self._settings.stop_policy
             if self._status in ACTIVE_STATUSES or self._status == "Stopping":
                 raise BotStateError(
                     "Stop the bot before changing risk settings. This keeps the active "
@@ -754,6 +1331,7 @@ class AutomatedPaperTradingService:
                 f"Maximum session loss set to ${normalized_loss:.2f}; "
                 f"stop policy set to {normalized_policy}.",
             )
+            self._persist_locked()
             return self._response_locked()
 
     def start(
@@ -786,15 +1364,73 @@ class AutomatedPaperTradingService:
         # A stop request therefore cannot race a new session into existence.
         with self._lifecycle_lock:
             with self._lock:
-                if self._worker is not None and self._worker.thread is not None:
-                    if self._worker.thread.is_alive():
-                        raise BotStateError(
-                            "A bot session is already active or its previous worker is still "
-                            "stopping. Wait for it to exit before starting another session."
+                # An explicit START after process teardown is a user action,
+                # not teardown: durable state may be written again.
+                self._shutdown_preserve_desired = False
+                self._refresh_from_storage_locked()
+                if max_session_loss is None:
+                    loss_limit = self._settings.max_session_loss
+                if stop_policy is None:
+                    policy = self._settings.stop_policy
+                current = self._session
+
+                def selection_matches(session: _Session) -> bool:
+                    return (
+                        session.symbol == ticker
+                        and session.interval == selected_interval
+                        and session.range == selected_range
+                        and session.provider == selected_provider
+                        and float(session.max_session_loss) == float(loss_limit)
+                        and session.stop_policy == policy
+                    )
+
+                worker_alive = bool(
+                    self._worker is not None
+                    and self._worker.thread is not None
+                    and self._worker.thread.is_alive()
+                )
+                if worker_alive:
+                    if (
+                        self._status in ACTIVE_STATUSES
+                        and current is not None
+                        and selection_matches(current)
+                    ):
+                        # Idempotent retry (double click, retried request, or a
+                        # retry after the first response timed out): the same
+                        # session and worker keep running; nothing is created.
+                        return self._response_locked(self._sync_metrics_locked())
+                    raise BotStateError(
+                        "A bot session is already active or its previous worker is still "
+                        "stopping. Wait for it to exit before starting another session."
+                    )
+                if self._status in ACTIVE_STATUSES:
+                    if current is not None and selection_matches(current):
+                        if not self._manage_worker_thread:
+                            # External API mode: the dedicated worker owns the
+                            # thread; a retry of the same START is a no-op.
+                            return self._response_locked(self._sync_metrics_locked())
+                        # Same selection, but the worker thread is gone (for
+                        # example after a restart that found this instance):
+                        # resume the existing session instead of creating one.
+                        self._restore_entry_cooldown_after_restart(current)
+                        self._create_worker_locked(current)
+                        self._log_locked(
+                            "start",
+                            "Duplicate Start Bot request matched the active persisted "
+                            "session; the existing session resumed instead of creating "
+                            "a duplicate.",
+                            symbol=current.symbol,
+                            interval=current.interval,
                         )
-                if self._status in ACTIVE_STATUSES or self._status == "Stopping":
+                        self._persist_locked()
+                        return self._response_locked(self._sync_metrics_locked())
                     raise BotStateError(
                         f"The bot is already {self._status.lower()}. Stop it before starting a new session."
+                    )
+                if self._status == "Stopping":
+                    raise BotStateError(
+                        "A bot session is already active or its previous worker is still "
+                        "stopping. Wait for it to exit before starting another session."
                     )
                 if self._status in {"Risk Limit Reached", "Error"}:
                     previous_status = self._status
@@ -810,6 +1446,17 @@ class AutomatedPaperTradingService:
                         "counter now starts from the current virtual equity.",
                     )
 
+                if self._worker_id and not self._lease_owned:
+                    if not self._acquire_lease_locked():
+                        raise BotStateError(
+                            "Another bot worker currently owns this account's session. "
+                            "Wait for its lease to expire before starting."
+                        )
+
+                previous_settings = (
+                    self._settings.max_session_loss,
+                    self._settings.stop_policy,
+                )
                 self._error = None
                 self._settings.max_session_loss = loss_limit
                 self._settings.stop_policy = policy
@@ -840,14 +1487,11 @@ class AutomatedPaperTradingService:
                 self._next_session_number += 1
                 self._session = session
                 self._status = "Starting"
-                worker = _Worker(event=threading.Event(), session=session)
-                worker.thread = threading.Thread(
-                    target=self._run_loop,
-                    args=(worker,),
-                    name=f"educational-paper-bot-{session.id}",
-                    daemon=True,
+                worker = (
+                    self._create_worker_locked(session, start_thread=False)
+                    if self._manage_worker_thread
+                    else None
                 )
-                self._worker = worker
                 self._log_locked(
                     "start",
                     f"Start Bot requested for {ticker} on {selected_interval} via "
@@ -863,19 +1507,47 @@ class AutomatedPaperTradingService:
                         BOT_DISCLAIMER,
                     ],
                 )
-                worker.thread.start()
+                try:
+                    # Persist the durable Starting state before the worker can
+                    # act, so a restart recovers this session instead of
+                    # losing it. Refuse to run unpersisted.
+                    persisted = self._persist_locked(strict=True)
+                    if not persisted:
+                        raise BotStateError(
+                            "Bot state changed concurrently; refresh status and retry Start Bot."
+                        )
+                except Exception:
+                    if self._session is session:
+                        self._worker = None
+                        self._session = None
+                        self._status = "Stopped"
+                        self._settings.max_session_loss, self._settings.stop_policy = previous_settings
+                    raise
+                if worker is not None:
+                    assert worker.thread is not None
+                    worker.thread.start()
                 info = self._sync_metrics_locked()
                 return self._response_locked(info)
 
     def stop(self) -> BotStatusResponse:
         with self._lifecycle_lock:
             worker: _Worker | None = None
+            external_deferred_stop = False
             with self._lock:
+                # An explicit STOP is a user decision: durable state is written.
+                self._shutdown_preserve_desired = False
+                self._refresh_from_storage_locked()
+                if not self._manage_worker_thread and self._session is not None:
+                    # A live lease means a dedicated worker owns the session:
+                    # persist Stopping intent only and let that worker
+                    # finalise (it re-checks durable authority before orders).
+                    external_deferred_stop = self._lease_is_live(self._load_record_locked())
                 stoppable = self._status in STOPPABLE_STATUSES
                 if not stoppable and self._session is None:
                     self._log_locked(
                         "stop", "Stop Bot was clicked, but the bot was already stopped."
                     )
+                    self._persist_locked()
                     return self._response_locked()
 
                 previous_status = self._status
@@ -888,7 +1560,9 @@ class AutomatedPaperTradingService:
                     and worker.thread is not threading.current_thread()
                     and worker.thread.is_alive()
                 )
-                self._status = "Stopping" if thread_alive else "Stopped"
+                self._status = (
+                    "Stopping" if thread_alive or external_deferred_stop else "Stopped"
+                )
                 self._error = None
                 session = self._session
                 if session is not None:
@@ -905,8 +1579,40 @@ class AutomatedPaperTradingService:
                         symbol=session.symbol if session else None,
                         interval=session.interval if session else None,
                     )
-                if not thread_alive and session is not None:
+                if not thread_alive and not external_deferred_stop and session is not None:
                     self._archive_locked()
+                # Persist the stop intent (Stopping, then Stopped below) so a
+                # restart cannot resurrect a session the user stopped. In
+                # coordination mode a CAS loss means the worker saved progress
+                # first: re-apply the intent on the adopted durable record
+                # (bounded) unless that record already reached a terminal stop.
+                persisted = self._persist_locked()
+                attempts = 0
+                while (
+                    not persisted
+                    and attempts < 4
+                    and self._coordination
+                    and self._status not in {"Stopped", "Risk Limit Reached", "Error"}
+                ):
+                    attempts += 1
+                    self._status = (
+                        "Stopping"
+                        if thread_alive or external_deferred_stop
+                        else "Stopped"
+                    )
+                    self._error = None
+                    if self._session is not None:
+                        self._session.status = self._status
+                        self._session.stopped_at = self._utc_now()
+                        self._session.stop_reason = "Manual stop"
+                        self._session.error = None
+                    if (
+                        not thread_alive
+                        and not external_deferred_stop
+                        and self._session is not None
+                    ):
+                        self._archive_locked()
+                    persisted = self._persist_locked()
 
             if (
                 worker is not None
@@ -923,7 +1629,11 @@ class AutomatedPaperTradingService:
                     and worker.thread is not threading.current_thread()
                     and worker.thread.is_alive()
                 )
-                if self._status == "Stopping" and not still_alive:
+                if (
+                    self._status == "Stopping"
+                    and not still_alive
+                    and not external_deferred_stop
+                ):
                     self._status = "Stopped"
                     if self._session is not None:
                         self._session.status = "Stopped"
@@ -938,19 +1648,65 @@ class AutomatedPaperTradingService:
                         if self._session is not None:
                             self._session.error = message
                         self._log_locked("error", message)
+                self._persist_locked()
             return self.status()
 
     def shutdown(self) -> BotStatusResponse:
-        """Stop the worker with enough time for a bounded provider request to finish."""
+        """Stop the thread for process teardown, preserving durable intent.
+
+        Unlike an explicit STOP, shutdown does not persist a stopped state:
+        if the session was active, its persisted Starting/Running/Paused
+        state remains intact so the next backend process recovers the same
+        session (after reconciliation) instead of silently losing the bot.
+        """
         with self._lifecycle_lock:
-            previous_timeout = self._stop_join_seconds
-            self._stop_join_seconds = max(
-                previous_timeout, BOT_SHUTDOWN_JOIN_SECONDS
-            )
-            try:
-                return self.stop()
-            finally:
-                self._stop_join_seconds = previous_timeout
+            worker: _Worker | None = None
+            with self._lock:
+                self._shutdown_preserve_desired = True
+                worker = self._worker
+                if worker is not None:
+                    worker.event.set()
+                if self._status in ACTIVE_STATUSES or self._status == "Stopping":
+                    # In-memory reporting only; the durable session status is
+                    # deliberately left untouched for restart recovery.
+                    self._status = "Stopped"
+            if (
+                worker is not None
+                and worker.thread is not None
+                and worker.thread is not threading.current_thread()
+            ):
+                worker.thread.join(
+                    timeout=max(self._stop_join_seconds, BOT_SHUTDOWN_JOIN_SECONDS)
+                )
+            with self._lock:
+                still_alive = bool(
+                    worker is not None
+                    and worker.thread is not None
+                    and worker.thread is not threading.current_thread()
+                    and worker.thread.is_alive()
+                )
+                if still_alive:
+                    self._status = "Stopping"
+                    self._error = (
+                        "The bot worker did not exit during backend shutdown; its "
+                        "persisted active state was preserved for restart recovery."
+                    )
+                elif self._worker_id and self._lease_owned:
+                    # Thread is gone: hand the account back immediately instead
+                    # of waiting for lease expiry. Durable active state is
+                    # untouched, so the next worker recovers the same session.
+                    try:
+                        release_bot_lease(
+                            self._bot_db_path,
+                            owner_id=self._worker_id,
+                            postgres=self._pg,
+                            user_id=self._bot_user_id,
+                            namespace=self._bot_namespace,
+                        )
+                    except Exception:
+                        pass
+                    self._lease_owned = False
+                return self._response_locked(self._sync_metrics_locked())
 
     # ------------------------------------------------------------------
     # Background loop and evaluation
@@ -967,6 +1723,10 @@ class AutomatedPaperTradingService:
             )
         try:
             while not worker.event.is_set():
+                if self._worker_id:
+                    with self._lock:
+                        if not self._renew_lease_locked():
+                            break
                 self.evaluate_once(worker)
                 with self._lock:
                     if self._session is not worker.session or not self._evaluation_allowed_locked(
@@ -993,6 +1753,8 @@ class AutomatedPaperTradingService:
             if worker is None or self._session is not worker.session:
                 return
             if not self._evaluation_allowed_locked(worker.session):
+                return
+            if not self._check_durable_authority_locked():
                 return
             session = worker.session
             symbol = session.symbol
@@ -1023,6 +1785,10 @@ class AutomatedPaperTradingService:
                 ):
                     return
                 session = worker.session
+                # Re-verify lease + durable intent after the provider fetch:
+                # a STOP persisted meanwhile must prevent any order below.
+                if not self._check_durable_authority_locked():
+                    return
                 # Check existing risk state before accepting a new data source as
                 # a price mark. A source change can never skip a triggered stop.
                 info = self._sync_metrics_locked()
@@ -1114,7 +1880,9 @@ class AutomatedPaperTradingService:
                 self._trigger_risk_stop_locked(info, session=session)
                 return
 
+            resumed_from_data_pause = False
             if self._status == "Paused" and session.data_paused:
+                resumed_from_data_pause = True
                 session.data_paused = False
                 session.status = "Running"
                 session.stopped_at = None
@@ -1138,21 +1906,56 @@ class AutomatedPaperTradingService:
                 # visible strategy decision per candle is sufficient. No rejection
                 # row is logged so the activity feed does not show misleading
                 # "duplicate rejected" events for the same candle.
+                if resumed_from_data_pause:
+                    self._persist_locked()
                 return
             session.processed_candle = candle_key
             session.failure_streak = 0
+
+            # Bounded self-correction pause is counted in completed candles,
+            # not wall-clock time, so it behaves identically after a restart.
+            correction_blocking = session.correction_pause_candles_remaining > 0
+            if correction_blocking:
+                session.correction_pause_candles_remaining -= 1
+                if session.correction_pause_candles_remaining == 0:
+                    self._log_locked(
+                        "correction",
+                        "Self-correction pause complete after reassessing completed "
+                        f"candles; automatic resumption from the next candle at "
+                        f"correction level {session.correction_level} (entry threshold "
+                        f"+{session.correction_level} check(s)). The maximum session "
+                        "loss is unchanged.",
+                        symbol=symbol,
+                        interval=interval,
+                        candle_time=candle_time,
+                        source=session.last_price_source,
+                        provider_status=session.provider_status,
+                        provider_error=session.provider_error,
+                        reasons=[session.last_correction_reason or "Correction pause elapsed.", BOT_DISCLAIMER],
+                    )
 
             self._evaluate_exits_locked(
                 analysis, evidence, latest_close, candle_time, session.last_price_source
             )
             info = self._sync_metrics_locked()
             if info and self._ownership_uncertain_locked(session, info["snapshot"]):
+                self._persist_locked()
                 return
             if info and self._risk_limit_reached_locked(info):
                 self._trigger_risk_stop_locked(info, session=session)
                 return
 
-            decision = evaluate_signal(analysis, evidence, latest_close)
+            # A correction triggered by this candle's exit also blocks entry
+            # on this candle, not just the following ones.
+            entry_blocked_by_correction = (
+                correction_blocking or session.correction_pause_candles_remaining > 0
+            )
+            decision = evaluate_signal(
+                analysis,
+                evidence,
+                latest_close,
+                required_score_bonus=session.correction_level,
+            )
             signal_record = BotSignalRecord(
                 action=decision.action,
                 score=decision.score,
@@ -1175,7 +1978,12 @@ class AutomatedPaperTradingService:
                 order_result=(
                     "No order: the evaluated signal did not meet the entry rules."
                     if decision.action != "buy"
-                    else "Entry rules passed; execution validation started."
+                    else (
+                        "No order: new entries are paused by bounded self-correction "
+                        "while completed candles are reassessed; exits continue."
+                        if entry_blocked_by_correction
+                        else "Entry rules passed; execution validation started."
+                    )
                 ),
             )
             session.last_signal = signal_record
@@ -1219,9 +2027,29 @@ class AutomatedPaperTradingService:
             )
             if decision.action != "buy":
                 session.rejections += 1
+                self._persist_locked()
+                return
+
+            if entry_blocked_by_correction:
+                session.rejections += 1
+                self._log_locked(
+                    "correction",
+                    "A qualifying signal was withheld because new entries are paused "
+                    "by bounded self-correction; the bot keeps reassessing completed "
+                    "candles and exits remain active.",
+                    symbol=symbol,
+                    interval=interval,
+                    candle_time=candle_time,
+                    source=session.last_price_source,
+                    provider_status=session.provider_status,
+                    provider_error=session.provider_error,
+                    reasons=[session.last_correction_reason or "Self-correction pause.", BOT_DISCLAIMER],
+                )
+                self._persist_locked()
                 return
 
             self._open_entry_locked(decision, candle_time, session.last_price_source)
+            self._persist_locked()
 
     def _refresh_live_mark(self, worker: _Worker) -> None:
         """Best-effort live mark for P/L/risk, separate from candle decisions.
@@ -1325,6 +2153,9 @@ class AutomatedPaperTradingService:
                     provider_error=session.provider_error,
                     reasons=["No virtual order was submitted during the outage.", BOT_DISCLAIMER],
                 )
+                # The data-paused state is durable: a restart resumes the
+                # retry loop for this same session instead of losing it.
+                self._persist_locked()
 
     # ------------------------------------------------------------------
     # Locked helpers
@@ -1506,6 +2337,7 @@ class AutomatedPaperTradingService:
             provider_error=active.provider_error,
             reasons=[BOT_DISCLAIMER],
         )
+        self._persist_locked()
 
     def _error_locked(self, reason: str, *, session: _Session | None = None) -> None:
         """Stop an active session after an unexpected engine failure.
@@ -1536,6 +2368,7 @@ class AutomatedPaperTradingService:
             provider_error=active.provider_error,
             reasons=["No further virtual order will be submitted.", BOT_DISCLAIMER],
         )
+        self._persist_locked()
 
     def _pause_for_data_recovery_locked(
         self, reason: str, *, session: _Session
@@ -1544,11 +2377,14 @@ class AutomatedPaperTradingService:
         if self._session is not session or self._status not in ACTIVE_STATUSES:
             return
         was_paused = session.data_paused
+        previous_reason = session.stop_reason
         session.data_paused = True
         session.status = "Paused"
         session.stopped_at = None
         session.stop_reason = reason
         self._status = "Paused"
+        if not was_paused or previous_reason != reason:
+            self._persist_locked()
         if not was_paused:
             self._log_locked(
                 "error",
@@ -1641,6 +2477,8 @@ class AutomatedPaperTradingService:
         if active is None or self._session is not active or self._status not in ACTIVE_STATUSES:
             return
         pnl = _finite(info.get("pnl")) or 0.0
+        if not self._check_durable_authority_locked():
+            return
         if self._ownership_uncertain_locked(active, info["snapshot"]):
             return
         closed = 0
@@ -1745,6 +2583,7 @@ class AutomatedPaperTradingService:
                 BOT_DISCLAIMER,
             ],
         )
+        self._persist_locked()
 
     def _reduce_bot_position_locked(
         self, session: _Session, symbol: str, quantity: float, fill_price: float
@@ -1832,6 +2671,80 @@ class AutomatedPaperTradingService:
         self._next_trade_record_id += 1
         return record
 
+    def _record_bot_exit_performance_locked(
+        self,
+        session: _Session,
+        realized: float,
+        candle_time: str,
+        source: str,
+    ) -> None:
+        """Bounded self-correction from bot-attributable exit performance.
+
+        Two consecutive losing bot exits raise the correction level by one
+        (capped): the entry threshold is tightened by that many checks and
+        new entries pause for a few completed candles while the existing
+        strategy keeps reassessing fresh candles. A profitable exit relaxes
+        the level by one. The session loss limit, position caps, cooldown,
+        and risk stop are never loosened, and losses are never chased with
+        larger size.
+        """
+        if self._session is not session or self._status not in ACTIVE_STATUSES:
+            return
+        if realized < -1e-9:
+            session.consecutive_losing_exits += 1
+            if session.consecutive_losing_exits < CORRECTION_LOSS_STREAK_TRIGGER:
+                return
+            streak = session.consecutive_losing_exits
+            session.consecutive_losing_exits = 0
+            new_level = min(MAX_CORRECTION_LEVEL, session.correction_level + 1)
+            session.correction_level = new_level
+            pause = CORRECTION_PAUSE_CANDLES.get(new_level, 3)
+            session.correction_pause_candles_remaining = max(
+                session.correction_pause_candles_remaining, pause
+            )
+            session.last_correction_reason = (
+                f"Self-correction level {new_level}: {streak} consecutive losing bot "
+                f"exits (latest {realized:+.2f} virtual dollars). The entry threshold "
+                f"is tightened by {new_level} check(s) and new entries are paused for "
+                f"{pause} following candle(s) while completed candles are reassessed. "
+                f"The maximum session loss remains ${session.max_session_loss:.2f} "
+                "and position size is unchanged; losses are not chased."
+            )
+            self._log_locked(
+                "correction",
+                session.last_correction_reason,
+                symbol=session.symbol,
+                interval=session.interval,
+                candle_time=candle_time,
+                source=source,
+                provider_status=session.provider_status,
+                provider_error=session.provider_error,
+                reasons=[BOT_DISCLAIMER],
+            )
+            return
+        session.consecutive_losing_exits = 0
+        if realized > 1e-9 and session.correction_level > 0:
+            previous_level = session.correction_level
+            session.correction_level -= 1
+            session.last_correction_reason = (
+                f"Recovery: a profitable bot exit ({realized:+.2f} virtual dollars) "
+                f"reduced self-correction level {previous_level} to "
+                f"{session.correction_level}; the entry threshold bonus is now "
+                f"+{session.correction_level} check(s). The maximum session loss "
+                "is unchanged."
+            )
+            self._log_locked(
+                "correction",
+                session.last_correction_reason,
+                symbol=session.symbol,
+                interval=session.interval,
+                candle_time=candle_time,
+                source=source,
+                provider_status=session.provider_status,
+                provider_error=session.provider_error,
+                reasons=[BOT_DISCLAIMER],
+            )
+
     def _evaluate_exits_locked(
         self,
         analysis: dict[str, Any],
@@ -1842,6 +2755,8 @@ class AutomatedPaperTradingService:
     ) -> None:
         session = self._session
         if session is None or not session.owned:
+            return
+        if not self._check_durable_authority_locked(candle_time):
             return
         if self._ownership_uncertain_locked(session, self.account.snapshot()):
             return
@@ -1881,6 +2796,9 @@ class AutomatedPaperTradingService:
                         source=source,
                         reasons=[*reasons, BOT_DISCLAIMER],
                     )
+                self._record_bot_exit_performance_locked(
+                    session, realized, candle_time, source
+                )
                 session.owned.pop(symbol, None)
                 session.entry_candle.pop(symbol, None)
             except (PaperTradingError, MarketDataError, BotValidationError, sqlite3.Error, PostgresError, OSError, RuntimeError) as error:
@@ -1901,6 +2819,8 @@ class AutomatedPaperTradingService:
     ) -> None:
         session = self._session
         if session is None:
+            return
+        if not self._check_durable_authority_locked(candle_time):
             return
         snapshot = self.account.snapshot()
         symbol = session.symbol
@@ -2175,6 +3095,10 @@ class AutomatedPaperTradingService:
             provider_error=session.provider_error,
             last_source_change=session.last_source_change,
             latest_candle_complete=session.latest_candle_complete,
+            correction_level=session.correction_level,
+            consecutive_losing_exits=session.consecutive_losing_exits,
+            correction_pause_candles_remaining=session.correction_pause_candles_remaining,
+            last_correction_reason=session.last_correction_reason,
         )
 
     def _marked_account_snapshot_locked(

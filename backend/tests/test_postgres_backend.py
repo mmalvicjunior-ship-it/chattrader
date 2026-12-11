@@ -765,3 +765,196 @@ def test_pg_production_still_requires_secure_cookies(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:55432/postgres")
     with pytest.raises(RuntimeError, match="AUTH_COOKIE_SECURE"):
         validate_auth_configuration()
+
+
+# ---------------------------------------------------------------------------
+# Bot worker coordination: schema v5 lease, CAS, scoping, single owner
+# (disposable PostgreSQL only, via TEST_DATABASE_URL)
+# ---------------------------------------------------------------------------
+def test_pg_bot_state_lease_cas_and_account_scoping(pg_schema):
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor as _Pool
+
+    from app.services.paper_storage import (
+        acquire_bot_lease,
+        load_bot_state_record,
+        release_bot_lease,
+        renew_bot_lease,
+        save_bot_state,
+    )
+
+    # Schema creation + payload scoped by (user_id, namespace).
+    assert save_bot_state(
+        {"status": "Running"}, postgres=True, user_id=7101,
+        namespace="paper", expected_version=0,
+    ) is True
+    assert save_bot_state(
+        {"status": "Stopped"}, postgres=True, user_id=7102,
+        namespace="paper", expected_version=0,
+    ) is True
+    rec1 = load_bot_state_record(postgres=True, user_id=7101, namespace="paper")
+    rec2 = load_bot_state_record(postgres=True, user_id=7102, namespace="paper")
+    rec_demo = load_bot_state_record(postgres=True, user_id=7101, namespace="demo")
+    assert rec1["payload"]["status"] == "Running" and rec1["state_version"] == 1
+    assert rec2["payload"]["status"] == "Stopped"
+    assert rec_demo is None
+
+    # CAS: stale writer cannot overwrite a newer durable STOP intent.
+    assert save_bot_state(
+        {"status": "Stopping"}, postgres=True, user_id=7101,
+        namespace="paper", expected_version=1,
+    ) is True
+    assert save_bot_state(
+        {"status": "Running"}, postgres=True, user_id=7101,
+        namespace="paper", expected_version=1,
+    ) is False
+    rec1 = load_bot_state_record(postgres=True, user_id=7101, namespace="paper")
+    assert rec1["payload"]["status"] == "Stopping" and rec1["state_version"] == 2
+
+    # Concurrent lease claims from separate connections: exactly one winner.
+    with _Pool(max_workers=8) as pool:
+        results = list(
+            pool.map(
+                lambda i: acquire_bot_lease(
+                    postgres=True, user_id=7101, namespace="paper",
+                    owner_id=f"pg-owner-{i}", ttl_seconds=30,
+                ),
+                range(8),
+            )
+        )
+    assert results.count(True) == 1, results
+    winner = f"pg-owner-{results.index(True)}"
+    assert renew_bot_lease(
+        postgres=True, user_id=7101, namespace="paper",
+        owner_id="pg-intruder", ttl_seconds=30,
+    ) is False
+    assert renew_bot_lease(
+        postgres=True, user_id=7101, namespace="paper",
+        owner_id=winner, ttl_seconds=30,
+    ) is True
+    release_bot_lease(postgres=True, user_id=7101, namespace="paper", owner_id="pg-intruder")
+    assert load_bot_state_record(
+        postgres=True, user_id=7101, namespace="paper"
+    )["owner_id"] == winner
+    release_bot_lease(postgres=True, user_id=7101, namespace="paper", owner_id=winner)
+    assert load_bot_state_record(
+        postgres=True, user_id=7101, namespace="paper"
+    )["owner_id"] is None
+    # Other account scope was never leased or touched.
+    assert load_bot_state_record(
+        postgres=True, user_id=7102, namespace="paper"
+    )["owner_id"] is None
+    _time.sleep(0.01)
+
+
+def test_pg_bot_state_upgrades_pre_v5_table(pg_schema):
+    """An existing v4-shaped bot_state gains lease/version columns in place."""
+    from app.services.paper_storage import load_bot_state_record
+
+    dsn, schema = pg_schema
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+            cur.execute(f'SET search_path TO "{schema}"')
+            cur.execute("DROP TABLE IF EXISTS bot_state")
+            cur.execute(
+                "CREATE TABLE bot_state (user_id INTEGER NOT NULL, "
+                "namespace TEXT NOT NULL, payload TEXT NOT NULL, "
+                "updated_at TEXT NOT NULL, PRIMARY KEY (user_id, namespace))"
+            )
+            cur.execute(
+                "INSERT INTO bot_state VALUES (7201, 'paper', "
+                "'{\"status\": \"Running\"}', '2026-01-01T00:00:00+00:00')"
+            )
+        conn.commit()
+
+    record = load_bot_state_record(postgres=True, user_id=7201, namespace="paper")
+    assert record["payload"]["status"] == "Running"  # existing row preserved
+    assert record["owner_id"] is None
+    assert record["state_version"] == 0
+
+
+def test_pg_bot_worker_single_owner_no_duplicate_trades(pg_schema, monkeypatch):
+    import time as _time
+
+    import pandas as pd
+
+    import app.services.bot_trading as bot_service_module
+    from app.data import MarketData, generate_demo_data
+    from app.services.bot_trading import AutomatedPaperTradingService
+    from app.services.bot_worker import BotAccountScope, BotWorkerSupervisor
+
+    frame = generate_demo_data("AAPL", "1d", "6mo", count=60)
+    frame.index = frame.index - pd.Timedelta(days=2)
+    close = float(frame["close"].iloc[-1])
+    monkeypatch.setattr(
+        bot_service_module, "get_ohlcv",
+        lambda symbol, interval, range_, *, allow_demo=True, provider="deriv": MarketData(
+            frame=frame.copy(deep=True), source="live", symbol=symbol,
+            provider_symbol=symbol, provider_status="ok", completeness_known=True,
+        ),
+    )
+    monkeypatch.setattr(
+        bot_service_module, "build_analysis",
+        lambda _f, _i: {
+            "trend": {"direction": "uptrend"},
+            "moving_averages": {
+                "SMA short": [{"value": close * 0.98}],
+                "SMA long": [{"value": close * 0.96}],
+            },
+            "rsi": [{"value": 55.0}],
+            "macd": {"macd": [{"value": 1.0}], "signal": [{"value": 0.5}], "histogram": [{"value": 0.5}]},
+            "volume": {
+                "observation": "above_average", "relative_volume": 1.4,
+                "price_relation": "Price rose with above-average volume.",
+            },
+            "volatility": {"classification": "moderate"},
+            "patterns": {"patterns": [{"name": "Bullish engulfing", "direction": "bullish"}]},
+        },
+    )
+    monkeypatch.setattr(
+        bot_service_module, "build_evidence_items",
+        lambda _a, _i: [{"category": "bullish"}, {"category": "bullish"}],
+    )
+
+    def _account():
+        return PaperTradingAccount(user_id=7301, namespace="paper")
+
+    def _wait(predicate, timeout=15.0):
+        end = _time.monotonic() + timeout
+        while _time.monotonic() < end:
+            if predicate():
+                return True
+            _time.sleep(0.05)
+        return predicate()
+
+    scope = BotAccountScope(user_id=7301, namespace="paper")
+    api = AutomatedPaperTradingService(_account(), manage_worker_thread=False, poll_seconds=0.01)
+    started = api.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert started.status == "Starting"
+
+    def _supervisor(worker_id):
+        return BotWorkerSupervisor(
+            worker_id=worker_id, poll_seconds=0.01, scan_seconds=0.05,
+            account_factory=lambda _s: _account(),
+            scopes_provider=lambda: [scope],
+        )
+
+    first, second = _supervisor("pg-worker-one"), _supervisor("pg-worker-two")
+    try:
+        assert first.run_once() == 1
+        assert _wait(lambda: len([t for t in _account().snapshot()["trades"] if t["side"] == "buy"]) == 1)
+        assert second.run_once() == 0  # lease held by first worker
+        _time.sleep(0.4)
+        buys = [t for t in _account().snapshot()["trades"] if t["side"] == "buy"]
+        assert len(buys) == 1
+
+        stopped = api.stop()
+        assert stopped.status == "Stopping"
+        assert _wait(lambda: api.status().status == "Stopped")
+        trades = _account().snapshot()["trades"]
+        _time.sleep(0.4)
+        assert _account().snapshot()["trades"] == trades
+    finally:
+        first.shutdown()
+        second.shutdown()

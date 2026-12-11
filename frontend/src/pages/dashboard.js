@@ -3288,7 +3288,16 @@ function renderBotStatus(status) {
     : formatMoney(status.starting_balance));
   setText("history-account-pnl", formatSignedMoney(status.account_pnl));
   setText("history-bot-completed", String((status.completed_trades || []).length));
-  setText("bot-reason", display(status.stop_reason, ""));
+  setText(
+    "bot-reason",
+    display(
+      status.stop_reason
+        || (Number(session.correction_pause_candles_remaining) > 0
+          ? session.last_correction_reason
+          : ""),
+      ""
+    )
+  );
   const errorMessage = display(status.error, "");
   setText("bot-error", errorMessage);
   setText("overview-bot-error", errorMessage);

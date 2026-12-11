@@ -48,6 +48,53 @@ front of the backend; do not expose the backend port directly to the internet.
 Production startup validates secrets, HTTPS origins, trusted proxy addresses,
 and distinct external database paths before importing API modules that create
 SQLite-backed services.
+
+**Render deployments:** Render terminates traffic at its own managed proxy
+and publishes no fixed inbound proxy IP range, so `TRUSTED_PROXY_IPS` cannot
+be listed there (and `*` remains forbidden). Set exactly one proxy mode:
+
+```text
+AUTH_RENDER_PROXY_MODE=true        # instead of TRUSTED_PROXY_IPS on Render
+```
+
+In this mode Uvicorn keeps `proxy_headers` off (it never rewrites the
+connection peer from forwarding headers). For login throttling only, the
+application resolves the client IP itself: Render appends the connecting
+client's address to `X-Forwarded-For` without clearing caller-supplied
+values, so only the **rightmost** entry is used; caller-controlled entries to
+its left are ignored. `CF-Connecting-IP` / `True-Client-Ip` (set by the edge
+in front of Render) must agree with that entry when present. Missing,
+duplicated, malformed, over-long, or disagreeing header values fall back to
+the shared connection peer, so rotating spoofed values cannot mint fresh
+throttle identities. Enable this mode **only** when the service is reachable
+exclusively through Render ingress — never on a directly exposed host, where
+a caller could supply the rightmost value itself. Setting `RENDER=true`
+(Render-provided) without any proxy mode fails startup with this guidance.
+
+**Temporary staging client-IP audit (measurement only):** before trusting
+per-IP throttling in production, verify on a staging Render service that the
+rightmost `X-Forwarded-For` entry actually equals `CF-Connecting-IP` there.
+Set all three variables **on the staging service only**:
+
+```text
+AUTH_RENDER_PROXY_MODE=true
+STAGING_CLIENT_IP_AUDIT=1
+STAGING_CLIENT_IP_AUDIT_SECRET=<random staging-only secret, at least 16 chars>
+```
+
+Login attempts then emit one structured `staging_client_ip_audit` log line
+(login path only, no endpoint) containing only booleans, entry counts, enums
+(`resolved_source`, `fallback_reason`), and truncated HMAC-SHA256 hashes
+(`hash_rightmost`, `hash_cf`, `hash_peer`) keyed by the staging secret — never
+raw IP addresses, secrets, credentials, cookies, or tokens. The audit is
+inactive unless the flag is exactly `1` **and** the secret is set;
+`RENDER=true` alone never activates it. After verification, remove the
+instrumentation and unset both staging variables (see the cleanup note in
+`app/api/auth.py`). This audit measures header consistency; it does not
+change the trusted-IP resolution strategy.
+
+Render's web-service proxy is unrelated to the separate bot worker process
+below; the worker coordinates through the database on its own host.
 For a static frontend, route `/api` through the HTTPS reverse proxy to the
 backend on the same origin; an unmodified `index.html` uses its hosting origin
 when the API URL placeholder has not been injected. If frontend and backend
@@ -322,6 +369,49 @@ card. It may work for a hobby deployment if resources are available, but is
 not a dependable production guarantee. A self-hosted always-on machine with
 tested off-host backups is the only no-hosting-fee option in the current
 SQLite design. No host has been selected or configured.
+
+## Persistent bot worker (separate process)
+
+The autonomous paper bot can run as its own long-lived process, independent
+of the API server and of any browser:
+
+```
+# API process (e.g. Vercel): durable intent only, never spawns the bot thread
+BOT_EXECUTION_MODE=external
+
+# Worker process (always-on host): owns execution per account
+DATABASE_URL=... python run_bot_worker.py            # all active accounts
+DATABASE_URL=... python run_bot_worker.py --user-id 23
+python run_bot_worker.py --db-path path.sqlite3      # one SQLite account file
+```
+
+Coordination is through the durable `bot_state` row (schema v5) beside each
+paper ledger — no in-memory coupling between the processes:
+
+* the API writes START/STOP/settings intent with a compare-and-swap on
+  `state_version`; explicit STOP is durable (`Stopping`, finalised to
+  `Stopped` by the worker) so a restart cannot resurrect a stopped session;
+* the worker atomically claims a per-account lease (`owner_id` +
+  `lease_expires_at`); exactly one worker owns an account, concurrent
+  claimants lose cleanly; graceful shutdown releases the lease, a hard kill
+  lets it expire (30s TTL) and the next worker recovers the same session;
+* before every simulated order the owning worker re-checks lease, session
+  id, durable status, and the processed candle, so STOPs and takeovers
+  persisted by other processes prevent duplicate fills. Browser closure and
+  API restarts do not interrupt the worker.
+
+Hosting honesty (checked December 2026): no genuinely always-on, free **and**
+cardless hosted option was found. Render's free web services (no card) spin
+down after ~15 idle minutes; Railway's free credit sleeps and is limited;
+Fly.io's lasting $5/month allowance requires a payment card (trial otherwise);
+PythonAnywhere's free plan has no always-on tasks; Oracle Cloud Always Free
+VMs and the GCP/AWS free tiers are always-on but require a card for signup
+verification. A sleeping/suspended free service does **not** provide
+continuous autonomous operation — trading pauses until it wakes. The worker
+is therefore deployable unchanged on any always-on machine you control (your
+own PC/VM, a VPS, or an Oracle Always Free VM if you accept its card check)
+without disrupting the current Vercel API. No host has been selected or
+configured, and nothing has been deployed.
 
 When `DATABASE_URL` points at PostgreSQL/Neon, local disk persistence is not
 required. A single-origin Caddy + FastAPI deployment kit (Caddyfile, systemd

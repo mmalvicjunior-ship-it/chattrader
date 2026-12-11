@@ -327,6 +327,7 @@ export function renderBotActivity(containerId, activities = [], emptyText = "No 
     "settings",
     "error",
     "source",
+    "correction",
     "pause",
     "resume",
     "reset",

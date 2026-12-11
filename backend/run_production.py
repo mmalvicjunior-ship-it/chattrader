@@ -13,6 +13,7 @@ import uvicorn
 from app.services.auth_storage import (
     configured_trusted_proxy_ips,
     is_production,
+    is_render_proxy_mode,
     is_shared_proxy_mode,
     validate_auth_configuration,
 )
@@ -22,8 +23,13 @@ def main() -> None:
     if not is_production():
         raise RuntimeError("Set APP_ENV=production before using run_production.py.")
     validate_auth_configuration()
-    shared_proxy = is_shared_proxy_mode()
-    trusted_proxies = [] if shared_proxy else configured_trusted_proxy_ips()
+    # Uvicorn proxy-header trust stays separate from application client-IP
+    # resolution: in shared and Render modes Uvicorn never rewrites the
+    # connection peer from forwarding headers (Render publishes no fixed
+    # proxy IPs to allowlist), and the Render-mode application code resolves
+    # the ingress-appended address itself for throttling only.
+    untrusted_forwarding = is_shared_proxy_mode() or is_render_proxy_mode()
+    trusted_proxies = [] if untrusted_forwarding else configured_trusted_proxy_ips()
     raw_port = (os.getenv("PORT") or os.getenv("BACKEND_PORT") or "8000").strip()
     try:
         port = int(raw_port)
@@ -37,9 +43,9 @@ def main() -> None:
         "port": port,
         "workers": 1,
         "reload": False,
-        "proxy_headers": not shared_proxy,
+        "proxy_headers": not untrusted_forwarding,
     }
-    if not shared_proxy:
+    if not untrusted_forwarding:
         uvicorn_kwargs["forwarded_allow_ips"] = ",".join(trusted_proxies)
 
     uvicorn.run("app.main:app", **uvicorn_kwargs)

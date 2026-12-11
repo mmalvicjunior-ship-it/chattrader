@@ -270,12 +270,23 @@ def validate_auth_configuration() -> None:
         )
 
     configured_cors_origins()
-    if is_shared_proxy_mode():
-        if (os.getenv("TRUSTED_PROXY_IPS") or "").strip():
-            raise RuntimeError(
-                "Set either TRUSTED_PROXY_IPS or AUTH_SHARED_PROXY_MODE=true, not both."
-            )
-    else:
+    render_proxy = is_render_proxy_mode()
+    shared_proxy = is_shared_proxy_mode()
+    trusted_configured = bool((os.getenv("TRUSTED_PROXY_IPS") or "").strip())
+    proxy_modes = sum((render_proxy, shared_proxy, trusted_configured))
+    if proxy_modes > 1:
+        raise RuntimeError(
+            "Set exactly one proxy mode: TRUSTED_PROXY_IPS, "
+            "AUTH_SHARED_PROXY_MODE=true, or AUTH_RENDER_PROXY_MODE=true, not "
+            "a combination. Ambiguous proxy trust is rejected."
+        )
+    if proxy_modes == 0:
+        # Raises the explicit production message (with Render guidance when
+        # the platform-provided RENDER=true marker is present).
+        configured_trusted_proxy_ips()
+    elif trusted_configured:
+        # Validate entries (including the never-wildcard rule) even though
+        # the list is known to be non-empty.
         configured_trusted_proxy_ips()
     if using_postgres():
         # A PostgreSQL deployment stores every account in DATABASE_URL, so the
@@ -352,13 +363,202 @@ def is_shared_proxy_mode() -> bool:
     raise RuntimeError("AUTH_SHARED_PROXY_MODE must be true or false.")
 
 
+def is_render_proxy_mode() -> bool:
+    """True only when the operator explicitly opts into Render ingress trust.
+
+    Render terminates public traffic at its own managed proxy layer and does
+    not publish a fixed inbound proxy IP range, so an exact
+    ``TRUSTED_PROXY_IPS`` list cannot be configured there. This mode is the
+    operator's assertion that (a) the service is reachable only through
+    Render's ingress (never exposed directly to untrusted clients), and
+    (b) Uvicorn must keep ``proxy_headers`` off so it never rewrites the
+    connection peer from forwarding headers. Client-IP resolution for
+    throttling then happens in the application layer only, using the
+    rightmost ``X-Forwarded-For`` entry that Render appends (see
+    :func:`resolve_render_client_ip`).
+
+    Never enable this on a directly reachable host: there, a caller could
+    supply the rightmost forwarding value itself.
+    """
+    raw = (os.getenv("AUTH_RENDER_PROXY_MODE") or "").strip().lower()
+    if not raw:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError("AUTH_RENDER_PROXY_MODE must be true or false.")
+
+
+_MAX_RENDER_FORWARDED_ENTRIES = 16
+
+
+def _parse_forwarded_ip(value: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse one forwarding-header entry strictly, or return None."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    # Reject ports, brackets, zone ids, embedded whitespace, and empty noise:
+    # a genuine appended entry from the ingress is a bare IP literal.
+    if not text or "%" in text or any(character.isspace() for character in text):
+        return None
+    try:
+        parsed = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    # Normalise IPv4-mapped IPv6 literals so cross-header comparisons and
+    # throttle keys match the equivalent IPv4 address.
+    mapped = getattr(parsed, "ipv4_mapped", None)
+    return mapped or parsed
+
+
+def diagnose_render_client_ip(
+    forwarded_for_values: list[str] | None,
+    cf_connecting_ip_values: list[str] | None = None,
+    true_client_ip_values: list[str] | None = None,
+) -> dict[str, Any]:
+    """Diagnose Render forwarding headers without trusting caller values.
+
+    Returns parsed (never raw-string) IPs plus a machine-readable
+    ``fallback_reason`` (``"none"`` when a candidate was accepted). Duplicate
+    header lines are rejected as ambiguous **including blank-plus-real
+    duplicates**: every raw line counts, so filtering blanks first can never
+    turn two lines into one trusted line. Used by
+    :func:`resolve_render_client_ip` and by the temporary staging-only audit
+    instrumentation, so measurement and enforcement cannot diverge.
+    """
+    result: dict[str, Any] = {
+        "candidate": None,
+        "rightmost": None,
+        "second_rightmost": None,
+        "cf_connecting_ip": None,
+        "true_client_ip": None,
+        "xff_entry_count": 0,
+        "fallback_reason": "none",
+    }
+    xff_lines = list(forwarded_for_values or [])
+    result["xff_entry_count"] = sum(
+        len(str(line).split(","))
+        for line in xff_lines
+        if line is not None and str(line).strip()
+    )
+    if not xff_lines:
+        result["fallback_reason"] = "missing_xff"
+        return result
+    if len(xff_lines) != 1:
+        result["fallback_reason"] = "duplicate_xff"
+        return result
+    entries = [entry.strip() for entry in str(xff_lines[0]).split(",")]
+    parsed_entries = [_parse_forwarded_ip(entry) for entry in entries]
+    if parsed_entries:
+        result["rightmost"] = parsed_entries[-1]
+        if len(parsed_entries) >= 2:
+            result["second_rightmost"] = parsed_entries[-2]
+    # Parse single-value edge headers independently so staging measurement
+    # can compare them even when the XFF chain itself is rejected below.
+    for values, key in (
+        (cf_connecting_ip_values, "cf_connecting_ip"),
+        (true_client_ip_values, "true_client_ip"),
+    ):
+        lines = list(values or [])
+        if len(lines) == 1:
+            result[key] = _parse_forwarded_ip(lines[0])
+    if len(entries) > _MAX_RENDER_FORWARDED_ENTRIES:
+        result["fallback_reason"] = "too_many_entries"
+        return result
+    if any(not entry for entry in entries):
+        result["fallback_reason"] = "empty_entry"
+        return result
+    if any(item is None for item in parsed_entries):
+        result["fallback_reason"] = "malformed_xff"
+        return result
+    candidate = parsed_entries[-1]
+    assert candidate is not None
+    for label, values in (
+        ("cf", cf_connecting_ip_values),
+        ("true", true_client_ip_values),
+    ):
+        lines = list(values or [])
+        if not lines:
+            continue
+        parsed_value = result["cf_connecting_ip" if label == "cf" else "true_client_ip"]
+        if len(lines) != 1:
+            result["fallback_reason"] = f"{label}_duplicate"
+            return result
+        if parsed_value is None:
+            result["fallback_reason"] = f"{label}_malformed"
+            return result
+        if parsed_value != candidate:
+            result["fallback_reason"] = f"{label}_mismatch"
+            return result
+    result["candidate"] = candidate
+    return result
+
+
+def is_staging_client_ip_audit_enabled() -> bool:
+    """Temporary staging-only audit gate; strictly the literal value ``1``.
+
+    Deliberately ignores platform markers such as ``RENDER=true``: the audit
+    can never activate merely because the app happens to run on Render.
+    """
+    return (os.getenv("STAGING_CLIENT_IP_AUDIT") or "").strip() == "1"
+
+
+def staging_client_ip_audit_secret() -> str | None:
+    """Staging-only HMAC key for audit comparisons; None unless usable."""
+    secret = (os.getenv("STAGING_CLIENT_IP_AUDIT_SECRET") or "").strip()
+    return secret if len(secret) >= 16 else None
+
+
+def resolve_render_client_ip(
+    peer_ip: str | None,
+    forwarded_for_values: list[str] | None,
+    cf_connecting_ip_values: list[str] | None = None,
+    true_client_ip_values: list[str] | None = None,
+) -> str:
+    """Resolve the throttling client IP for Render-ingress requests.
+
+    Render does not clear caller-supplied ``X-Forwarded-For`` values; it
+    appends the address of the client connecting to it. The rightmost entry
+    is therefore the ingress-observed client address and everything to its
+    left is caller-controlled noise that is ignored (never trusted). When
+    the ingress (Render runs behind Cloudflare) also sends
+    ``CF-Connecting-IP`` / ``True-Client-Ip``, those single-value headers are
+    set by the edge from the actual connecting client and must agree with
+    the rightmost entry; any disagreement is treated as ambiguity.
+
+    Every failure path — missing header, duplicate header lines, malformed
+    entries, an over-long chain, or a cross-header mismatch — falls back to
+    the connection peer. On Render that peer is a shared ingress address, so
+    a failure degrades to one shared throttle bucket (fail-closed) instead
+    of letting a caller mint fresh identities by rotating header values.
+    Either way, an attacker gains nothing by spoofing: only the
+    ingress-appended value is ever used, and it cannot be influenced by
+    header content the caller sends.
+    """
+    fallback = str(peer_ip).strip() if peer_ip and str(peer_ip).strip() else "unknown"
+    diagnosis = diagnose_render_client_ip(
+        forwarded_for_values, cf_connecting_ip_values, true_client_ip_values
+    )
+    candidate = diagnosis["candidate"]
+    return str(candidate) if candidate is not None else fallback
+
+
 def configured_trusted_proxy_ips() -> list[str]:
     """Return trusted proxy IPs/networks for Uvicorn, never wildcard trust."""
     raw = (os.getenv("TRUSTED_PROXY_IPS") or "").strip()
     entries = [item.strip() for item in raw.split(",") if item.strip()]
     if is_production() and not entries:
+        guidance = ""
+        if (os.getenv("RENDER") or "").strip().lower() in {"1", "true"}:
+            guidance = (
+                " No fixed proxy IP list exists on Render; instead set "
+                "AUTH_RENDER_PROXY_MODE=true (Render provides RENDER=true) so "
+                "the application resolves the ingress-appended client IP."
+            )
         raise RuntimeError(
-            "TRUSTED_PROXY_IPS must list the exact trusted reverse-proxy IPs or networks."
+            "TRUSTED_PROXY_IPS must list the exact trusted reverse-proxy IPs "
+            f"or networks.{guidance}"
         )
     if "*" in entries:
         raise RuntimeError("TRUSTED_PROXY_IPS must never contain '*'.")

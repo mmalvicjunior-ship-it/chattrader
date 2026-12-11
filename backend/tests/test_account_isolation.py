@@ -7,11 +7,15 @@ USER_DATA_ROOT. The real local paper-trading database is never touched.
 from __future__ import annotations
 
 import contextlib
+import time
 
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+import app.services.bot_trading as bot_service
 from app.auth import csrf_cookie_name, reset_auth_state
+from app.data import MarketData, generate_demo_data
 from app.main import app
 from app.services.user_services import (
     clear_user_services,
@@ -223,6 +227,93 @@ def test_worker_shutdown_pauses_demo_and_preserves_paper_account(two_users):
     assert demo_after["account_epoch"] == demo_before["account_epoch"]
     assert demo_after["positions"] == demo_before["positions"]
     assert demo_after["trades"] == demo_before["trades"]
+
+
+def test_bot_runs_only_on_owning_users_paper_account(two_users, monkeypatch):
+    alice, bob, _alice_id, _bob_id = two_users
+    frame = generate_demo_data("AAPL", "1d", "6mo", count=60)
+    frame.index = frame.index - pd.Timedelta(days=2)
+    close = float(frame["close"].iloc[-1])
+
+    monkeypatch.setattr(
+        bot_service,
+        "get_ohlcv",
+        lambda symbol, interval, range_, *, allow_demo=True, provider="deriv": MarketData(
+            frame=frame.copy(deep=True),
+            source="live",
+            symbol=symbol,
+            provider_symbol=symbol,
+            provider_status="ok",
+            completeness_known=True,
+        ),
+    )
+    monkeypatch.setattr(
+        bot_service,
+        "build_analysis",
+        lambda _frame, _interval: {
+            "trend": {"direction": "uptrend"},
+            "moving_averages": {
+                "SMA short": [{"value": close * 0.98}],
+                "SMA long": [{"value": close * 0.96}],
+            },
+            "rsi": [{"value": 55.0}],
+            "macd": {"macd": [{"value": 1.0}], "signal": [{"value": 0.5}], "histogram": [{"value": 0.5}]},
+            "volume": {
+                "observation": "above_average",
+                "relative_volume": 1.4,
+                "price_relation": "Price rose with above-average volume.",
+            },
+            "volatility": {"classification": "moderate"},
+            "patterns": {"patterns": [{"name": "Bullish engulfing", "direction": "bullish"}]},
+        },
+    )
+    monkeypatch.setattr(
+        bot_service,
+        "build_evidence_items",
+        lambda _analysis, _interval: [{"category": "bullish"}, {"category": "bullish"}],
+    )
+
+    headers = _csrf(alice)
+    payload = {"symbol": "AAPL", "interval": "1d", "range": "6mo", "provider": "yahoo-finance"}
+    started = alice.post("/api/bot/start", json=payload, headers=headers)
+    assert started.status_code == 200
+    session_id = started.json()["session"]["id"]
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if (alice.get("/api/bot/status").json().get("session") or {}).get("entries") == 1:
+            break
+        time.sleep(0.02)
+    else:  # pragma: no cover - diagnostic path
+        raise AssertionError("Alice's bot did not record its simulated entry")
+
+    # Duplicate START is idempotent; a conflicting START is rejected.
+    duplicate = alice.post("/api/bot/start", json=payload, headers=headers)
+    assert duplicate.status_code == 200
+    assert duplicate.json()["session"]["id"] == session_id
+    conflicting = alice.post(
+        "/api/bot/start",
+        json={"symbol": "MSFT", "interval": "1d", "range": "6mo", "provider": "yahoo-finance"},
+        headers=headers,
+    )
+    assert conflicting.status_code == 409
+
+    # Bob's account, bot state, and trades are completely untouched.
+    bob_bot = bob.get("/api/bot/status").json()
+    assert bob_bot["status"] == "Stopped"
+    assert bob_bot["session"] is None
+    assert bob_bot["account"]["trades"] == []
+    assert bob.get("/api/paper/account").json()["trades"] == []
+    alice_trades = alice.get("/api/paper/account").json()["trades"]
+    assert any(trade["symbol"] == "AAPL" and trade["side"] == "buy" for trade in alice_trades)
+
+    stopped = alice.post("/api/bot/stop", headers=headers)
+    assert stopped.status_code == 200
+    assert stopped.json()["status"] == "Stopped"
+    trades_after_stop = alice.get("/api/paper/account").json()["trades"]
+    time.sleep(0.25)
+    assert alice.get("/api/paper/account").json()["trades"] == trades_after_stop
+    assert bob.get("/api/bot/status").json()["status"] == "Stopped"
 
 
 def test_identity_parameters_and_headers_cannot_select_another_account(two_users):

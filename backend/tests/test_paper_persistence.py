@@ -18,7 +18,13 @@ from fastapi.testclient import TestClient
 
 from app.api import paper as paper_api
 from app.main import app
-from app.services.paper_storage import SCHEMA_VERSION, initialize_database, resolve_db_path
+from app.services.paper_storage import (
+    SCHEMA_VERSION,
+    initialize_database,
+    load_bot_state,
+    resolve_db_path,
+    save_bot_state,
+)
 from app.services.paper_trading import PaperTradingAccount, PaperTradingError
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -110,12 +116,27 @@ def test_initialize_creates_schema_and_version(db_path):
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         ).fetchall()
     }
-    assert {"schema_meta", "account_state", "positions", "trades"} <= tables
+    assert {"schema_meta", "account_state", "positions", "trades", "bot_state"} <= tables
     version = connection.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()[0]
     assert int(version) == SCHEMA_VERSION
     connection.close()
+
+
+def test_bot_state_round_trip_is_scoped_to_one_database_file(tmp_path):
+    first_db = tmp_path / "first.sqlite3"
+    second_db = tmp_path / "second.sqlite3"
+    assert load_bot_state(first_db) is None
+
+    save_bot_state({"status": "Running", "session": {"id": "bot-session-1"}}, first_db)
+    assert load_bot_state(first_db) == {"status": "Running", "session": {"id": "bot-session-1"}}
+    # Another account's file never sees the first account's bot state.
+    assert load_bot_state(second_db) is None
+
+    save_bot_state({"status": "Stopped", "session": {"id": "bot-session-1"}}, first_db)
+    assert load_bot_state(first_db)["status"] == "Stopped"
+    assert load_bot_state(second_db) is None
 
 
 def test_initialize_refuses_newer_schema(db_path):

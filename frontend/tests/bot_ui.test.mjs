@@ -52,6 +52,19 @@ test("bot start errors are displayed in both feedback areas", () => {
   assert.ok(index.includes('id="overview-bot-feedback"'));
 });
 
+test("closing or hiding the page never stops the backend bot worker", () => {
+  const body = functionBody(dashboard, "function setupLiveLifecycle", "function setupEvents");
+  assert.ok(body.includes('"pagehide"'));
+  assert.ok(!body.includes("stopBot"), "pagehide must not stop the persistent backend bot");
+  assert.ok(!body.includes("handleBotStop"), "pagehide must not stop the persistent backend bot");
+});
+
+test("self-correction activity is rendered and its reason is displayed", () => {
+  assert.ok(ui.includes('"correction"'));
+  assert.ok(dashboard.includes("correction_pause_candles_remaining"));
+  assert.ok(dashboard.includes("session.last_correction_reason"));
+});
+
 test("bot status displays its last successful evaluation and strategy signal", () => {
   for (const id of ["bot-last-evaluated", "bot-last-signal", "bot-last-signal-detail"]) {
     assert.ok(index.includes(`id="${id}"`), `${id} is missing from the bot dashboard`);

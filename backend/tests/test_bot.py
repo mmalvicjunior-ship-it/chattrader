@@ -356,7 +356,7 @@ def test_bot_stays_starting_until_fresh_market_evaluation_succeeds(service, monk
     assert evaluated.last_signal.score >= 7
 
 
-def test_duplicate_start_is_rejected(service, monkeypatch):
+def test_duplicate_start_is_idempotent_for_same_selection(service, monkeypatch):
     install_market(monkeypatch)
     install_bullish(monkeypatch)
     payload = {"symbol": "MSFT", "interval": "1d", "range": "6mo", "provider": "yahoo-finance"}
@@ -364,8 +364,18 @@ def test_duplicate_start_is_rejected(service, monkeypatch):
     first = client.post("/api/bot/start", json=payload)
     second = client.post("/api/bot/start", json=payload)
     assert first.status_code == 200
-    assert second.status_code == 409
-    assert "already" in second.json()["detail"]
+    # A retried START for the identical selection returns the running session
+    # instead of erroring or creating a duplicate worker/session.
+    assert second.status_code == 200
+    assert second.json()["session"]["id"] == first.json()["session"]["id"]
+    assert service._next_session_number == 2
+
+    conflicting = client.post(
+        "/api/bot/start",
+        json={"symbol": "AAPL", "interval": "1d", "range": "6mo", "provider": "yahoo-finance"},
+    )
+    assert conflicting.status_code == 409
+    assert "already" in conflicting.json()["detail"]
 
 
 def test_start_uses_explicit_provider_for_data_and_status(service, monkeypatch):
@@ -466,7 +476,10 @@ def test_concurrent_start_requests_create_one_session(service, monkeypatch):
     with ThreadPoolExecutor(max_workers=4) as executor:
         responses = list(executor.map(lambda _: client.post("/api/bot/start", json=payload), range(4)))
 
-    assert sorted(response.status_code for response in responses) == [200, 409, 409, 409]
+    # All concurrent identical STARTs are idempotent retries of one session.
+    assert sorted(response.status_code for response in responses) == [200, 200, 200, 200]
+    session_ids = {response.json()["session"]["id"] for response in responses}
+    assert len(session_ids) == 1
     assert service.status().session is not None
     assert service._next_session_number == 2
 
@@ -804,23 +817,166 @@ def test_malformed_market_data_is_rejected():
         validate_market_frame(frame, "1d")
 
 
-def test_backend_restart_does_not_resume_session(tmp_path, monkeypatch):
+def test_backend_restart_recovers_active_session_without_duplicate_trades(tmp_path, monkeypatch):
     account = PaperTradingAccount(db_path=tmp_path / "restart.sqlite3")
     first = AutomatedPaperTradingService(account, poll_seconds=0.01)
     holder = install_market(monkeypatch)
     install_bullish(monkeypatch)
-    first.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    started = first.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    session_id = started.session.id
     assert wait_until(lambda: first.status().session.entries == 1)
-    first.stop()
+    buys_before = [t for t in account.snapshot()["trades"] if t["side"] == "buy"]
+    assert len(buys_before) == 1
+
+    # Simulate process teardown (not a user STOP): the thread exits but the
+    # durable active state must survive for the next backend process.
+    first.shutdown()
+    assert first._worker is not None and not first._worker.thread.is_alive()
+
+    second = AutomatedPaperTradingService(account, poll_seconds=0.01)
+    assert wait_until(lambda: second.status().status == "Running")
+    recovered = second.status()
+    assert recovered.session is not None
+    assert recovered.session.id == session_id
+    assert recovered.session.entries == 1
+    assert second._worker is not None and second._worker.thread.is_alive()
+    assert any(
+        item.type == "start" and "recovered after a backend restart" in item.message
+        for item in recovered.activity
+    )
+    # The already-processed candle must not produce a duplicate buy.
+    time.sleep(0.2)
+    buys_after = [t for t in account.snapshot()["trades"] if t["side"] == "buy"]
+    assert buys_after == buys_before
+    assert len(holder["frame"]) > 0
+
+    second.stop()
+    assert second.status().status == "Stopped"
+
+
+def test_backend_restart_preserves_stopped_session(tmp_path, monkeypatch):
+    account = PaperTradingAccount(db_path=tmp_path / "restart-stopped.sqlite3")
+    first = AutomatedPaperTradingService(account, poll_seconds=0.01)
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+    started = first.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: first.status().session.entries == 1)
+    stopped = first.stop()
+    assert stopped.status == "Stopped"
+    assert stopped.session.stop_reason == "Manual stop"
     trades_before = account.snapshot()["trades"]
+
+    # No new simulated trades after STOP, even on a fresh bullish candle.
+    holder["frame"] = next_candle(holder["frame"], 0.01)
+    time.sleep(0.2)
+    assert account.snapshot()["trades"] == trades_before
 
     second = AutomatedPaperTradingService(account, poll_seconds=0.01)
     status = second.status()
     assert status.status == "Stopped"
-    assert status.session is None
-    assert second.history().count == 0
+    assert status.session is not None
+    assert status.session.id == started.session.id
+    assert status.session.stop_reason == "Manual stop"
+    assert second._worker is None
+    assert second.history().count == 1
     assert account.snapshot()["trades"] == trades_before
-    assert len(holder["frame"]) > 0
+    time.sleep(0.15)
+    assert account.snapshot()["trades"] == trades_before
+
+
+def test_browser_disconnect_does_not_stop_backend_worker(service, monkeypatch):
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+    started = client.post(
+        "/api/bot/start",
+        json={"symbol": "AAPL", "interval": "1d", "range": "6mo", "provider": "yahoo-finance"},
+    )
+    assert started.status_code == 200
+    session_id = started.json()["session"]["id"]
+    assert wait_until(lambda: service.status().session.entries == 1)
+
+    # "Browser closed": no bot API/status requests at all from here. Drive the
+    # next candle purely through the market holder and watch the paper ledger.
+    install_bearish(monkeypatch)
+    holder["frame"] = next_candle(holder["frame"], 0.01)
+    assert wait_until(
+        lambda: any(t["side"] == "sell" for t in service.account.snapshot()["trades"])
+    )
+    assert service._worker is not None and service._worker.thread.is_alive()
+
+    # "Browser reopened / signed in again": status reflects the backend worker.
+    reopened = client.get("/api/bot/status").json()
+    assert reopened["status"] == "Running"
+    assert reopened["session"]["id"] == session_id
+    assert reopened["session"]["exits"] == 1
+
+
+def test_self_correction_tightens_pauses_then_auto_resumes(service, monkeypatch, clock):
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+
+    def candle_iso() -> str:
+        return str(pd.Timestamp(holder["frame"].index[-1]).isoformat())
+
+    def wait_for_candle() -> None:
+        expected = candle_iso()
+        assert wait_until(lambda: service.status().session.last_candle_time == expected)
+
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.entries == 1)
+
+    # First losing bot exit: streak grows, no correction yet.
+    install_bearish(monkeypatch)
+    holder["frame"] = next_candle(holder["frame"], -0.005)
+    assert wait_until(lambda: service.status().session.exits == 1)
+    after_first = service.status().session
+    assert after_first.consecutive_losing_exits == 1
+    assert after_first.correction_level == 0
+
+    # Re-enter, then a second consecutive losing exit triggers correction.
+    clock["value"] += 61
+    install_bullish(monkeypatch)
+    holder["frame"] = next_candle(holder["frame"], 0.0)
+    assert wait_until(lambda: service.status().session.entries == 2)
+    install_bearish(monkeypatch)
+    holder["frame"] = next_candle(holder["frame"], -0.005)
+    assert wait_until(lambda: service.status().session.exits == 2)
+
+    corrected = service.status()
+    assert corrected.session.correction_level == 1
+    assert corrected.session.correction_pause_candles_remaining == 2
+    assert "consecutive losing" in (corrected.session.last_correction_reason or "")
+    assert any(item.type == "correction" for item in corrected.activity)
+    assert corrected.session.max_session_loss == 1.5  # loss limit never loosened/tightened away
+
+    # Two bullish candles are reassessed but withheld by the correction pause.
+    clock["value"] += 61
+    install_bullish(monkeypatch)
+    for _ in range(2):
+        holder["frame"] = next_candle(holder["frame"], 0.0)
+        wait_for_candle()
+    paused = service.status().session
+    assert paused.entries == 2
+    assert paused.correction_pause_candles_remaining == 0
+    assert any(
+        item.type == "correction" and "pause complete" in item.message
+        for item in service.status().activity
+    )
+
+    # Automatic resumption at the tightened threshold (8 of 9 at level 1).
+    holder["frame"] = next_candle(holder["frame"], 0.0)
+    assert wait_until(lambda: service.status().session.entries == 3)
+    resumed = service.status()
+    assert resumed.session.last_signal.required_score == 8
+    assert resumed.session.correction_level == 1
+
+    # A profitable exit relaxes the correction by one level (recovery recorded).
+    install_bearish(monkeypatch)
+    holder["frame"] = next_candle(holder["frame"], 0.02)
+    assert wait_until(lambda: service.status().session.exits == 3)
+    recovered = service.status().session
+    assert recovered.correction_level == 0
+    assert "Recovery" in (recovered.last_correction_reason or "")
 
 
 def test_history_records_completed_sessions(service, monkeypatch):

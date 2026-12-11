@@ -32,6 +32,7 @@ from app.services.auth_storage import (
     DuplicateAccountError,
     get_auth_secret,
     get_auth_store,
+    resolve_render_client_ip,
     validate_auth_configuration,
 )
 from app.services.user_services import clear_user_services
@@ -820,3 +821,416 @@ def test_independent_client_ip_throttling_when_proxy_identifies_clients(
     )
     assert bob_login.status_code == 200
     assert bob_login.json()["user"]["email"] == "bob@example.com"
+
+
+# ---------------------------------------------------------------------------
+# Render proxy mode: no fixed proxy IPs exist on Render, so the application
+# (not Uvicorn) resolves the ingress-appended rightmost X-Forwarded-For entry
+# and cross-checks the single-value edge headers.
+# ---------------------------------------------------------------------------
+def test_render_client_ip_resolution_unit():
+    peer = "10.0.0.9"
+    assert resolve_render_client_ip(peer, ["203.0.113.7"]) == "203.0.113.7"
+    # Caller-supplied left entries are ignored; the rightmost entry is the
+    # address Render appended for the client connecting to it.
+    assert (
+        resolve_render_client_ip(peer, ["1.2.3.4, 5.6.7.8, 198.51.100.10"])
+        == "198.51.100.10"
+    )
+    # Edge single-value headers that agree are accepted.
+    assert (
+        resolve_render_client_ip(
+            peer,
+            ["1.2.3.4, 198.51.100.10"],
+            ["198.51.100.10"],
+            ["198.51.100.10"],
+        )
+        == "198.51.100.10"
+    )
+    # Any disagreement is ambiguous and falls back to the shared peer bucket.
+    assert resolve_render_client_ip(peer, ["198.51.100.10"], ["9.9.9.9"]) == peer
+    assert resolve_render_client_ip(peer, ["198.51.100.10"], None, ["9.9.9.9"]) == peer
+    assert resolve_render_client_ip(peer, ["198.51.100.10"], ["junk"]) == peer
+    # Missing or duplicate header lines are ambiguous.
+    assert resolve_render_client_ip(peer, []) == peer
+    assert resolve_render_client_ip(peer, None) == peer
+    assert resolve_render_client_ip(peer, ["203.0.113.7", "198.51.100.10"]) == peer
+    assert (
+        resolve_render_client_ip(peer, ["198.51.100.10"], ["198.51.100.10", "198.51.100.10"])
+        == peer
+    )
+    # Malformed entries anywhere in the chain reject the whole header.
+    for bad in (
+        "not-an-ip",
+        "203.0.113.7:8443",
+        "[2001:db8::1]",
+        "2001:db8::1%25eth0",
+        "203.0.113.7,,198.51.100.10",
+        "999.1.1.1",
+        "203.0.113.7, bogus-entry",
+    ):
+        assert resolve_render_client_ip(peer, [bad]) == peer, bad
+    # Over-long chains are ambiguous.
+    overlong = ", ".join(["198.51.100.10"] * 17)
+    assert resolve_render_client_ip(peer, [overlong]) == peer
+    # IPv6 literals and IPv4-mapped equivalence.
+    assert resolve_render_client_ip(peer, ["2001:db8::99"]) == "2001:db8::99"
+    assert (
+        resolve_render_client_ip(peer, ["::ffff:198.51.100.10"], ["198.51.100.10"])
+        == "198.51.100.10"
+    )
+    # No usable peer either.
+    assert resolve_render_client_ip(None, ["junk"]) == "unknown"
+
+
+def test_client_ip_ignores_forwarding_headers_outside_render_mode(monkeypatch):
+    from types import SimpleNamespace
+
+    import app.api.auth as auth_api
+
+    request = SimpleNamespace(
+        client=SimpleNamespace(host="192.0.2.5"),
+        headers={"x-forwarded-for": "203.0.113.7"},
+        scope={},
+    )
+    monkeypatch.delenv("AUTH_RENDER_PROXY_MODE", raising=False)
+    monkeypatch.delenv("AUTH_SHARED_PROXY_MODE", raising=False)
+    # Direct/untrusted mode: forwarding headers never select the client IP.
+    assert auth_api._client_ip(request) == "192.0.2.5"
+
+    monkeypatch.setenv("AUTH_RENDER_PROXY_MODE", "true")
+    assert auth_api._client_ip(request) == "203.0.113.7"
+
+
+def test_render_mode_rightmost_ip_throttles_despite_spoofed_left_entries(
+    client, monkeypatch
+):
+    monkeypatch.setenv("AUTH_RENDER_PROXY_MODE", "true")
+    monkeypatch.delenv("AUTH_SHARED_PROXY_MODE", raising=False)
+    monkeypatch.setenv("AUTH_MAX_FAILED_ATTEMPTS", "10")
+    monkeypatch.setenv("AUTH_IP_MAX_FAILED_ATTEMPTS", "2")
+    monkeypatch.setenv("AUTH_LOCKOUT_SECONDS", "60")
+    monkeypatch.setenv("AUTH_FAILURE_WINDOW_SECONDS", "300")
+
+    assert register(client, "alice@example.com", "correct-horse").status_code == 201
+    assert register(client, "bob@example.com", "correct-horse").status_code == 201
+    assert client.post("/api/auth/logout").status_code == 200
+
+    # Vary the caller-controlled left entries; Render appends the same real
+    # rightmost address, so both failures land in one IP bucket.
+    for spoofed_left in ("1.2.3.4", "9.9.9.9"):
+        resp = client.post(
+            "/api/auth/login",
+            json={"email": "alice@example.com", "password": "wrong-password"},
+            headers={
+                "X-Forwarded-For": f"{spoofed_left}, 198.51.100.10",
+                "CF-Connecting-IP": "198.51.100.10",
+            },
+        )
+        assert resp.status_code == 401
+
+    blocked = client.post(
+        "/api/auth/login",
+        json={"email": "alice@example.com", "password": "correct-horse"},
+        headers={
+            "X-Forwarded-For": "5.5.5.5, 198.51.100.10",
+            "CF-Connecting-IP": "198.51.100.10",
+        },
+    )
+    assert blocked.status_code == 429
+
+    # A different ingress-observed client is throttled independently.
+    bob_login = client.post(
+        "/api/auth/login",
+        json={"email": "bob@example.com", "password": "correct-horse"},
+        headers={
+            "X-Forwarded-For": "203.0.113.20",
+            "CF-Connecting-IP": "203.0.113.20",
+        },
+    )
+    assert bob_login.status_code == 200
+    assert bob_login.json()["user"]["email"] == "bob@example.com"
+
+
+def test_render_mode_malformed_and_missing_headers_share_peer_bucket(
+    client, monkeypatch
+):
+    monkeypatch.setenv("AUTH_RENDER_PROXY_MODE", "true")
+    monkeypatch.delenv("AUTH_SHARED_PROXY_MODE", raising=False)
+    monkeypatch.setenv("AUTH_MAX_FAILED_ATTEMPTS", "10")
+    monkeypatch.setenv("AUTH_IP_MAX_FAILED_ATTEMPTS", "2")
+    monkeypatch.setenv("AUTH_LOCKOUT_SECONDS", "60")
+    monkeypatch.setenv("AUTH_FAILURE_WINDOW_SECONDS", "300")
+
+    assert register(client, "alice@example.com", "correct-horse").status_code == 201
+    assert client.post("/api/auth/logout").status_code == 200
+
+    malformed = client.post(
+        "/api/auth/login",
+        json={"email": "alice@example.com", "password": "wrong-password"},
+        headers={"X-Forwarded-For": "not-an-ip"},
+    )
+    assert malformed.status_code == 401
+
+    missing = client.post(
+        "/api/auth/login",
+        json={"email": "alice@example.com", "password": "wrong-password"},
+    )
+    assert missing.status_code == 401
+
+    # Both failures fell back to the shared peer bucket; rotating malformed
+    # header values cannot mint a fresh identity to escape the lockout.
+    blocked = client.post(
+        "/api/auth/login",
+        json={"email": "alice@example.com", "password": "correct-horse"},
+        headers={"X-Forwarded-For": "999.999.1.1"},
+    )
+    assert blocked.status_code == 429
+
+
+def test_render_proxy_mode_validation_and_launcher(monkeypatch, tmp_path):
+    import run_production
+
+    monkeypatch.setenv("APP_ENV", "production")
+    set_production_configuration(monkeypatch, tmp_path)
+    monkeypatch.delenv("AUTH_RENDER_PROXY_MODE", raising=False)
+    monkeypatch.delenv("AUTH_SHARED_PROXY_MODE", raising=False)
+
+    # On Render (RENDER=true) with no proxy mode configured, startup fails
+    # closed but now names the supported Render mode instead of demanding a
+    # proxy IP list that does not exist.
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("TRUSTED_PROXY_IPS")
+    with pytest.raises(RuntimeError, match="AUTH_RENDER_PROXY_MODE=true"):
+        validate_auth_configuration()
+
+    # Explicit Render mode needs no invented proxy IPs and validates cleanly.
+    monkeypatch.setenv("AUTH_RENDER_PROXY_MODE", "true")
+    validate_auth_configuration()
+
+    # Combining proxy modes is ambiguous and rejected.
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "127.0.0.1")
+    with pytest.raises(RuntimeError, match="AUTH_RENDER_PROXY_MODE"):
+        validate_auth_configuration()
+
+    monkeypatch.delenv("TRUSTED_PROXY_IPS")
+    monkeypatch.setenv("AUTH_SHARED_PROXY_MODE", "true")
+    with pytest.raises(RuntimeError, match="AUTH_RENDER_PROXY_MODE"):
+        validate_auth_configuration()
+
+    # Invalid boolean values fail closed.
+    monkeypatch.delenv("AUTH_SHARED_PROXY_MODE")
+    monkeypatch.setenv("AUTH_RENDER_PROXY_MODE", "maybe")
+    with pytest.raises(RuntimeError, match="AUTH_RENDER_PROXY_MODE"):
+        validate_auth_configuration()
+
+    # The launcher keeps Uvicorn proxy trust OFF in Render mode (the app
+    # resolves the client IP itself) and passes no forwarded allowlist.
+    monkeypatch.setenv("AUTH_RENDER_PROXY_MODE", "true")
+    monkeypatch.setenv("BACKEND_HOST", "0.0.0.0")
+    monkeypatch.setenv("PORT", "10000")
+    captured = {}
+    monkeypatch.setattr(
+        run_production.uvicorn,
+        "run",
+        lambda app, **kwargs: captured.update(app=app, **kwargs),
+    )
+    run_production.main()
+    assert captured["app"] == "app.main:app"
+    assert captured["workers"] == 1
+    assert captured["reload"] is False
+    assert captured["proxy_headers"] is False
+    assert "forwarded_allow_ips" not in captured
+    assert captured["host"] == "0.0.0.0"
+    assert captured["port"] == 10000
+
+
+# ---------------------------------------------------------------------------
+# Temporary staging-only client-IP audit: gated strictly by
+# STAGING_CLIENT_IP_AUDIT=1 plus a staging secret; login path only; logs
+# booleans/counts/enums and truncated HMACs, never raw addresses or secrets.
+# ---------------------------------------------------------------------------
+_AUDIT_SECRET = "staging-audit-secret-0123456789abcdef"
+_AUDIT_LOGGER = "chattrader.staging_client_ip_audit"
+
+
+def _audit_records(caplog):
+    import json
+
+    records = []
+    for record in caplog.records:
+        if record.name != _AUDIT_LOGGER:
+            continue
+        message = record.getMessage()
+        assert message.startswith("staging_client_ip_audit ")
+        records.append(json.loads(message.split(" ", 1)[1]))
+    return records
+
+
+def _enable_audit(monkeypatch):
+    monkeypatch.setenv("AUTH_RENDER_PROXY_MODE", "true")
+    monkeypatch.delenv("AUTH_SHARED_PROXY_MODE", raising=False)
+    monkeypatch.setenv("STAGING_CLIENT_IP_AUDIT", "1")
+    monkeypatch.setenv("STAGING_CLIENT_IP_AUDIT_SECRET", _AUDIT_SECRET)
+
+
+def test_render_resolver_rejects_blank_plus_real_duplicate_xff_lines():
+    from app.services.auth_storage import diagnose_render_client_ip
+
+    peer = "10.0.0.9"
+    for values in (
+        ["", "203.0.113.7"],
+        ["203.0.113.7", ""],
+        ["", ""],
+    ):
+        assert resolve_render_client_ip(peer, values) == peer
+        assert (
+            diagnose_render_client_ip(values)["fallback_reason"] == "duplicate_xff"
+        )
+    # A single blank line is empty, not a usable identity.
+    assert resolve_render_client_ip(peer, [""]) == peer
+    assert diagnose_render_client_ip([""])["fallback_reason"] == "empty_entry"
+    # Blank-plus-real duplicates are also rejected for edge headers.
+    assert (
+        resolve_render_client_ip(peer, ["198.51.100.10"], ["", "198.51.100.10"])
+        == peer
+    )
+    assert (
+        diagnose_render_client_ip(["198.51.100.10"], ["", "198.51.100.10"])[
+            "fallback_reason"
+        ]
+        == "cf_duplicate"
+    )
+
+
+def test_staging_audit_inactive_unless_strictly_enabled(client, monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setenv("AUTH_RENDER_PROXY_MODE", "true")
+    monkeypatch.delenv("AUTH_SHARED_PROXY_MODE", raising=False)
+    monkeypatch.setenv("STAGING_CLIENT_IP_AUDIT_SECRET", _AUDIT_SECRET)
+    assert register(client, "alice@example.com", "correct-horse").status_code == 201
+    assert client.post("/api/auth/logout").status_code == 200
+
+    # Unset, "0", "false", and even "true" are inactive: only literal "1"
+    # enables the audit, and RENDER=true alone never activates it.
+    for value in (None, "0", "false", "true"):
+        if value is None:
+            monkeypatch.delenv("STAGING_CLIENT_IP_AUDIT", raising=False)
+        else:
+            monkeypatch.setenv("STAGING_CLIENT_IP_AUDIT", value)
+        monkeypatch.setenv("RENDER", "true")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=_AUDIT_LOGGER):
+            resp = client.post(
+                "/api/auth/login",
+                json={"email": "alice@example.com", "password": "wrong-password"},
+                headers={"X-Forwarded-For": "198.51.100.10"},
+            )
+        assert resp.status_code == 401
+        assert _audit_records(caplog) == []
+
+    # Enabled flag without a usable staging secret also emits nothing.
+    monkeypatch.setenv("STAGING_CLIENT_IP_AUDIT", "1")
+    monkeypatch.setenv("STAGING_CLIENT_IP_AUDIT_SECRET", "short")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=_AUDIT_LOGGER):
+        resp = client.post(
+            "/api/auth/login",
+            json={"email": "alice@example.com", "password": "wrong-password"},
+            headers={"X-Forwarded-For": "198.51.100.10"},
+        )
+    assert resp.status_code == 401
+    assert _audit_records(caplog) == []
+
+
+def test_staging_audit_logs_only_hashed_diagnostics_on_login(
+    client, monkeypatch, caplog
+):
+    import logging
+
+    _enable_audit(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger=_AUDIT_LOGGER):
+        # Registration is not the login path and must not emit audit records.
+        assert register(client, "alice@example.com", "correct-horse").status_code == 201
+        assert _audit_records(caplog) == []
+        assert client.post("/api/auth/logout").status_code == 200
+
+        resp = client.post(
+            "/api/auth/login",
+            json={"email": "alice@example.com", "password": "wrong-password"},
+            headers={
+                "X-Forwarded-For": "1.2.3.4, 198.51.100.10",
+                "CF-Connecting-IP": "198.51.100.10",
+            },
+        )
+    assert resp.status_code == 401
+
+    records = _audit_records(caplog)
+    assert len(records) == 1
+    fields = records[0]
+    assert fields["xff_present"] is True
+    assert fields["xff_entries"] == 2
+    assert fields["cf_present"] is True
+    assert fields["true_present"] is False
+    assert fields["rightmost_eq_cf"] is True
+    assert fields["second_rightmost_eq_cf"] is False
+    assert fields["resolved_source"] == "rightmost"
+    assert fields["fallback_reason"] == "none"
+    # Cross-request comparison uses truncated HMACs only.
+    assert fields["hash_rightmost"] == fields["hash_cf"]
+    assert fields["hash_rightmost"] != fields["hash_peer"]
+    for key in ("hash_rightmost", "hash_cf", "hash_peer"):
+        assert len(fields[key]) == 12
+        assert all(c in "0123456789abcdef" for c in fields[key])
+    # Privacy: no raw addresses, secret, or credentials anywhere in the logs.
+    captured = caplog.text
+    assert "198.51.100.10" not in captured
+    assert "1.2.3.4" not in captured
+    assert _AUDIT_SECRET not in captured
+    assert "correct-horse" not in captured
+    assert "wrong-password" not in captured
+
+
+def test_staging_audit_reports_fallback_reasons_without_raw_values(
+    client, monkeypatch, caplog
+):
+    import logging
+
+    _enable_audit(monkeypatch)
+    assert register(client, "alice@example.com", "correct-horse").status_code == 201
+    assert client.post("/api/auth/logout").status_code == 200
+
+    with caplog.at_level(logging.WARNING, logger=_AUDIT_LOGGER):
+        malformed = client.post(
+            "/api/auth/login",
+            json={"email": "alice@example.com", "password": "wrong-password"},
+            headers={
+                "X-Forwarded-For": "bogus-entry, 198.51.100.10",
+                "CF-Connecting-IP": "198.51.100.10",
+            },
+        )
+        mismatch = client.post(
+            "/api/auth/login",
+            json={"email": "alice@example.com", "password": "wrong-password"},
+            headers={
+                "X-Forwarded-For": "198.51.100.10",
+                "CF-Connecting-IP": "203.0.113.99",
+            },
+        )
+    assert malformed.status_code == 401
+    assert mismatch.status_code == 401
+
+    records = _audit_records(caplog)
+    assert [r["fallback_reason"] for r in records] == [
+        "malformed_xff",
+        "cf_mismatch",
+    ]
+    assert [r["resolved_source"] for r in records] == ["peer", "peer"]
+    assert records[0]["rightmost_eq_cf"] is True
+    assert records[1]["rightmost_eq_cf"] is False
+    captured = caplog.text
+    assert "bogus-entry" not in captured
+    assert "198.51.100.10" not in captured
+    assert "203.0.113.99" not in captured
+    assert _AUDIT_SECRET not in captured

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
@@ -15,9 +20,14 @@ from app.auth import (
 from app.services.auth_storage import (
     DuplicateAccountError,
     ValidationError,
+    diagnose_render_client_ip,
     get_auth_store,
+    is_render_proxy_mode,
     is_shared_proxy_mode,
+    is_staging_client_ip_audit_enabled,
     normalize_email,
+    resolve_render_client_ip,
+    staging_client_ip_audit_secret,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["authentication"])
@@ -46,11 +56,39 @@ class LogoutResponse(BaseModel):
     status: str
 
 
+def _raw_header_values(request: Request, name: str) -> list[str]:
+    """Return every raw header line for ``name`` (duplicates stay visible)."""
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and isinstance(scope.get("headers"), list):
+        wanted = name.lower().encode("latin-1")
+        return [
+            value.decode("latin-1")
+            for key, value in scope["headers"]
+            if isinstance(key, (bytes, bytearray)) and bytes(key).lower() == wanted
+        ]
+    raw = request.headers.get(name)
+    return [raw] if raw is not None else []
+
+
 def _client_ip(request: Request) -> str:
-    # Do not trust client-supplied forwarding headers by default. Deployments
-    # behind a trusted proxy can add rate limiting at that layer.
+    # Do not trust client-supplied forwarding headers by default. In trusted
+    # mode Uvicorn has already resolved the peer from headers only from the
+    # configured proxy IPs; in shared mode the peer is the shared proxy and
+    # per-email limits carry throttling. Render mode is the exception: the
+    # operator asserts Render-only ingress, Uvicorn trust stays off, and the
+    # application resolves the ingress-appended rightmost address itself
+    # (see resolve_render_client_ip). Direct untrusted clients can never
+    # select this path unless the operator enables Render mode.
     client = request.client
-    return client.host if client and client.host else "unknown"
+    peer = client.host if client and client.host else None
+    if is_render_proxy_mode():
+        return resolve_render_client_ip(
+            peer,
+            _raw_header_values(request, "x-forwarded-for"),
+            _raw_header_values(request, "cf-connecting-ip"),
+            _raw_header_values(request, "true-client-ip"),
+        )
+    return peer or "unknown"
 
 
 def _rate_limit_keys(email: str, request: Request) -> list[str]:
@@ -58,6 +96,65 @@ def _rate_limit_keys(email: str, request: Request) -> list[str]:
     if not is_shared_proxy_mode():
         keys.append(f"ip:{_client_ip(request)}")
     return keys
+
+
+# TEMPORARY staging-only instrumentation (remove after Render header
+# verification; see backend/README.md "Render deployments"). It emits only
+# from the login path, only when STAGING_CLIENT_IP_AUDIT=1 plus a separate
+# staging secret are set, and only in Render mode. Fields are booleans,
+# counts, enums, and truncated HMAC-SHA256 hashes keyed by that secret:
+# raw IP addresses, secrets, credentials, cookies, and tokens are never
+# logged. Emitted at WARNING so the line is visible under default logging.
+_STAGING_AUDIT_LOGGER = logging.getLogger("chattrader.staging_client_ip_audit")
+
+
+def _audit_hash(secret: str, value: str | None) -> str | None:
+    if not value:
+        return None
+    digest = hmac.new(
+        secret.encode("utf-8"), value.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return digest[:12]
+
+
+def _emit_staging_client_ip_audit(request: Request) -> None:
+    if not is_render_proxy_mode() or not is_staging_client_ip_audit_enabled():
+        return
+    secret = staging_client_ip_audit_secret()
+    if not secret:
+        return
+    xff_values = _raw_header_values(request, "x-forwarded-for")
+    cf_values = _raw_header_values(request, "cf-connecting-ip")
+    true_values = _raw_header_values(request, "true-client-ip")
+    diagnosis = diagnose_render_client_ip(xff_values, cf_values, true_values)
+    rightmost = diagnosis["rightmost"]
+    second_rightmost = diagnosis["second_rightmost"]
+    cf_ip = diagnosis["cf_connecting_ip"]
+    client = request.client
+    peer_text = client.host if client and client.host else "unknown"
+
+    def _eq(left: object, right: object) -> bool | None:
+        if left is None or right is None:
+            return None
+        return bool(left == right)
+
+    fields = {
+        "event": "staging_client_ip_audit",
+        "xff_present": any(str(v).strip() for v in xff_values),
+        "xff_entries": diagnosis["xff_entry_count"],
+        "cf_present": any(str(v).strip() for v in cf_values),
+        "true_present": any(str(v).strip() for v in true_values),
+        "rightmost_eq_cf": _eq(rightmost, cf_ip),
+        "second_rightmost_eq_cf": _eq(second_rightmost, cf_ip),
+        "resolved_source": "rightmost" if diagnosis["candidate"] is not None else "peer",
+        "fallback_reason": diagnosis["fallback_reason"],
+        "hash_rightmost": _audit_hash(secret, str(rightmost) if rightmost else None),
+        "hash_cf": _audit_hash(secret, str(cf_ip) if cf_ip else None),
+        "hash_peer": _audit_hash(secret, peer_text),
+    }
+    _STAGING_AUDIT_LOGGER.warning(
+        "staging_client_ip_audit %s", json.dumps(fields, sort_keys=True)
+    )
 
 
 def _raise_rate_limit(retry_after: int) -> None:
@@ -115,6 +212,7 @@ def login(
     store = get_auth_store()
     email = normalize_email(payload.email)
     keys = _rate_limit_keys(email, request)
+    _emit_staging_client_ip_audit(request)
 
     for key in keys:
         remaining = store.login_lock_seconds(key)

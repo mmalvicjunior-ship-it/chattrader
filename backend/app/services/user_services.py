@@ -59,10 +59,22 @@ def _user_directory(user_id: int) -> Path:
     return resolve_user_data_root() / f"user-{int(user_id)}"
 
 
+def _bot_manage_thread() -> bool:
+    """API processes spawn bot threads unless a dedicated worker is deployed.
+
+    Set ``BOT_EXECUTION_MODE=external`` on the API (e.g. Vercel) when the
+    separate bot worker process owns execution; the API then only writes
+    durable START/STOP/settings intent through the shared database.
+    """
+    return (os.getenv("BOT_EXECUTION_MODE") or "").strip().lower() != "external"
+
+
 def _build_services(user_id: int) -> UserServices:
     if using_postgres():
         paper = PaperTradingAccount(user_id=user_id, namespace="paper")
-        bot = AutomatedPaperTradingService(paper)
+        bot = AutomatedPaperTradingService(
+            paper, manage_worker_thread=_bot_manage_thread()
+        )
         demo = DemoSimulationService(user_id=user_id, namespace="demo")
         return UserServices(
             user_id=int(user_id),
@@ -74,7 +86,9 @@ def _build_services(user_id: int) -> UserServices:
     directory = _user_directory(user_id)
     directory.mkdir(parents=True, exist_ok=True)
     paper = PaperTradingAccount(db_path=directory / "paper_trading.sqlite3")
-    bot = AutomatedPaperTradingService(paper)
+    bot = AutomatedPaperTradingService(
+        paper, manage_worker_thread=_bot_manage_thread()
+    )
     demo = DemoSimulationService(
         db_path=directory / "demo_simulation.sqlite3"
     )

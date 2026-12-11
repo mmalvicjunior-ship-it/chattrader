@@ -300,6 +300,12 @@ export function activateProviderAccount(connectionId, options = {}) {
   );
 }
 
+// Payment readiness is informational only: EcoCash is "coming soon" with
+// deposits/withdrawals disabled and no credential is ever sent or collected.
+export function getPaymentCapabilities(options = {}) {
+  return requestJson("/api/payments/capabilities", options);
+}
+
 export function sendChatMessage(payload, options = {}) {
   return requestJson("/api/chat", {
     method: "POST",

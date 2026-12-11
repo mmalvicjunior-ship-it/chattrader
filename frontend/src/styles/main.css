@@ -2297,6 +2297,57 @@ body[data-active-view="paper"] .floating-trade-button {
   gap: 0.7rem;
 }
 
+/* EcoCash coming-soon panel: informational only — no inputs or actions. */
+.payments-panel {
+  display: grid;
+  gap: 0.7rem;
+}
+
+.payments-coming-soon-badge {
+  border-color: color-mix(in srgb, var(--pending) 35%, var(--border));
+  background: color-mix(in srgb, var(--pending) 10%, var(--surface));
+  color: var(--pending);
+}
+
+.payments-capabilities {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+.payment-capability {
+  display: grid;
+  gap: 0.25rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-alt);
+  padding: 0.7rem 0.8rem;
+}
+
+.payment-capability-label {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.payment-capability-state {
+  font-size: 0.92rem;
+  font-weight: 700;
+}
+
+.payments-credential-warning {
+  border-left: 3px solid var(--pending);
+  padding-left: 0.7rem;
+}
+
+@media (max-width: 720px) {
+  .payments-capabilities {
+    grid-template-columns: 1fr;
+  }
+}
+
 .provider-account-hint {
   display: flex;
   flex-wrap: wrap;

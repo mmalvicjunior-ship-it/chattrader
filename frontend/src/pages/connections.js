@@ -11,6 +11,7 @@ import {
   disconnectProviderAccount,
   getAccountConnections,
   getDerivIntegrationStatus,
+  getPaymentCapabilities,
   getProviderDirectory,
   getProviderStatus,
   testDerivIntegration,
@@ -1090,6 +1091,35 @@ async function refreshAccountConnections(feedbackText = "") {
   repaintAccountSection(feedbackText);
 }
 
+// EcoCash is coming soon: reflect the backend capability registry when it
+// answers, but the static panel is already honest if it cannot (signed out,
+// offline, or an older backend). This is display-only — no payment action,
+// input or credential is ever offered here.
+async function refreshPaymentCapabilities() {
+  const status = document.getElementById("ecocash-capability-status");
+  if (!status) return;
+  try {
+    const payload = await getPaymentCapabilities({ timeoutMs: 8000 });
+    const providers = Array.isArray(payload?.providers) ? payload.providers : [];
+    const ecocash = providers.find((item) => item?.id === "ecocash");
+    if (!ecocash) return;
+    const disabled = ecocash.deposits_enabled === false && ecocash.withdrawals_enabled === false;
+    if (ecocash.status === "coming_soon" && disabled) {
+      status.textContent =
+        "Server-verified: EcoCash is coming soon — deposits and withdrawals are disabled, and paper-trading profits are virtual and cannot be withdrawn.";
+      const badge = document.getElementById("ecocash-status-badge");
+      if (badge) badge.textContent = "Coming soon";
+      const deposits = document.getElementById("ecocash-deposits-state");
+      if (deposits) deposits.textContent = "Unavailable";
+      const withdrawals = document.getElementById("ecocash-withdrawals-state");
+      if (withdrawals) withdrawals.textContent = "Unavailable";
+    }
+  } catch {
+    // Keep the static coming-soon copy; a signed-out or offline panel must
+    // look exactly as unavailable as a signed-in one.
+  }
+}
+
 function repaintAccountSection(feedbackText = "") {
   if (!currentAccountPlatformId) return;
   const platform = PLATFORMS.find((item) => item.id === currentAccountPlatformId);
@@ -1722,6 +1752,7 @@ export function initConnections() {
   renderDirectory();
   refreshProviderDirectory();
   refreshAccountConnections();
+  refreshPaymentCapabilities();
   ["provider-select", "overview-provider-select", "workspace-provider-select"].forEach((id) => {
     document.getElementById(id)?.addEventListener("change", refreshProviderAccountHint);
   });

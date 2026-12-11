@@ -453,3 +453,43 @@ test("account-connection API client targets the authenticated endpoints", () => 
     assert.ok(api.includes(token), `${token} is missing from api.js`);
   }
 });
+
+test("EcoCash payments panel is coming-soon, unavailable and credential-free", () => {
+  for (const id of [
+    "payments-heading",
+    "ecocash-status-badge",
+    "ecocash-deposits-state",
+    "ecocash-withdrawals-state",
+    "ecocash-capability-status",
+  ]) {
+    assert.ok(index.includes(`id="${id}"`), `${id} is missing from index.html`);
+  }
+  for (const token of [
+    "Payments — EcoCash coming soon",
+    "Coming soon",
+    "Deposits and withdrawals are unavailable",
+    "Virtual only — cannot be withdrawn",
+    "Paper-trading balances and profits are simulated values",
+    "will never ask for your EcoCash PIN, password or one-time code (OTP)",
+    "separately authorised, verified provider",
+  ]) {
+    assert.ok(index.includes(token), `${token} is missing from the EcoCash panel`);
+  }
+  // The panel is informational only: scoped to its own markup it offers no
+  // input, form, deposit/withdraw action or storage of any kind.
+  const panelStart = index.indexOf('class="panel payments-panel"');
+  const panelEnd = index.indexOf('<article class="panel platform-controls"', panelStart);
+  assert.ok(panelStart > 0 && panelEnd > panelStart, "EcoCash panel markup not found");
+  const panel = index.slice(panelStart, panelEnd);
+  assert.ok(!/<input|<form|<button/i.test(panel), "EcoCash panel must not collect payment input");
+  assert.ok(!/localStorage|sessionStorage/.test(panel + connections + api), "payment flow must not touch browser storage");
+  for (const selector of [".payments-panel", ".payments-capabilities", ".payment-capability", ".payments-coming-soon-badge"]) {
+    assert.ok(css.includes(selector), `${selector} is missing from main.css`);
+  }
+  assert.ok(api.includes('"/api/payments/capabilities"'), "payment capability client missing from api.js");
+  assert.ok(api.includes("getPaymentCapabilities"), "getPaymentCapabilities missing from api.js");
+  assert.ok(connections.includes("getPaymentCapabilities"), "capability refresh missing from connections.js");
+  assert.ok(connections.includes("refreshPaymentCapabilities"), "refreshPaymentCapabilities missing from connections.js");
+  assert.ok(connections.includes("deposits_enabled === false"), "disabled-deposits gate missing");
+  assert.ok(connections.includes("coming_soon"), "coming-soon gate missing");
+});

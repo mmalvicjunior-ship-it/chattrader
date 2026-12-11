@@ -32,6 +32,7 @@ from app.api import integrations as integrations_api
 from app.api import live as live_api
 from app.api import market as market_api
 from app.api import paper as paper_api
+from app.api import payments as payments_api
 from app.services.bot_trading import bot as legacy_bot
 from app.services.database import using_postgres
 from app.services.demo_simulation import demo_simulation as legacy_demo_simulation
@@ -109,6 +110,7 @@ app.add_middleware(
 app.include_router(health_api.router)
 app.include_router(auth_api.router)
 app.include_router(account_connections_api.router)
+app.include_router(payments_api.router)
 app.include_router(integrations_api.router)
 app.include_router(live_api.router)
 app.include_router(market_api.router)

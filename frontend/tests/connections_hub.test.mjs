@@ -330,6 +330,11 @@ test("generic provider status UI covers every honest connection state", () => {
     "connection-status-requires-credentials",
     "connection-status-planned",
     "connection-status-unavailable",
+    "connection-status-stale",
+    "stale: \"Stale\"",
+    "checking: \"Checking\"",
+    "statusAfterTransportFailure",
+    "timeoutMs: 15000",
     "Requires credentials",
     "Not tested",
     "Planned",
@@ -350,7 +355,12 @@ test("generic provider status UI covers every honest connection state", () => {
   }
   assert.ok(css.includes(".connection-status-requires-credentials"));
   assert.ok(css.includes(".connection-status-planned"));
+  assert.ok(css.includes(".connection-status-stale"));
   assert.ok(!connections.includes('status: "connected"'));
+  // A failed browser-to-backend status fetch is a transport failure, not proof
+  // the provider itself is unavailable.
+  assert.ok(!connections.includes('status: "unavailable"'));
+  assert.ok(!connections.includes("timeoutMs: 5000"));
 });
 
 test("planned providers expose a disabled test action without fake success", () => {

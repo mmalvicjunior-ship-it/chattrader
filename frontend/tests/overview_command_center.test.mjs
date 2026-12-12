@@ -114,6 +114,16 @@ test("Overview provider cards report capabilities without inventing accounts or 
   assert.match(dashboard, /Backend stream active; no tick received in this tab/);
   assert.match(dashboard, /api\.getProviderStatus\(id\)/);
   assert.match(dashboard, /currentParams\(\)\.provider/);
+  // Backend states stay distinct on the cards: a fresh instance's not_tested
+  // (or a transport failure while checking) must not render as Unavailable,
+  // and a stale feed must not render as Verified.
+  assert.match(dashboard, /function providerMarketConfirmed/);
+  assert.match(dashboard, /backendStatus === "stale"/);
+  assert.match(dashboard, /badgeLabel = "Not tested"/);
+  assert.match(dashboard, /badgeLabel = "Stale"/);
+  assert.match(dashboard, /badgeLabel = "Unavailable"/);
+  assert.match(dashboard, /Public candles received in this session/);
+  assert.ok(!dashboard.includes('connected ? "Verified" : "Unavailable"'));
   assert.ok(!dashboard.includes("providerPnl"));
   assert.ok(!dashboard.includes("providerBalance"));
 });

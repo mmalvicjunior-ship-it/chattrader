@@ -425,6 +425,8 @@ function joinSummaries(items) {
 const CONNECTION_LABELS = {
   connected: "Connected (verified)",
   not_tested: "Not tested",
+  stale: "Stale",
+  checking: "Checking",
   requires_credentials: "Requires credentials",
   planned: "Planned",
   unavailable: "Unavailable",
@@ -433,10 +435,25 @@ const CONNECTION_LABELS = {
 const CONNECTION_CLASSES = {
   connected: "connection-status-connected",
   not_tested: "connection-status-not-tested",
+  stale: "connection-status-stale",
+  checking: "connection-status-not-tested",
   requires_credentials: "connection-status-requires-credentials",
   planned: "connection-status-planned",
   unavailable: "connection-status-unavailable",
 };
+
+function statusAfterTransportFailure(previous, error, action = "Status could not be verified yet") {
+  const base = previous && typeof previous === "object" ? { ...previous } : {};
+  const hadSuccess = Boolean(base.last_success_at);
+  return {
+    ...base,
+    status: hadSuccess ? "stale" : base.status === "unavailable" ? "unavailable" : "checking",
+    detail: hadSuccess
+      ? `${action}: ${error.message}. Last successful update is shown below.`
+      : `${action}: ${error.message}`,
+    last_error: error.message,
+  };
+}
 
 function connectionLabel(status) {
   if (status && typeof status === "object") {
@@ -572,6 +589,7 @@ function derivProviderStatus() {
     },
     last_success_at: derivStatus.last_success_at,
     last_error: derivStatus.last_error,
+    last_error_at: derivStatus.last_error_at || null,
     last_symbol: derivStatus.last_symbol,
     last_candle_count: derivStatus.last_candle_count,
     success_count: derivStatus.success_count,
@@ -845,13 +863,9 @@ function applyDerivStatus(status) {
 
 async function refreshDerivStatus() {
   try {
-    applyDerivStatus(await getDerivIntegrationStatus({ timeoutMs: 5000 }));
+    applyDerivStatus(await getDerivIntegrationStatus({ timeoutMs: 15000 }));
   } catch (error) {
-    applyDerivStatus({
-      status: "unavailable",
-      detail: `Status could not be verified: ${error.message}`,
-      last_error: error.message,
-    });
+    applyDerivStatus(statusAfterTransportFailure(derivProviderStatus(), error));
   }
 }
 
@@ -874,11 +888,7 @@ async function runDerivTest() {
         : `Verification failed: ${status.last_error || status.detail}`;
     }
   } catch (error) {
-    applyDerivStatus({
-      status: "unavailable",
-      detail: `Test failed: ${error.message}`,
-      last_error: error.message,
-    });
+    applyDerivStatus(statusAfterTransportFailure(derivProviderStatus(), error, "Test failed"));
     if (feedback) feedback.textContent = `Test failed: ${error.message}`;
   } finally {
     derivTestBusy = false;
@@ -891,7 +901,7 @@ async function runDerivTest() {
 
 async function refreshProviderDirectory() {
   try {
-    const directory = await getProviderDirectory({ timeoutMs: 5000 });
+    const directory = await getProviderDirectory({ timeoutMs: 15000 });
     (directory.providers || []).forEach((descriptor) => {
       providerDirectory.set(descriptor.id, descriptor);
     });
@@ -909,16 +919,11 @@ async function refreshProviderStatus(platform) {
     return;
   }
   try {
-    const status = await getProviderStatus(platform.id, { timeoutMs: 5000 });
+    const status = await getProviderStatus(platform.id, { timeoutMs: 15000 });
     providerStatuses.set(platform.id, status);
     updateStatusDom(platform, status);
   } catch (error) {
-    const status = {
-      ...statusForPlatform(platform),
-      status: "unavailable",
-      detail: `Status could not be verified: ${error.message}`,
-      last_error: error.message,
-    };
+    const status = statusAfterTransportFailure(statusForPlatform(platform), error);
     providerStatuses.set(platform.id, status);
     updateStatusDom(platform, status);
   }
@@ -951,12 +956,7 @@ async function runProviderTest(platform) {
         : `Verification failed: ${status.last_error || status.detail}`;
     }
   } catch (error) {
-    const status = {
-      ...statusForPlatform(platform),
-      status: "unavailable",
-      detail: `Test failed: ${error.message}`,
-      last_error: error.message,
-    };
+    const status = statusAfterTransportFailure(statusForPlatform(platform), error, "Test failed");
     providerStatuses.set(platform.id, status);
     updateStatusDom(platform, status);
     if (feedback) feedback.textContent = `Test failed: ${error.message}`;
@@ -1639,6 +1639,7 @@ let derivStatus = {
   detail: "Status has not been checked in this browser session.",
   last_success_at: null,
   last_error: null,
+  last_error_at: null,
   last_symbol: null,
   last_candle_count: 0,
   success_count: 0,

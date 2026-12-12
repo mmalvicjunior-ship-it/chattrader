@@ -243,10 +243,11 @@ class DerivIntegrationStatus(BaseModel):
     """Live status of the read-only Deriv public market-data integration."""
 
     provider: str
-    status: Literal["not_tested", "connected", "unavailable"]
+    status: Literal["not_tested", "connected", "stale", "unavailable"]
     detail: str
     last_success_at: str | None = None
     last_error: str | None = None
+    last_error_at: str | None = None
     last_symbol: str | None = None
     last_candle_count: int = 0
     success_count: int = 0
@@ -309,7 +310,12 @@ class ProviderStatusResponse(BaseModel):
     provider_id: str
     provider: str
     status: Literal[
-        "connected", "not_tested", "requires_credentials", "planned", "unavailable"
+        "connected",
+        "not_tested",
+        "stale",
+        "requires_credentials",
+        "planned",
+        "unavailable",
     ]
     detail: str
     readiness: str
@@ -320,6 +326,7 @@ class ProviderStatusResponse(BaseModel):
     capabilities: ProviderCapabilities
     last_success_at: str | None = None
     last_error: str | None = None
+    last_error_at: str | None = None
     last_symbol: str | None = None
     last_candle_count: int = 0
     success_count: int = 0

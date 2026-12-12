@@ -29,6 +29,7 @@ def reset_provider_state():
             {
                 "last_success_at": None,
                 "last_error": None,
+                "last_error_at": None,
                 "last_symbol": None,
                 "last_candle_count": 0,
                 "success_count": 0,
@@ -170,6 +171,21 @@ def test_deriv_probe_failure_never_reports_a_connection(monkeypatch):
     assert status["last_error"] == "Provider request timed out."
     assert status["last_success_at"] is None
     assert "connected" not in status["detail"].lower()
+
+
+def test_deriv_status_is_stale_after_success_then_error():
+    deriv_client.record_success("R_50", 30)
+    deriv_client.record_error(socket.timeout("simulated outage"))
+
+    status = deriv_client.status_snapshot()
+
+    assert status["status"] == "stale"
+    assert status["last_success_at"] is not None
+    assert status["last_error"] == "Provider request timed out."
+    assert status["last_error_at"] is not None
+    assert status["last_error_at"] >= status["last_success_at"]
+    assert status["last_symbol"] == "R_50"
+    assert status["success_count"] == 1
 
 
 def test_deriv_probe_uses_a_small_daily_request(monkeypatch):

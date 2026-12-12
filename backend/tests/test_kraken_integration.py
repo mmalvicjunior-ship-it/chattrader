@@ -39,6 +39,7 @@ def reset_kraken_state():
             {
                 "last_success_at": None,
                 "last_error": None,
+                "last_error_at": None,
                 "last_symbol": None,
                 "last_candle_count": 0,
                 "success_count": 0,
@@ -63,6 +64,7 @@ def reset_kraken_state():
             {
                 "last_success_at": None,
                 "last_error": None,
+                "last_error_at": None,
                 "last_symbol": None,
                 "last_candle_count": 0,
                 "success_count": 0,
@@ -299,6 +301,74 @@ def test_kraken_status_never_claims_success_without_a_real_request(monkeypatch):
     assert failed["last_success_at"] is None
     assert failed["last_error"] == "Provider request timed out."
     assert "connected" not in failed["detail"].lower()
+
+
+def test_kraken_status_is_stale_after_success_then_error():
+    kraken_client.record_success("BTCUSD", 30)
+    kraken_client.record_error(socket.timeout("simulated outage"))
+
+    status = kraken_client.status_snapshot()
+
+    assert status["status"] == "stale"
+    assert status["last_success_at"] is not None
+    assert status["last_error"] == "Provider request timed out."
+    assert status["last_error_at"] is not None
+    assert status["last_error_at"] >= status["last_success_at"]
+    assert status["last_symbol"] == "BTCUSD"
+    assert status["success_count"] == 1
+
+
+def test_kraken_safe_error_classifies_http_statuses_before_network_errors():
+    http_error = kraken_client.urllib.error.HTTPError
+    assert kraken_client.safe_error(
+        http_error("https://example.invalid", 429, "Too Many Requests", None, None)
+    ) == "Provider rate limit reached."
+    assert kraken_client.safe_error(
+        http_error("https://example.invalid", 503, "Unavailable", None, None)
+    ) == "Provider HTTP error (503)."
+    assert kraken_client.safe_error(
+        http_error("https://example.invalid", 404, "Not Found", None, None)
+    ) == "Provider HTTP error (404)."
+
+
+def test_kraken_request_retries_transient_http_502_once(monkeypatch):
+    calls: list[tuple] = []
+    payload = {"error": [], "result": {"BTC/USD": daily_rows(3), "last": "recent"}}
+
+    def flaky_urlopen(request, timeout=None):
+        calls.append((request.full_url, timeout))
+        if len(calls) == 1:
+            raise kraken_client.urllib.error.HTTPError(
+                request.full_url, 502, "Bad Gateway", None, None
+            )
+        return FakeResponse(payload)
+
+    monkeypatch.setattr(kraken_client.urllib.request, "urlopen", flaky_urlopen)
+    monkeypatch.setattr(kraken_client.time, "sleep", lambda _seconds: None)
+
+    result = kraken_client.request_candles("BTCUSD", "1d", "1d")
+
+    assert len(calls) == 2
+    assert result.received_count == 3
+    assert kraken_client.status_snapshot()["status"] == "connected"
+
+
+def test_kraken_request_does_not_retry_http_404(monkeypatch):
+    calls: list[tuple] = []
+
+    def missing_urlopen(request, timeout=None):
+        calls.append((request.full_url, timeout))
+        raise kraken_client.urllib.error.HTTPError(
+            request.full_url, 404, "Not Found", None, None
+        )
+
+    monkeypatch.setattr(kraken_client.urllib.request, "urlopen", missing_urlopen)
+    monkeypatch.setattr(kraken_client.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(kraken_client.KrakenError, match=r"HTTP error \(404\)"):
+        kraken_client.request_candles("BTCUSD", "1d", "1d")
+
+    assert len(calls) == 1
 
 
 def test_kraken_probe_records_a_real_successful_request(monkeypatch):

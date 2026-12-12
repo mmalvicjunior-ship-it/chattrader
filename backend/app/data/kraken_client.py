@@ -95,6 +95,8 @@ MAX_CANDLES = 720
 MIN_CANDLE_COUNT = 30
 LIVE_STALE_AFTER_SECONDS = 30
 MAX_SEEN_TRADES = 2000
+MAX_REQUEST_ATTEMPTS = 2
+REQUEST_RETRY_BACKOFF_SECONDS = 0.2
 _SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]{3,10}$")
 
 SUPPORTED_MARKETS = ["Crypto"]
@@ -146,10 +148,8 @@ def safe_error(error: BaseException) -> str:
         return str(error)
     if isinstance(error, DerivError):
         return str(error)
-    if isinstance(error, (socket.timeout, TimeoutError)):
-        return "Provider request timed out."
-    if isinstance(error, (OSError, ssl.SSLError, urllib.error.URLError)):
-        return "Provider network error."
+    # HTTPError is a subclass of URLError/OSError, so it must be classified
+    # before the generic network branch or 429/5xx responses are misreported.
     if isinstance(error, urllib.error.HTTPError):
         code = getattr(error, "code", None)
         if code == 429:
@@ -157,6 +157,10 @@ def safe_error(error: BaseException) -> str:
         if isinstance(code, int):
             return f"Provider HTTP error ({code})."
         return "Provider HTTP error."
+    if isinstance(error, (socket.timeout, TimeoutError)):
+        return "Provider request timed out."
+    if isinstance(error, (OSError, ssl.SSLError, urllib.error.URLError)):
+        return "Provider network error."
     if isinstance(error, (ValueError, TypeError, json.JSONDecodeError, KeyError)):
         return "Provider response could not be parsed."
     return "Provider request failed."
@@ -181,6 +185,7 @@ _status_lock = threading.Lock()
 _status: dict[str, Any] = {
     "last_success_at": None,
     "last_error": None,
+    "last_error_at": None,
     "last_symbol": None,
     "last_candle_count": 0,
     "success_count": 0,
@@ -200,6 +205,7 @@ def record_success(symbol: str, candle_count: int) -> None:
     with _status_lock:
         _status["last_success_at"] = _timestamp()
         _status["last_error"] = None
+        _status["last_error_at"] = None
         _status["last_symbol"] = symbol
         _status["last_candle_count"] = int(candle_count)
         _status["success_count"] += 1
@@ -208,6 +214,7 @@ def record_success(symbol: str, candle_count: int) -> None:
 def record_error(error: BaseException) -> None:
     with _status_lock:
         _status["last_error"] = safe_error(error)
+        _status["last_error_at"] = _timestamp()
 
 
 def record_live_open(symbol: str) -> None:
@@ -269,7 +276,23 @@ def status_snapshot() -> dict[str, Any]:
     """Return live connection metadata without implying an unverified success."""
     with _status_lock:
         snapshot = dict(_status)
-    if snapshot["last_error"]:
+    last_error_at = snapshot.get("last_error_at")
+    error_after_success = bool(
+        snapshot.get("last_success_at")
+        and last_error_at
+        and snapshot["last_success_at"] <= last_error_at
+    )
+    if snapshot["last_error"] and (
+        error_after_success
+        or (snapshot.get("last_success_at") and not last_error_at)
+    ):
+        state = "stale"
+        detail = (
+            f"Last successful update at {snapshot['last_success_at']}; the most "
+            f"recent verification failed: {snapshot['last_error']}. "
+            "No account or API key is used; this is a public read-only feed."
+        )
+    elif snapshot["last_error"]:
         state = "unavailable"
         detail = (
             f"Last verification failed: {snapshot['last_error']}. "
@@ -293,6 +316,7 @@ def status_snapshot() -> dict[str, Any]:
         "detail": detail,
         "last_success_at": snapshot["last_success_at"],
         "last_error": snapshot["last_error"],
+        "last_error_at": snapshot.get("last_error_at"),
         "last_symbol": snapshot["last_symbol"],
         "last_candle_count": snapshot["last_candle_count"],
         "success_count": snapshot["success_count"],
@@ -416,15 +440,31 @@ def request_candles(
             "Accept": "application/json",
         },
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout or _timeout()) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except (socket.timeout, TimeoutError) as error:
-        raise KrakenError("Provider request timed out.") from error
-    except (OSError, ssl.SSLError, urllib.error.URLError, urllib.error.HTTPError) as error:
-        raise KrakenError(safe_error(error)) from error
-    except (ValueError, json.JSONDecodeError) as error:
-        raise KrakenError("Provider response could not be parsed.") from error
+    payload: Any = None
+    for attempt in range(MAX_REQUEST_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout or _timeout()) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            break
+        except (socket.timeout, TimeoutError) as error:
+            if attempt + 1 < MAX_REQUEST_ATTEMPTS:
+                time.sleep(REQUEST_RETRY_BACKOFF_SECONDS)
+                continue
+            raise KrakenError("Provider request timed out.") from error
+        except urllib.error.HTTPError as error:
+            code = getattr(error, "code", None)
+            retryable = code == 429 or (isinstance(code, int) and code >= 500)
+            if retryable and attempt + 1 < MAX_REQUEST_ATTEMPTS:
+                time.sleep(REQUEST_RETRY_BACKOFF_SECONDS)
+                continue
+            raise KrakenError(safe_error(error)) from error
+        except (OSError, ssl.SSLError, urllib.error.URLError) as error:
+            if attempt + 1 < MAX_REQUEST_ATTEMPTS:
+                time.sleep(REQUEST_RETRY_BACKOFF_SECONDS)
+                continue
+            raise KrakenError(safe_error(error)) from error
+        except (ValueError, json.JSONDecodeError) as error:
+            raise KrakenError("Provider response could not be parsed.") from error
 
     if not isinstance(payload, dict):
         raise KrakenError("Provider response could not be parsed.")

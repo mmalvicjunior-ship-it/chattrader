@@ -345,6 +345,7 @@ _status_lock = threading.Lock()
 _status: dict[str, Any] = {
     "last_success_at": None,
     "last_error": None,
+    "last_error_at": None,
     "last_symbol": None,
     "last_candle_count": 0,
     "success_count": 0,
@@ -381,6 +382,7 @@ def record_success(symbol: str, candle_count: int) -> None:
     with _status_lock:
         _status["last_success_at"] = _timestamp()
         _status["last_error"] = None
+        _status["last_error_at"] = None
         _status["last_symbol"] = symbol
         _status["last_candle_count"] = int(candle_count)
         _status["success_count"] += 1
@@ -389,6 +391,7 @@ def record_success(symbol: str, candle_count: int) -> None:
 def record_error(error: BaseException) -> None:
     with _status_lock:
         _status["last_error"] = safe_error(error)
+        _status["last_error_at"] = _timestamp()
 
 
 def record_live_open(symbol: str) -> None:
@@ -458,7 +461,23 @@ def status_snapshot() -> dict[str, Any]:
     """Return live connection metadata for the Connections page."""
     with _status_lock:
         snapshot = dict(_status)
-    if snapshot["last_error"]:
+    last_error_at = snapshot.get("last_error_at")
+    error_after_success = bool(
+        snapshot.get("last_success_at")
+        and last_error_at
+        and snapshot["last_success_at"] <= last_error_at
+    )
+    if snapshot["last_error"] and (
+        error_after_success
+        or (snapshot.get("last_success_at") and not last_error_at)
+    ):
+        state = "stale"
+        detail = (
+            f"Last successful update at {snapshot['last_success_at']}; the most "
+            f"recent verification failed: {snapshot['last_error']}. "
+            "No account or API key is used; this is a public read-only feed."
+        )
+    elif snapshot["last_error"]:
         state = "unavailable"
         detail = (
             f"Last verification failed: {snapshot['last_error']}. "
@@ -482,6 +501,7 @@ def status_snapshot() -> dict[str, Any]:
         "detail": detail,
         "last_success_at": snapshot["last_success_at"],
         "last_error": snapshot["last_error"],
+        "last_error_at": snapshot.get("last_error_at"),
         "last_symbol": snapshot["last_symbol"],
         "last_candle_count": snapshot["last_candle_count"],
         "success_count": snapshot["success_count"],

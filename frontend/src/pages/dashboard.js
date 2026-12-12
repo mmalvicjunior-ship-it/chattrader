@@ -2152,26 +2152,73 @@ function providerCardIds() {
   );
 }
 
+function providerMarketConfirmed(providerId) {
+  const market = state.market;
+  if (!market || market.source !== "live") return false;
+  if (market.provider_status === "fallback" || market.provider_status === "unavailable") return false;
+  if (!Array.isArray(market.candles) || !market.candles.length) return false;
+  return market.provider === providerIdLabel(providerId);
+}
+
 function renderOverviewProviderStatus() {
   const params = currentParams();
   for (const id of providerCardIds()) {
     const data = state.providerStatus[id];
-    const connected = data?.status === "connected";
+    const backendStatus = data?.status;
     const streaming = data?.streaming || {};
     const capabilities = data?.capabilities || {};
     const selected = params.provider === id;
-    setBadge(
-      `overview-${id}-connection`,
-      !data ? "Checking" : connected ? "Verified" : "Unavailable",
-      !data ? "pending" : connected ? "ok" : "error"
+    const marketConfirmed = providerMarketConfirmed(id);
+    const tickConfirmed = providerTickConfirmed(id);
+    const confirmed = backendStatus === "connected" || marketConfirmed || tickConfirmed;
+    const latestCandidates = [
+      streaming.last_success_at,
+      data?.last_success_at,
+      marketConfirmed ? state.market?.fetched_at : null,
+      tickConfirmed ? state.liveTick?.received_at : null,
+    ].filter(Boolean);
+    const latest = latestCandidates.reduce(
+      (acc, value) => (!acc || String(value) > String(acc) ? value : acc),
+      null
     );
 
+    let badgeLabel = "Checking";
+    let badgeKind = "pending";
+    if (!data && !confirmed) {
+      badgeLabel = "Checking";
+    } else if (backendStatus === "stale" && !tickConfirmed) {
+      badgeLabel = "Stale";
+    } else if (confirmed) {
+      badgeLabel = "Verified";
+      badgeKind = "ok";
+    } else if (backendStatus === "not_tested") {
+      badgeLabel = "Not tested";
+    } else if (backendStatus === "requires_credentials") {
+      badgeLabel = "Requires credentials";
+    } else if (backendStatus === "planned") {
+      badgeLabel = "Planned";
+    } else if (backendStatus === "unavailable") {
+      badgeLabel = "Unavailable";
+      badgeKind = "error";
+    }
+    setBadge(`overview-${id}-connection`, badgeLabel, badgeKind);
+
     let availability = "Checking…";
-    if (data) {
-      if (!connected) {
-        availability = "Not verified";
-      } else if (providerTickConfirmed(id)) {
+    if (data || confirmed) {
+      if (backendStatus === "stale" && !tickConfirmed) {
+        availability = "Stale — last successful update shown below; latest verification failed";
+      } else if (!confirmed) {
+        availability = backendStatus === "unavailable"
+          ? "Unavailable — last verification failed"
+          : backendStatus === "requires_credentials"
+            ? "Requires credentials"
+            : backendStatus === "planned"
+              ? "Planned"
+              : "Not verified in this server instance yet";
+      } else if (tickConfirmed) {
         availability = "Live ticks arriving on this chart";
+      } else if (marketConfirmed) {
+        availability = "Public candles received in this session";
       } else if (streaming.active && capabilities.live_ticks) {
         availability = "Backend stream active; no tick received in this tab";
       } else if (capabilities.historical_candles) {
@@ -2183,9 +2230,10 @@ function renderOverviewProviderStatus() {
     setText(`overview-${id}-data`, availability);
     setText(
       `overview-${id}-symbol`,
-      selected ? params.symbol : display(data?.last_symbol, "—")
+      selected
+        ? params.symbol
+        : display(data?.last_symbol || (marketConfirmed ? state.market.symbol : null), "—")
     );
-    const latest = streaming.last_success_at || data?.last_success_at;
     setText(
       `overview-${id}-updated`,
       latest ? formatUtcShort(latest) : "No update recorded"

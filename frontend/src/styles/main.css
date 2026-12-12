@@ -2151,6 +2151,12 @@ body[data-active-view="paper"] .floating-trade-button {
   color: var(--pending);
 }
 
+.connection-status-stale {
+  border-color: color-mix(in srgb, var(--pending) 45%, var(--border));
+  background: color-mix(in srgb, var(--pending) 14%, var(--surface));
+  color: var(--pending);
+}
+
 .connection-status-requires-credentials {
   border-color: color-mix(in srgb, var(--pending) 45%, var(--border));
   background: color-mix(in srgb, var(--pending) 14%, var(--surface));

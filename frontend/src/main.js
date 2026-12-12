@@ -1,6 +1,11 @@
 import { initDashboard } from "./pages/dashboard.js";
 import { initConnections } from "./pages/connections.js";
 import {
+  initOnboarding,
+  maybeShowOnboardingAfterSignIn,
+  resetOnboarding,
+} from "./pages/onboarding.js";
+import {
   checkHealth,
   getCurrentUser,
   loginAccount,
@@ -156,6 +161,9 @@ function showAuthGate(message = "") {
   document.body.classList.add("auth-signed-out");
   const gate = element("auth-gate");
   if (gate) gate.hidden = false;
+  // The previous user's onboarding overlay must never linger into the
+  // next sign-in; their saved choice reloads from the backend instead.
+  resetOnboarding();
   // Always return to sign-in mode: after an in-place sign-out or session
   // expiry there is no reload to reset the tab that happened to be active.
   setAuthMode("login");
@@ -282,6 +290,7 @@ function bindAuthUi() {
           : await loginAccount({ email, password });
       showApp(result?.user);
       await startApp();
+      await maybeShowOnboardingAfterSignIn();
     } catch (error) {
       setAuthError(error?.message || "Sign-in failed. Please try again.");
     } finally {
@@ -385,12 +394,14 @@ async function boot() {
   }
 
   bindAuthUi();
+  initOnboarding();
   setAuthMode("login");
 
   try {
     const session = await getCurrentUser();
     showApp(session?.user);
     await startApp();
+    await maybeShowOnboardingAfterSignIn();
   } catch (error) {
     if (error?.status === 401) {
       showAuthGate();
@@ -400,17 +411,58 @@ async function boot() {
   }
 }
 
+let sessionConfirmation = null;
+
+// Confirm the session against the backend before declaring it expired.
+// Returns the current user when the session is still valid, ``null`` when
+// the backend confirms expiry (401), and ``undefined`` for transient
+// failures (offline, timeout, 5xx) that prove nothing about the session.
+// A single 401 from some background poll is not proof on its own: the
+// request may have been sent before sign-in took effect, raced an account
+// switch, or hit a cold backend instance. Concurrent confirmations share
+// one in-flight check.
+function confirmCurrentSession() {
+  if (!sessionConfirmation) {
+    sessionConfirmation = (async () => {
+      try {
+        const session = await getCurrentUser();
+        return session?.user || null;
+      } catch (error) {
+        return error?.status === 401 ? null : undefined;
+      } finally {
+        sessionConfirmation = null;
+      }
+    })();
+  }
+  return sessionConfirmation;
+}
+
 window.addEventListener("chattrader:unauthorized", () => {
   // A 401 (for example an expired session noticed by background polling)
   // must never reload the document: that would discard in-flight state and,
   // while unauthenticated, loop forever because every protected poll would
-  // 401 again after each reload. Show the sign-in gate in place instead.
-  // The guard makes repeat 401s while signed out a no-op, and preview mode
-  // has no session to expire.
+  // 401 again after each reload. Show the sign-in gate in place instead —
+  // but only after the backend confirms the session is really gone, so a
+  // stale/transient 401 cannot log out a user whose session is valid
+  // (notably right after registering or signing in). The guard makes
+  // repeat 401s while signed out a no-op, and preview mode has no session
+  // to expire.
   if (window.CHATTRADER_PREVIEW) return;
-  if (!document.body.classList.contains("auth-signed-out")) {
-    showAuthGate("Your session has expired. Please sign in again.");
-  }
+  if (document.body.classList.contains("auth-signed-out")) return;
+  void (async () => {
+    const user = await confirmCurrentSession();
+    if (window.CHATTRADER_PREVIEW) return;
+    if (document.body.classList.contains("auth-signed-out")) return;
+    if (user) {
+      renderProfile(user);
+      return;
+    }
+    if (user === null) {
+      showAuthGate("Your session has expired. Please sign in again.");
+    }
+    // ``undefined``: transient failure — keep the signed-in shell; the
+    // next poll or a real expiry confirmation will sort it out.
+  })();
 });
 
 document.addEventListener("DOMContentLoaded", boot);

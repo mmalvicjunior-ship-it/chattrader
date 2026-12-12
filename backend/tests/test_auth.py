@@ -11,6 +11,7 @@ import sqlite3
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -48,6 +49,9 @@ def set_production_configuration(monkeypatch, tmp_path):
         "AUTH_COOKIE_SAMESITE",
         "AUTH_SESSION_COOKIE",
         "AUTH_CSRF_COOKIE",
+        "VERCEL",
+        "VERCEL_ENV",
+        "DATABASE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AUTH_SECRET", STRONG_SECRET)
@@ -76,6 +80,9 @@ def auth_env(tmp_path, monkeypatch):
         "AUTH_COOKIE_SAMESITE",
         "AUTH_SESSION_SECONDS",
         "AUTH_SESSION_DAYS",
+        "VERCEL",
+        "VERCEL_ENV",
+        "DATABASE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
     reset_auth_state()
@@ -377,6 +384,123 @@ def test_expired_session_is_rejected(client):
 
     assert client.get("/api/auth/me").status_code == 401
     assert client.get("/api/paper/account").status_code == 401
+
+
+def test_auth_responses_are_not_cacheable_and_cookies_carry_expires(client):
+    # Regression: authenticated responses must never be stored by a shared
+    # cache (a cached 401 or another user's payload would look exactly like
+    # a session expiring at random), and the cookies must carry both
+    # Max-Age and a matching Expires for clients that honour only one.
+    response = register(client, "cache@example.com", "correct-horse")
+    assert response.status_code == 201
+    assert response.headers.get("cache-control") == "private, no-store"
+
+    set_cookies = response.headers.get_list("set-cookie")
+    session_cookie = next(c for c in set_cookies if c.startswith(f"{session_cookie_name()}="))
+    csrf_cookie = next(c for c in set_cookies if c.startswith(f"{csrf_cookie_name()}="))
+    for cookie in (session_cookie, csrf_cookie):
+        assert "Max-Age=2592000" in cookie
+        assert "expires=" in cookie.lower()
+
+    me = client.get("/api/auth/me")
+    assert me.status_code == 200
+    assert me.headers.get("cache-control") == "private, no-store"
+
+    # A rejected session cookie is actively cleared on the 401 response so
+    # the browser stops resending a dead cookie on every request.
+    client.cookies.set(session_cookie_name(), "forged-token")
+    rejected = client.get("/api/auth/me")
+    assert rejected.status_code == 401
+    assert rejected.headers.get("cache-control") == "private, no-store"
+    clearing = [
+        cookie
+        for cookie in rejected.headers.get_list("set-cookie")
+        if cookie.startswith(f"{session_cookie_name()}=")
+    ]
+    assert clearing and "Max-Age=0" in clearing[0]
+
+
+def test_session_renews_after_half_its_lifetime(client):
+    # Sliding renewal: once less than half of the original lifetime remains,
+    # the next authenticated use extends the server-side expiry by the full
+    # original lifetime. Idle sessions still expire absolutely.
+    store = get_auth_store()
+    user = store.create_user("renew@example.com", "correct-horse")
+    session = store.create_session(int(user["id"]), ttl_seconds=120)
+
+    now = datetime.now(timezone.utc)
+    connection = sqlite3.connect(store.db_path)
+    try:
+        connection.execute(
+            "UPDATE sessions SET created_at = ?, expires_at = ?",
+            (
+                (now - timedelta(seconds=90)).isoformat(),
+                (now + timedelta(seconds=30)).isoformat(),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    renewed = store.get_session(session.token)
+    assert renewed is not None
+    assert renewed["renewed"] is True
+    assert renewed["max_age"] == 120
+    new_expiry = datetime.fromisoformat(str(renewed["expires_at"]))
+    assert new_expiry > now + timedelta(seconds=100)
+
+    # The extension happens once; the refreshed session is not renewed again.
+    again = store.get_session(session.token)
+    assert again is not None
+    assert again["renewed"] is False
+
+
+def test_renewed_session_reissues_browser_cookies(client):
+    assert register(client, "renew-cookie@example.com", "correct-horse").status_code == 201
+
+    store = get_auth_store()
+    now = datetime.now(timezone.utc)
+    connection = sqlite3.connect(store.db_path)
+    try:
+        connection.execute(
+            "UPDATE sessions SET created_at = ?, expires_at = ?",
+            (
+                (now - timedelta(days=29)).isoformat(),
+                (now + timedelta(days=1)).isoformat(),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    me = client.get("/api/auth/me")
+    assert me.status_code == 200
+    session_cookies = [
+        cookie
+        for cookie in me.headers.get_list("set-cookie")
+        if cookie.startswith(f"{session_cookie_name()}=")
+    ]
+    assert session_cookies, "renewal must re-issue the session cookie"
+    assert "Max-Age=2592000" in session_cookies[0]
+    assert "expires=" in session_cookies[0].lower()
+
+
+def test_vercel_deployment_requires_shared_database(monkeypatch):
+    # Serverless instances do not share a local SQLite file: without a
+    # shared DATABASE_URL a session created after registration vanishes on
+    # the next instance. The configuration must fail fast instead.
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        validate_auth_configuration()
+
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql://user:password@db.example.com:5432/app?sslmode=require",
+    )
+    validate_auth_configuration()
 
 
 def test_private_endpoints_require_authentication(client):

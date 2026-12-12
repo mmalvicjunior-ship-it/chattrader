@@ -300,6 +300,37 @@ export function activateProviderAccount(connectionId, options = {}) {
   );
 }
 
+// Connect Your Market Platform onboarding. The backend persists only the
+// signed-in user's platform choice (selected / connected / skipped); no
+// broker credential is ever sent by onboarding. Connecting runs one real
+// read-only provider check server-side, so it gets the longer budget.
+export const ONBOARDING_TIMEOUT_MS = 30000;
+
+export function getOnboardingStatus(options = {}) {
+  return requestJson("/api/onboarding", options);
+}
+
+export function selectOnboardingPlatform(providerId, options = {}) {
+  return requestJson("/api/onboarding/select", {
+    ...options,
+    method: "POST",
+    body: { provider_id: providerId },
+  });
+}
+
+export function connectOnboardingPlatform(providerId, options = {}) {
+  return requestJson("/api/onboarding/connect", {
+    ...options,
+    method: "POST",
+    body: { provider_id: providerId },
+    timeoutMs: options.timeoutMs ?? ONBOARDING_TIMEOUT_MS,
+  });
+}
+
+export function skipOnboarding(options = {}) {
+  return requestJson("/api/onboarding/skip", { ...options, method: "POST" });
+}
+
 // Payment readiness is informational only: EcoCash is "coming soon" with
 // deposits/withdrawals disabled and no credential is ever sent or collected.
 export function getPaymentCapabilities(options = {}) {

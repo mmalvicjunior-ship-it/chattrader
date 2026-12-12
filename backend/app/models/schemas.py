@@ -395,6 +395,69 @@ class ProviderAccountConnectResponse(BaseModel):
     symbols: list[str] = Field(default_factory=list)
 
 
+# ---------------------------------------------------------------------------
+# Connect Your Market Platform onboarding (per-user, read-only market data)
+# ---------------------------------------------------------------------------
+
+OnboardingOverallStatus = Literal["pending", "skipped", "completed"]
+OnboardingPlatformState = Literal[
+    "connected",
+    "not_connected",
+    "requires_configuration",
+    "not_supported_yet",
+]
+OnboardingMarketDataState = Literal["available", "unavailable"]
+
+
+class OnboardingPlatformStatus(BaseModel):
+    """Honest onboarding view of one platform. Never assumes success."""
+
+    provider_id: str
+    name: str
+    connection_type: str
+    onboarding_state: OnboardingPlatformState
+    market_data_state: OnboardingMarketDataState
+    provider_status: str
+    detail: str
+    capabilities: ProviderCapabilities
+    historical_only: bool = False
+    account_connection_supported: bool = False
+    last_success_at: str | None = None
+    last_error: str | None = None
+
+
+class OnboardingStatusResponse(BaseModel):
+    """The signed-in user's saved onboarding choice plus platform states."""
+
+    status: OnboardingOverallStatus = "pending"
+    selected_provider_id: str | None = None
+    connected_provider_id: str | None = None
+    connected_at: str | None = None
+    skipped_at: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+    platforms: list[OnboardingPlatformStatus] = Field(default_factory=list)
+    note: str = (
+        "Read-only market-data onboarding only. No broker password is ever "
+        "requested or stored, no real-money order can be placed, and paper "
+        "trading stays simulated. A platform is shown as connected only "
+        "after its real read-only check succeeded for this account."
+    )
+
+
+class OnboardingProviderRequest(BaseModel):
+    provider_id: str = Field(min_length=1, max_length=32)
+
+
+class OnboardingConnectResponse(BaseModel):
+    """Result of one onboarding verification attempt (never fakes success)."""
+
+    connected: bool
+    detail: str = ""
+    platform: OnboardingPlatformStatus
+    onboarding: OnboardingStatusResponse
+
+
 class MarketCatalogItem(BaseModel):
     """One registered, curated instrument from one implemented provider."""
 

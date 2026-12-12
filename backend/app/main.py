@@ -6,7 +6,7 @@ Run from the backend directory:
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
@@ -20,6 +20,7 @@ from app.services.auth_storage import (
 # their process-wide SQLite-backed compatibility services.
 validate_auth_configuration()
 
+from app.auth import clear_session_cookies, session_cookie_name
 from app.api import account_connections as account_connections_api
 from app.api import analysis as analysis_api
 from app.api import auth as auth_api
@@ -31,12 +32,14 @@ from app.api import health as health_api
 from app.api import integrations as integrations_api
 from app.api import live as live_api
 from app.api import market as market_api
+from app.api import onboarding as onboarding_api
 from app.api import paper as paper_api
 from app.api import payments as payments_api
 from app.services.bot_trading import bot as legacy_bot
 from app.services.database import using_postgres
 from app.services.demo_simulation import demo_simulation as legacy_demo_simulation
 from app.services.provider_connections import get_provider_connection_store
+from app.services.user_onboarding import get_user_onboarding_store
 from app.services.user_services import (
     initialize_user_data_root,
     shutdown_user_services,
@@ -51,6 +54,8 @@ async def lifespan(_app: FastAPI):
     get_auth_store().initialize()
     # Additive masked-connection registry; existing auth data is preserved.
     get_provider_connection_store().initialize()
+    # Additive onboarding choices; existing auth data is preserved.
+    get_user_onboarding_store().initialize()
     try:
         yield
     finally:
@@ -107,8 +112,46 @@ app.add_middleware(
     expose_headers=["Retry-After", "Idempotency-Key"],
 )
 
+
+@app.middleware("http")
+async def _auth_response_no_store(request: Request, call_next):
+    """Keep authenticated responses out of shared caches.
+
+    Auth and onboarding payloads are per-user; a cacheable ``401`` from
+    ``/api/auth/me`` (or a cached success for another user) must never be
+    replayed to a different request. The no-store header plus ``Vary:
+    Cookie`` prevents that. A genuine ``401`` on an auth endpoint also
+    clears the dead session cookies here, because cookie mutations made on
+    the dependency-injected response are discarded when the auth
+    dependency raises ``HTTPException`` — without this the browser would
+    keep resending an already-expired cookie forever.
+    """
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith("/api/auth/") or path.startswith("/api/onboarding"):
+        response.headers["Cache-Control"] = "private, no-store"
+        vary_parts = [
+            part.strip()
+            for part in response.headers.get("vary", "").split(",")
+            if part.strip()
+        ]
+        known = {part.lower() for part in vary_parts}
+        for needed in ("Origin", "Cookie"):
+            if needed.lower() not in known:
+                vary_parts.append(needed)
+        response.headers["Vary"] = ", ".join(vary_parts)
+        if (
+            path.startswith("/api/auth/")
+            and response.status_code == 401
+            and request.cookies.get(session_cookie_name())
+        ):
+            clear_session_cookies(response)
+    return response
+
+
 app.include_router(health_api.router)
 app.include_router(auth_api.router)
+app.include_router(onboarding_api.router)
 app.include_router(account_connections_api.router)
 app.include_router(payments_api.router)
 app.include_router(integrations_api.router)

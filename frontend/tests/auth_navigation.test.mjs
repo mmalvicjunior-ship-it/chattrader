@@ -87,6 +87,20 @@ test("401 handling and sign-out never reload the document", () => {
   assert.match(main, /element\("sign-out"\)\?\.addEventListener\("click"[\s\S]*?showAuthGate\(\)/);
 });
 
+test("a single 401 is confirmed against the backend before showing expiry", () => {
+  // Regression: any background poll's 401 used to show the expired gate
+  // immediately, so a stale request racing sign-in (or a transient cold
+  // instance) logged a user with a valid session straight back out. The
+  // handler must re-check /api/auth/me and only expire on a confirmed 401;
+  // a still-valid session refreshes the profile instead.
+  assert.match(main, /function confirmCurrentSession\(\)[\s\S]*?getCurrentUser\(\)/);
+  assert.match(
+    main,
+    /chattrader:unauthorized[\s\S]*?confirmCurrentSession\(\)[\s\S]*?showAuthGate\("Your session has expired/
+  );
+  assert.match(main, /if \(user\) \{[\s\S]*?renderProfile\(user\)/);
+});
+
 test("preview mode is explicit-only, with same-origin deployments probed at boot", () => {
   // Regression: preview used to be enabled whenever no API base was
   // configured, which misclassified real same-origin deployments (for

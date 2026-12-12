@@ -11,6 +11,7 @@ from __future__ import annotations
 import hmac
 import os
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, Request, Response, status
 
@@ -71,8 +72,12 @@ def set_session_cookies(
     max_age: int,
 ) -> None:
     """Issue the HttpOnly session cookie and the readable CSRF cookie."""
+    max_age = max(0, int(max_age))
     common = {
-        "max_age": max(0, int(max_age)),
+        "max_age": max_age,
+        # Expires mirrors Max-Age for clients/proxies that only honour the
+        # absolute form; both describe the same server-side session expiry.
+        "expires": datetime.now(timezone.utc) + timedelta(seconds=max_age),
         "path": "/",
         "secure": session_cookie_secure(),
         "samesite": session_cookie_samesite(),
@@ -159,6 +164,20 @@ def get_current_user(request: Request, response: Response) -> AuthUser:
         raise _unauthorized("Your session has expired. Please sign in again.")
     if source == "cookie" and request.method.upper() not in SAFE_METHODS:
         _validate_csrf(request, session)
+    if source == "cookie" and session.get("renewed"):
+        # The store extended the server-side expiry (sliding renewal).
+        # Re-issue the browser cookies with the extended lifetime, reusing
+        # the caller's existing CSRF cookie value when it still matches the
+        # stored CSRF hash, so the browser copy cannot expire earlier than
+        # the session it references. Bearer clients need no cookie rewrite.
+        csrf_token = request.cookies.get(csrf_cookie_name()) or ""
+        if csrf_token and get_auth_store().verify_csrf(session, csrf_token):
+            set_session_cookies(
+                response,
+                token=token,
+                csrf_token=csrf_token,
+                max_age=int(session.get("max_age") or 0),
+            )
     return AuthUser(id=int(session["user_id"]), email=str(session["email"]))
 
 

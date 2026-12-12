@@ -227,6 +227,13 @@ def get_auth_secret() -> bytes:
     return _DEV_SECRET.encode("utf-8")
 
 
+def _is_vercel_runtime() -> bool:
+    """True when running inside a Vercel serverless function instance."""
+    if (os.getenv("VERCEL") or "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    return bool((os.getenv("VERCEL_ENV") or "").strip())
+
+
 def validate_auth_configuration() -> None:
     """Fail fast on unsafe production configuration.
 
@@ -234,6 +241,20 @@ def validate_auth_configuration() -> None:
     separate storage outside the application checkout. This runs before API
     modules are imported because those modules construct SQLite-backed services.
     """
+    if _is_vercel_runtime() and not using_postgres():
+        # Serverless instances do not share a local filesystem: each instance
+        # would get its own ephemeral SQLite file, so an account or session
+        # created by one instance is missing on the next and the user is
+        # logged out immediately after registering. Refuse to run instead of
+        # silently losing accounts; a shared PostgreSQL DATABASE_URL is the
+        # supported storage for this runtime.
+        raise RuntimeError(
+            "Refusing to start on Vercel without a shared DATABASE_URL: "
+            "serverless instances do not share a local SQLite file, so "
+            "accounts and sessions created on one instance would be lost "
+            "on another. Configure a PostgreSQL DATABASE_URL for Vercel "
+            "deployments."
+        )
     if not is_production():
         return
     if not _secret_is_strong(_configured_secret()):
@@ -946,22 +967,52 @@ class AuthStore:
                         (token_hash,),
                     )
                     return None
-                last_seen = _parse_iso(str(row["last_seen_at"]))
-                if (
-                    last_seen is None
-                    or (now - last_seen).total_seconds() >= 60
-                ):
+                # Sliding renewal: an actively used session whose remaining
+                # life has fallen below half of its original lifetime is
+                # extended by that full lifetime, so engaged users are not
+                # logged out mid-work. The absolute expiry still applies to
+                # idle sessions; renewal never makes a session permanent.
+                created = _parse_iso(str(row["created_at"]))
+                total_lifetime = (
+                    (expires - created).total_seconds() if created else 0.0
+                )
+                remaining = (expires - now).total_seconds()
+                renewed = False
+                effective_expires = expires
+                if total_lifetime > 0 and remaining <= total_lifetime / 2:
+                    effective_expires = now + timedelta(seconds=total_lifetime)
                     connection.execute(
-                        "UPDATE sessions SET last_seen_at = ? "
+                        "UPDATE sessions SET expires_at = ?, last_seen_at = ? "
                         "WHERE token_hash = ?",
-                        (_iso(now), token_hash),
+                        (_iso(effective_expires), _iso(now), token_hash),
                     )
+                    renewed = True
+                else:
+                    last_seen = _parse_iso(str(row["last_seen_at"]))
+                    if (
+                        last_seen is None
+                        or (now - last_seen).total_seconds() >= 60
+                    ):
+                        connection.execute(
+                            "UPDATE sessions SET last_seen_at = ? "
+                            "WHERE token_hash = ?",
+                            (_iso(now), token_hash),
+                        )
         return {
             "user_id": int(row["user_id"]),
             "email": str(row["email"]),
             "csrf_hash": str(row["csrf_hash"]),
             "created_at": str(row["created_at"]),
-            "expires_at": str(row["expires_at"]),
+            "expires_at": _iso(effective_expires)
+            if renewed
+            else str(row["expires_at"]),
+            # Internal renewal hints for the cookie layer: when ``renewed``
+            # is set the caller re-issues the browser cookies so the cookie
+            # lifetime matches the extended server-side expiry.
+            "renewed": renewed,
+            "max_age": int(total_lifetime)
+            if renewed
+            else max(0, int(remaining)),
         }
 
     def delete_session(self, token: str) -> None:

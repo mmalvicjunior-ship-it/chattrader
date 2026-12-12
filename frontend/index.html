@@ -56,6 +56,28 @@
       </div>
     </section>
 
+    <section id="onboarding-gate" class="onboarding-gate" aria-labelledby="onboarding-title" hidden>
+      <div class="onboarding-card" role="dialog" aria-modal="true">
+        <p class="eyebrow">Welcome to Chattrader</p>
+        <h1 id="onboarding-title" tabindex="-1">Connect Your Market Platform</h1>
+        <p class="muted">
+          Before you open the Trading Workspace, choose a read-only market-data platform and verify it.
+          No broker password is ever requested, nothing here can place a real-money order, and paper
+          trading stays simulated with virtual funds only.
+        </p>
+        <p id="onboarding-feedback" class="muted fine-print" role="status"></p>
+        <div id="onboarding-platforms" class="onboarding-platforms"></div>
+        <div id="onboarding-detail" class="onboarding-detail"></div>
+        <div id="onboarding-success" class="onboarding-success" hidden></div>
+        <div id="onboarding-actions" class="onboarding-actions"></div>
+        <p class="muted fine-print">
+          Prefer to look around first? Choose <strong>Skip for now</strong> and connect later from
+          <strong>Manage Connections</strong> on the Overview dashboard or the Connections page.
+          Your choice is saved to your account and kept across sign-outs.
+        </p>
+      </div>
+    </section>
+
     <div id="preview-banner" class="preview-banner" hidden>
       <span class="preview-banner-badge">DEMO PREVIEW</span>
       <span class="preview-banner-copy">
@@ -356,7 +378,10 @@
                     <h3 id="overview-provider-heading">Market-data providers</h3>
                     <p class="muted fine-print">Public price feeds are shown separately. No brokerage account is implied.</p>
                   </div>
-                  <span class="mini-badge">Read-only feeds</span>
+                  <div class="panel-heading-actions">
+                    <span class="mini-badge">Read-only feeds</span>
+                    <button type="button" class="button button-ghost" data-view-target="connections">Manage Connections</button>
+                  </div>
                 </div>
                 <div id="overview-provider-summary" class="provider-summary">
                   <article class="provider-card" data-provider="deriv">
@@ -1107,6 +1132,13 @@
                   </p>
                 </div>
                 <span class="mini-badge">Read-only recognition</span>
+              </div>
+              <div class="onboarding-manage-row">
+                <p class="muted fine-print">
+                  Reopen the Connect Your Market Platform setup to verify a different read-only
+                  market-data platform, or re-test the one you already connected.
+                </p>
+                <button id="onboarding-reopen-button" type="button" class="button button-ghost">Manage Connections</button>
               </div>
               <div id="account-connections-summary">
                 <p class="muted">Loading your connected accounts…</p>

@@ -3824,6 +3824,173 @@ body.auth-signed-out .app-shell {
   margin: 0 0 18px;
 }
 
+/* ---------------------------------------------------------------
+   Connect Your Market Platform onboarding gate
+   --------------------------------------------------------------- */
+.onboarding-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  overflow-y: auto;
+  padding: 32px 18px;
+  background:
+    radial-gradient(circle at 18% 12%, var(--accent-soft), transparent 38%),
+    color-mix(in srgb, var(--bg) 90%, transparent);
+}
+
+.onboarding-card {
+  width: min(1040px, 100%);
+  margin: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 30px;
+}
+
+.onboarding-card h1 {
+  margin-bottom: 10px;
+}
+
+.onboarding-card #onboarding-feedback {
+  min-height: 1.4em;
+  margin-bottom: 12px;
+}
+
+.onboarding-platforms {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin: 14px 0 20px;
+}
+
+.onboarding-platform-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-alt);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.onboarding-platform-card:hover {
+  border-color: var(--border-strong);
+}
+
+.onboarding-platform-card.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.onboarding-platform-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.onboarding-platform-summary {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.onboarding-platform-card .fine-print {
+  margin: 0;
+}
+
+.onboarding-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.onboarding-detail {
+  border-top: 1px solid var(--border);
+  padding-top: 18px;
+}
+
+.onboarding-steps {
+  margin: 12px 0;
+}
+
+.onboarding-connect-button {
+  margin-top: 10px;
+}
+
+.onboarding-success {
+  margin-top: 18px;
+  padding: 16px;
+  border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ok) 8%, var(--surface));
+}
+
+.onboarding-capabilities {
+  margin: 8px 0;
+}
+
+.onboarding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+
+.onboarding-manage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-alt);
+}
+
+.onboarding-manage-row p {
+  margin: 0;
+}
+
+.onboarding-platforms-empty {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+@media (max-width: 700px) {
+  .onboarding-gate {
+    padding: 16px 10px;
+  }
+
+  .onboarding-card {
+    padding: 20px;
+  }
+
+  .onboarding-platforms {
+    grid-template-columns: 1fr;
+  }
+
+  .onboarding-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .onboarding-manage-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
 /* Landing-page demo entry (sign-in card) */
 .try-demo {
   margin-bottom: 18px;

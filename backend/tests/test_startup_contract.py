@@ -24,6 +24,8 @@ REQUIRED_API_ROUTES = {
     "/api/market/compare",
     "/api/chat",
     "/api/bot/start",
+    "/api/bot/pause",
+    "/api/bot/resume",
     "/api/bot/stop",
     "/api/bot/history",
     "/api/paper/account",

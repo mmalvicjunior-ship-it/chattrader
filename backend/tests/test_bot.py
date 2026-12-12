@@ -308,6 +308,8 @@ def test_status_starts_stopped_and_routes_are_registered(service):
     assert {
         "/api/bot/status",
         "/api/bot/start",
+        "/api/bot/pause",
+        "/api/bot/resume",
         "/api/bot/stop",
         "/api/bot/session",
         "/api/bot/history",
@@ -332,6 +334,76 @@ def test_start_and_stop_lifecycle(service, monkeypatch):
     assert stopped.json()["status"] == "Stopped"
     assert stopped.json()["session"]["stop_reason"] == "Manual stop"
     assert any(item["type"] == "stop" for item in stopped.json()["activity"])
+
+
+def test_manual_pause_blocks_evaluation_and_resume_continues_same_session(service, monkeypatch):
+    holder = start_and_trade(service, monkeypatch)
+    session_id = service.status().session.id
+    before_candle = service.status().session.last_candle_time
+    assert before_candle
+
+    paused = client.post("/api/bot/pause")
+    assert paused.status_code == 200
+    assert paused.json()["status"] == "Paused"
+    assert paused.json()["session"]["manual_paused"] is True
+    assert paused.json()["session"]["id"] == session_id
+    assert any(item["type"] == "pause" for item in paused.json()["activity"])
+
+    # Idempotent: pausing again changes nothing.
+    again = client.post("/api/bot/pause")
+    assert again.status_code == 200
+    assert again.json()["session"]["id"] == session_id
+
+    # A fresh completed candle arriving while manually paused must not be
+    # evaluated (and therefore cannot create a simulated trade).
+    holder["frame"] = next_candle(holder["frame"], 0.01)
+    time.sleep(0.3)
+    held = service.status()
+    assert held.status == "Paused"
+    assert held.session.manual_paused is True
+    assert held.session.last_candle_time == before_candle
+    assert held.session.entries == 1
+    assert len([t for t in held.account.trades if t.side == "buy"]) == 1
+
+    resumed = client.post("/api/bot/resume")
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "Running"
+    assert resumed.json()["session"]["manual_paused"] is False
+    assert resumed.json()["session"]["id"] == session_id
+    assert any(item["type"] == "resume" for item in resumed.json()["activity"])
+
+    # The same session now processes the new candle exactly once; the
+    # already-entered position is not duplicated.
+    assert wait_until(
+        lambda: service.status().session.last_candle_time != before_candle
+    )
+    time.sleep(0.15)
+    after = service.status()
+    assert after.session.id == session_id
+    assert after.session.entries == 1
+    assert len([t for t in after.account.trades if t.side == "buy"]) == 1
+
+    # Resume while running (not manually paused) is a harmless no-op.
+    noop = client.post("/api/bot/resume")
+    assert noop.status_code == 200
+    assert noop.json()["session"]["id"] == session_id
+
+
+def test_pause_and_resume_require_an_active_session(service):
+    assert client.post("/api/bot/pause").status_code == 409
+    assert client.post("/api/bot/resume").status_code == 409
+    assert client.get("/api/bot/status").json()["status"] == "Stopped"
+
+
+def test_stop_from_manual_pause_clears_the_pause_flag(service, monkeypatch):
+    start_and_trade(service, monkeypatch)
+    assert client.post("/api/bot/pause").status_code == 200
+
+    stopped = client.post("/api/bot/stop")
+    assert stopped.status_code == 200
+    assert stopped.json()["status"] == "Stopped"
+    assert stopped.json()["session"]["manual_paused"] is False
+    assert stopped.json()["session"]["stop_reason"] == "Manual stop"
 
 
 def test_bot_stays_starting_until_fresh_market_evaluation_succeeds(service, monkeypatch):

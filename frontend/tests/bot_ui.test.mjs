@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const dashboard = await readFile(new URL("../src/pages/dashboard.js", import.meta.url), "utf8");
+const api = await readFile(new URL("../src/services/api.js", import.meta.url), "utf8");
 const ui = await readFile(new URL("../src/components/ui.js", import.meta.url), "utf8");
 const index = await readFile(new URL("../index.html", import.meta.url), "utf8");
 
@@ -63,6 +64,44 @@ test("self-correction activity is rendered and its reason is displayed", () => {
   assert.ok(ui.includes('"correction"'));
   assert.ok(dashboard.includes("correction_pause_candles_remaining"));
   assert.ok(dashboard.includes("session.last_correction_reason"));
+});
+
+test("bot pause and resume controls call the pause/resume endpoints", () => {
+  for (const id of ["bot-pause", "overview-bot-pause", "bot-start", "bot-stop"]) {
+    assert.ok(index.includes(`id="${id}"`), `${id} is missing from index.html`);
+  }
+  const handler = functionBody(dashboard, "async function handleBotPauseResume", "async function handleBotStop");
+  assert.ok(handler.includes("api.pauseBot()"));
+  assert.ok(handler.includes("api.resumeBot()"));
+  assert.ok(api.includes('requestJson("/api/bot/pause"'));
+  assert.ok(api.includes('requestJson("/api/bot/resume"'));
+  assert.ok(handler.includes("botManualPaused()"));
+  assert.ok(dashboard.includes('"Pause Bot"'));
+  assert.ok(dashboard.includes('"Resume Bot"'));
+  assert.ok(dashboard.includes("manual_paused"));
+
+  const controls = functionBody(dashboard, "function setBotControlsDisabled", "function renderBotStatus");
+  assert.ok(controls.includes('"bot-pause"'));
+  assert.ok(controls.includes('"overview-bot-pause"'));
+  assert.ok(controls.includes("botPausable"));
+
+  const setup = functionBody(dashboard, "function setupBot", "function setDemoControls");
+  assert.ok(setup.includes("handleBotPauseResume"));
+});
+
+test("workspace displays the selected market-data provider from onboarding", () => {
+  assert.ok(index.includes('id="workspace-selected-provider"'));
+  for (const token of [
+    "onboardingProviderCandidate",
+    "chartCapableProviderId",
+    "loadOnboardingProviderPreference",
+    "renderWorkspaceSelectedProvider",
+    "api.getOnboardingStatus()",
+    "connected_provider_id",
+    "selected_provider_id",
+  ]) {
+    assert.ok(dashboard.includes(token), `${token} is missing from dashboard.js`);
+  }
 });
 
 test("bot status displays its last successful evaluation and strategy signal", () => {

@@ -331,6 +331,10 @@ export function skipOnboarding(options = {}) {
   return requestJson("/api/onboarding/skip", { ...options, method: "POST" });
 }
 
+export function disconnectOnboarding(options = {}) {
+  return requestJson("/api/onboarding/disconnect", { ...options, method: "POST" });
+}
+
 // Payment readiness is informational only: EcoCash is "coming soon" with
 // deposits/withdrawals disabled and no credential is ever sent or collected.
 export function getPaymentCapabilities(options = {}) {
@@ -384,6 +388,14 @@ export function getBotHistory(options = {}) {
 
 export function startBot(payload, options = {}) {
   return requestJson("/api/bot/start", { method: "POST", body: payload, ...options });
+}
+
+export function pauseBot(options = {}) {
+  return requestJson("/api/bot/pause", { method: "POST", ...options });
+}
+
+export function resumeBot(options = {}) {
+  return requestJson("/api/bot/resume", { method: "POST", ...options });
 }
 
 export function stopBot(options = {}) {

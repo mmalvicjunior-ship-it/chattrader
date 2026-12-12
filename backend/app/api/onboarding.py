@@ -17,6 +17,9 @@ other credential:
   and Yahoo Finance is verified as a historical-data source only.
 * ``POST /api/onboarding/skip`` records "skip for now" (a completed setup is
   never downgraded).
+* ``POST /api/onboarding/disconnect`` clears the verified connection back
+  to ``pending`` while preserving the platform selection, so the user can
+  reconnect the same platform or choose another.
 
 Choices persist in the additive ``user_onboarding`` table, so they survive
 normal sign-outs and sign-ins. Trading stays paper/simulated regardless of
@@ -219,6 +222,16 @@ def skip_onboarding(
     """Record "skip for now"; the user can connect later from Connections."""
     store = get_user_onboarding_store()
     row = store.record_skip(user.id)
+    return _status_response(user.id, row=row)
+
+
+@router.post("/api/onboarding/disconnect", response_model=OnboardingStatusResponse)
+def disconnect_onboarding_platform(
+    user: AuthUser = Depends(get_current_user),
+) -> OnboardingStatusResponse:
+    """Disconnect the verified platform; selection stays saved as ``pending``."""
+    store = get_user_onboarding_store()
+    row = store.record_disconnect(user.id)
     return _status_response(user.id, row=row)
 
 

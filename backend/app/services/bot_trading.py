@@ -265,6 +265,10 @@ class _Session:
     # genuinely fresh, validated frame arrives the same session resumes Running
     # without requiring a manual stop/start.
     data_paused: bool = False
+    # A deliberate user pause: evaluation stays blocked (including the
+    # data-pause auto-resume) until the user resumes or stops. Persisted
+    # additively; older payloads without it default to False.
+    manual_paused: bool = False
     high_trade_id: int | None = None
     last_entry_clock: float | None = None
     last_entry_time: str | None = None
@@ -1087,7 +1091,36 @@ class AutomatedPaperTradingService:
                 self._session.stopped_at = self._session.stopped_at or self._utc_now()
                 self._session.stop_reason = self._session.stop_reason or "Manual stop"
                 self._archive_locked()
-            self._persist_locked()
+            persisted = self._persist_locked()
+            attempts = 0
+            while (
+                not persisted
+                and attempts < 4
+                and self._lease_owned
+                and not self._lease_lost
+            ):
+                attempts += 1
+                # A CAS conflict adopts the latest durable record (see
+                # _handle_persist_conflict_locked): the API may have
+                # re-persisted "Stopping" after this worker loaded it, so
+                # the finalize write lost. Re-apply the finalization only
+                # while that same stop intent still stands for this session;
+                # a terminal or superseded record is never overwritten.
+                if self._session is None or self._session.id != current_id:
+                    break
+                if self._status != "Stopping":
+                    break
+                self._status = "Stopped"
+                self._session.status = "Stopped"
+                self._session.stopped_at = (
+                    self._session.stopped_at or self._utc_now()
+                )
+                self._session.stop_reason = (
+                    self._session.stop_reason or "Manual stop"
+                )
+                if not any(item.id == current_id for item in self._sessions):
+                    self._archive_locked()
+                persisted = self._persist_locked()
             if self._worker is not None:
                 self._worker.event.set()
             return False
@@ -1095,6 +1128,18 @@ class AutomatedPaperTradingService:
             self._adopt_payload_locked(payload, preserve_session_identity=True)
             if self._worker is not None:
                 self._worker.event.set()
+            return False
+        if (
+            isinstance(durable_session, dict)
+            and bool(durable_session.get("manual_paused", False))
+            != bool(self._session.manual_paused if self._session else False)
+        ):
+            # A manual pause/resume persisted by the API process: adopt it
+            # (preserving the worker's session object) and block this cycle
+            # so no order can slip through on stale in-memory state. The
+            # loop stays alive while manually paused and re-evaluates only
+            # after a durable resume.
+            self._adopt_payload_locked(payload, preserve_session_identity=True)
             return False
         if (
             candle_time is not None
@@ -1568,6 +1613,7 @@ class AutomatedPaperTradingService:
                 if session is not None:
                     self._sync_metrics_locked()
                     session.status = self._status
+                    session.manual_paused = False
                     session.stopped_at = self._utc_now()
                     session.stop_reason = "Manual stop"
                     session.error = None
@@ -1603,6 +1649,7 @@ class AutomatedPaperTradingService:
                     self._error = None
                     if self._session is not None:
                         self._session.status = self._status
+                        self._session.manual_paused = False
                         self._session.stopped_at = self._utc_now()
                         self._session.stop_reason = "Manual stop"
                         self._session.error = None
@@ -1650,6 +1697,167 @@ class AutomatedPaperTradingService:
                         self._log_locked("error", message)
                 self._persist_locked()
             return self.status()
+
+    def pause(self) -> BotStatusResponse:
+        """Manually pause the active session without stopping it.
+
+        The session (and its processed-candle dedupe) is preserved: the
+        worker loop stays alive but evaluation — including the data-pause
+        auto-resume — is blocked until resume() or stop(). Pausing an
+        already manually paused session is idempotent.
+        """
+        with self._lifecycle_lock:
+            with self._lock:
+                self._shutdown_preserve_desired = False
+                self._refresh_from_storage_locked()
+                session = self._session
+                if session is None or self._status not in ACTIVE_STATUSES:
+                    raise BotStateError(
+                        "The bot is not running, so it cannot be paused. "
+                        "Start the bot first; pausing only works for an active session."
+                    )
+                if session.manual_paused:
+                    return self._response_locked(self._sync_metrics_locked())
+                session.manual_paused = True
+                self._status = "Paused"
+                session.status = "Paused"
+                session.stopped_at = None
+                session.stop_reason = "Paused manually by user"
+                self._log_locked(
+                    "pause",
+                    "Bot paused manually by user. No further simulated orders will "
+                    "be submitted until you resume or stop the bot.",
+                    symbol=session.symbol,
+                    interval=session.interval,
+                    source=session.last_price_source,
+                    provider_status=session.provider_status,
+                    provider_error=session.provider_error,
+                    reasons=[BOT_DISCLAIMER],
+                )
+                persisted = self._persist_locked()
+                attempts = 0
+                while not persisted and attempts < 4 and self._coordination:
+                    attempts += 1
+                    # A CAS conflict adopts the durable record; re-apply the
+                    # pause intent on that record (same session) and retry.
+                    if (
+                        self._session is not session
+                        and self._session is not None
+                        and self._session.id == session.id
+                    ):
+                        session = self._session
+                    if session is None or self._status not in ACTIVE_STATUSES:
+                        break
+                    session.manual_paused = True
+                    self._status = "Paused"
+                    session.status = "Paused"
+                    session.stopped_at = None
+                    session.stop_reason = "Paused manually by user"
+                    persisted = self._persist_locked()
+                if (
+                    persisted
+                    and self._worker is not None
+                    and self._worker.session is session
+                    and self._status in ACTIVE_STATUSES
+                ):
+                    # Undo a stop-event set by a persist-conflict adoption;
+                    # a genuine stop intent would have left ACTIVE_STATUSES.
+                    self._worker.event.clear()
+                return self._response_locked(self._sync_metrics_locked())
+
+    def resume(self) -> BotStatusResponse:
+        """Resume a manually paused session (same session, no duplicates).
+
+        Clearing the flag re-enables evaluation; the processed-candle
+        dedupe in the durable session prevents re-trading a candle that
+        was already evaluated before the pause. If the worker thread has
+        exited, a new worker is created for this same session.
+        """
+        with self._lifecycle_lock:
+            with self._lock:
+                self._shutdown_preserve_desired = False
+                self._refresh_from_storage_locked()
+                session = self._session
+                if session is None or self._status not in ACTIVE_STATUSES:
+                    raise BotStateError(
+                        "The bot is not running, so there is nothing to resume. "
+                        "Start the bot first."
+                    )
+                if not session.manual_paused:
+                    # Idempotent (double click / retry). A data-only pause
+                    # still auto-resumes when fresh data returns.
+                    return self._response_locked(self._sync_metrics_locked())
+
+                def apply_resume(target: _Session) -> None:
+                    target.manual_paused = False
+                    if target.data_paused:
+                        self._status = "Paused"
+                        target.status = "Paused"
+                        target.stopped_at = None
+                        target.stop_reason = (
+                            "Waiting for fresh, confirmed market data."
+                        )
+                    else:
+                        self._status = "Running"
+                        target.status = "Running"
+                        target.stopped_at = None
+                        target.stop_reason = None
+
+                apply_resume(session)
+                self._log_locked(
+                    "resume",
+                    "Bot resumed manually by user. Evaluation continues for the "
+                    "same session; already-processed candles are not traded again.",
+                    symbol=session.symbol,
+                    interval=session.interval,
+                    source=session.last_price_source,
+                    provider_status=session.provider_status,
+                    provider_error=session.provider_error,
+                    reasons=[BOT_DISCLAIMER],
+                )
+                persisted = self._persist_locked()
+                attempts = 0
+                while not persisted and attempts < 4 and self._coordination:
+                    attempts += 1
+                    if (
+                        self._session is not None
+                        and self._session.id == session.id
+                    ):
+                        session = self._session
+                    if session is None or self._status not in ACTIVE_STATUSES:
+                        break
+                    if not session.manual_paused:
+                        persisted = self._persist_locked()
+                        break
+                    apply_resume(session)
+                    persisted = self._persist_locked()
+                if (
+                    persisted
+                    and self._worker is not None
+                    and self._worker.session is session
+                    and self._status in ACTIVE_STATUSES
+                ):
+                    self._worker.event.clear()
+                # Recreate the worker for this same session if its thread
+                # exited while paused (e.g. after a restart reconcile).
+                if self._manage_worker_thread and self._status in ACTIVE_STATUSES:
+                    worker_alive = bool(
+                        self._worker is not None
+                        and self._worker.thread is not None
+                        and self._worker.thread.is_alive()
+                        and not self._worker.event.is_set()
+                    )
+                    if not worker_alive:
+                        if self._worker_id and not self._lease_owned:
+                            if not self._acquire_lease_locked():
+                                raise BotStateError(
+                                    "Another bot worker currently owns this account's "
+                                    "session. Wait for its lease to expire before resuming."
+                                )
+                        self._restore_entry_cooldown_after_restart(session)
+                        self._create_worker_locked(session)
+                        self._persist_locked()
+                return self._response_locked(self._sync_metrics_locked())
 
     def shutdown(self) -> BotStatusResponse:
         """Stop the thread for process teardown, preserving durable intent.
@@ -1711,6 +1919,45 @@ class AutomatedPaperTradingService:
     # ------------------------------------------------------------------
     # Background loop and evaluation
     # ------------------------------------------------------------------
+    def _sync_manual_pause_locked(self, session: _Session) -> None:
+        """Sync a durable manual pause/resume into the owning worker.
+
+        The API process persists pause/resume intent; the dedicated worker
+        owns the thread. Each loop iteration the worker re-reads the durable
+        record and applies only the pause flag (and the matching status), so
+        a resume is honoured without adopting unrelated worker progress.
+        """
+        if not self._worker_id or self._session is not session:
+            return
+        record = self._load_record_locked()
+        if record is None or record.get("payload") is None:
+            return
+        payload = record["payload"]
+        durable_session = payload.get("session") or {}
+        if not isinstance(durable_session, dict) or durable_session.get("id") != session.id:
+            return
+        durable_manual = bool(durable_session.get("manual_paused", False))
+        if durable_manual == bool(session.manual_paused):
+            return
+        self._persisted_version = int(record.get("state_version") or 0)
+        session.manual_paused = durable_manual
+        if durable_manual:
+            self._status = "Paused"
+            session.status = "Paused"
+            session.stopped_at = None
+            session.stop_reason = (
+                str(durable_session.get("stop_reason") or "Paused manually by user")
+            )
+        elif session.data_paused:
+            self._status = "Paused"
+            session.status = "Paused"
+        else:
+            durable_status = payload.get("status")
+            self._status = durable_status if durable_status in {"Starting", "Running"} else "Running"  # type: ignore[assignment]
+            session.status = self._status
+            session.stopped_at = None
+            session.stop_reason = None
+
     def _run_loop(self, worker: _Worker) -> None:
         with self._lock:
             if self._session is not worker.session or worker.event.is_set():
@@ -1727,9 +1974,19 @@ class AutomatedPaperTradingService:
                     with self._lock:
                         if not self._renew_lease_locked():
                             break
+                        self._sync_manual_pause_locked(worker.session)
                 self.evaluate_once(worker)
                 with self._lock:
-                    if self._session is not worker.session or not self._evaluation_allowed_locked(
+                    if self._session is not worker.session:
+                        break
+                    # A manual pause keeps the loop alive (evaluation is
+                    # blocked inside evaluate_once) so a durable/API resume
+                    # is picked up on the next poll without a new session.
+                    if worker.session.manual_paused:
+                        manually_paused = True
+                    else:
+                        manually_paused = False
+                    if not manually_paused and not self._evaluation_allowed_locked(
                         worker.session
                     ):
                         break
@@ -1743,6 +2000,14 @@ class AutomatedPaperTradingService:
                         "The bot stopped instead of retrying indefinitely.",
                         session=worker.session,
                     )
+        # If the loop is exiting while a durable "Stopping" intent still
+        # stands for this session (e.g. a CAS conflict adopted it and set
+        # the stop event), finalize it now so the session is never left
+        # stuck in "Stopping" until the next supervisor scan. The check
+        # re-reads durable state and only finalizes that same intent.
+        with self._lock:
+            if self._status == "Stopping" and self._session is worker.session:
+                self._check_durable_authority_locked()
         # A stop request already finalized the session; never resurrect it here.
 
     def evaluate_once(self, worker: _Worker | None = None) -> None:
@@ -1881,7 +2146,7 @@ class AutomatedPaperTradingService:
                 return
 
             resumed_from_data_pause = False
-            if self._status == "Paused" and session.data_paused:
+            if self._status == "Paused" and session.data_paused and not session.manual_paused:
                 resumed_from_data_pause = True
                 session.data_paused = False
                 session.status = "Running"
@@ -2376,6 +2641,8 @@ class AutomatedPaperTradingService:
         """Pause trading while keeping the worker available for fresh-data recovery."""
         if self._session is not session or self._status not in ACTIVE_STATUSES:
             return
+        if session.manual_paused:
+            return
         was_paused = session.data_paused
         previous_reason = session.stop_reason
         session.data_paused = True
@@ -2465,6 +2732,8 @@ class AutomatedPaperTradingService:
         """
         active = session or self._session
         if active is None:
+            return False
+        if active.manual_paused:
             return False
         if self._status in {"Starting", "Running"}:
             return True
@@ -3095,6 +3364,7 @@ class AutomatedPaperTradingService:
             provider_error=session.provider_error,
             last_source_change=session.last_source_change,
             latest_candle_complete=session.latest_candle_complete,
+            manual_paused=bool(session.manual_paused),
             correction_level=session.correction_level,
             consecutive_losing_exits=session.consecutive_losing_exits,
             correction_pause_candles_remaining=session.correction_pause_candles_remaining,
@@ -3260,6 +3530,7 @@ class AutomatedPaperTradingService:
             provider_error=session.provider_error if session else None,
             last_source_change=session.last_source_change if session else None,
             latest_candle_complete=session.latest_candle_complete if session else None,
+            manual_paused=bool(session.manual_paused) if session else False,
             recent_signals=list(session.recent_signals[-10:]) if session else [],
             last_mark_price=session.last_mark_price if session else None,
             last_mark_source=session.last_mark_source if session else "none",

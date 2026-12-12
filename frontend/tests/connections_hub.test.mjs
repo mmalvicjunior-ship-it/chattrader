@@ -482,6 +482,14 @@ test("EcoCash payments panel is coming-soon, unavailable and credential-free", (
     "Paper-trading balances and profits are simulated values",
     "will never ask for your EcoCash PIN, password or one-time code (OTP)",
     "separately authorised, verified provider",
+    "What a future EcoCash integration would still need",
+    "Authorised payment-provider agreement",
+    "Merchant onboarding and settlement account",
+    "Reconciliation, refunds and audit trail",
+    "Regulatory and payment-licensing review",
+    "Safe customer confirmation flow",
+    "Not available yet",
+    "This checklist is information only",
   ]) {
     assert.ok(index.includes(token), `${token} is missing from the EcoCash panel`);
   }
@@ -493,7 +501,7 @@ test("EcoCash payments panel is coming-soon, unavailable and credential-free", (
   const panel = index.slice(panelStart, panelEnd);
   assert.ok(!/<input|<form|<button/i.test(panel), "EcoCash panel must not collect payment input");
   assert.ok(!/localStorage|sessionStorage/.test(panel + connections + api), "payment flow must not touch browser storage");
-  for (const selector of [".payments-panel", ".payments-capabilities", ".payment-capability", ".payments-coming-soon-badge"]) {
+  for (const selector of [".payments-panel", ".payments-capabilities", ".payment-capability", ".payments-coming-soon-badge", ".ecocash-requirements-heading", ".ecocash-requirements-list"]) {
     assert.ok(css.includes(selector), `${selector} is missing from main.css`);
   }
   assert.ok(api.includes('"/api/payments/capabilities"'), "payment capability client missing from api.js");

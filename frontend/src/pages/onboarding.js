@@ -12,6 +12,7 @@
 
 import {
   connectOnboardingPlatform,
+  disconnectOnboarding,
   getOnboardingStatus,
   selectOnboardingPlatform,
   skipOnboarding,
@@ -77,6 +78,7 @@ let onboardingStatus = null;
 let selectedProviderId = null;
 let successPlatform = null;
 let busyProviderId = null;
+let disconnectBusy = false;
 let reopenMode = false;
 let initialized = false;
 let finishedHandler = null;
@@ -108,6 +110,41 @@ export function onboardingStateLabel(value) {
 export function marketDataStateLabel(value) {
   const state = typeof value === "string" ? value : value?.market_data_state;
   return MARKET_DATA_STATE_LABELS[state] || "Market data unavailable";
+}
+
+function statusProviderName(status, providerId) {
+  const fromStatus = (status?.platforms || []).find((item) => item.provider_id === providerId);
+  return platformMeta(providerId)?.name || fromStatus?.name || providerId || "Market platform";
+}
+
+// One plain-language line describing where setup stands, shown near every
+// Manage Connections entry point so completion status is never a mystery.
+export function onboardingCompletionSummaryText(status) {
+  if (!status) {
+    return "Market-platform setup: not checked yet. Use Manage Connections to choose a read-only market-data platform.";
+  }
+  const connectedId = status.connected_provider_id;
+  const selectedId = status.selected_provider_id;
+  if (status.status === "completed" && connectedId) {
+    return `Market-platform setup complete: ${statusProviderName(status, connectedId)} connected and verified (read-only market data). Trading stays simulated (paper).`;
+  }
+  if (status.status === "skipped") {
+    return selectedId
+      ? `Market-platform setup skipped for now. Your saved choice is ${statusProviderName(status, selectedId)} — connect & verify it anytime from Manage Connections.`
+      : "Market-platform setup skipped for now. Connect a read-only market-data platform anytime from Manage Connections.";
+  }
+  if (selectedId) {
+    return `Market-platform setup in progress: ${statusProviderName(status, selectedId)} selected but not yet verified. Use Manage Connections to connect & verify.`;
+  }
+  return "Market-platform setup not finished yet: no platform verified. Use Manage Connections to choose a read-only market-data platform.";
+}
+
+export function updateOnboardingCompletionSummaries(status) {
+  if (typeof document === "undefined") return;
+  const text = onboardingCompletionSummaryText(status === undefined ? onboardingStatus : status);
+  document.querySelectorAll(".onboarding-completion-summary").forEach((node) => {
+    node.textContent = text;
+  });
 }
 
 export function verifiedCapabilityLabels(platform) {
@@ -169,8 +206,10 @@ export function resetOnboarding() {
   selectedProviderId = null;
   successPlatform = null;
   busyProviderId = null;
+  disconnectBusy = false;
   reopenMode = false;
   setFeedback("");
+  updateOnboardingCompletionSummaries();
 }
 
 function showGate() {
@@ -336,9 +375,19 @@ function renderSuccess() {
     make(
       "p",
       "fine-print",
-      "You can switch platform or disconnect recognition anytime from Manage Connections. Trading stays paper-only."
+      "You can disconnect right here, or switch platform or disconnect recognition anytime from Manage Connections. Your platform choice stays saved so you can reconnect anytime. Trading stays paper-only."
     )
   );
+  const disconnectButton = make(
+    "button",
+    "button button-ghost onboarding-disconnect-button",
+    disconnectBusy ? "Disconnecting…" : "Disconnect"
+  );
+  disconnectButton.type = "button";
+  disconnectButton.id = "onboarding-disconnect-button";
+  disconnectButton.disabled = disconnectBusy || Boolean(busyProviderId);
+  disconnectButton.addEventListener("click", () => { void disconnectOnboardingNow(); });
+  container.append(disconnectButton);
 }
 
 function renderActions() {
@@ -394,6 +443,7 @@ function renderAll() {
   renderDetail();
   renderSuccess();
   renderActions();
+  updateOnboardingCompletionSummaries();
 }
 
 export async function choosePlatform(providerId) {
@@ -449,16 +499,42 @@ export async function connectSelectedPlatform() {
 }
 
 export async function skipNow() {
-  if (busyProviderId) return;
+  if (busyProviderId || disconnectBusy) return;
   setFeedback("Saving your choice…");
   try {
     onboardingStatus = await skipOnboarding();
+    updateOnboardingCompletionSummaries();
     hideOnboarding();
     finishedHandler?.("skipped");
   } catch (error) {
     if (error?.status !== 401) {
       setFeedback(error?.message || "Could not save the skip choice. Please try again.");
     }
+  }
+}
+
+export async function disconnectOnboardingNow() {
+  if (busyProviderId || disconnectBusy) return;
+  disconnectBusy = true;
+  setFeedback("Disconnecting your verified platform…");
+  renderAll();
+  try {
+    const payload = await disconnectOnboarding();
+    onboardingStatus = payload;
+    successPlatform = null;
+    selectedProviderId =
+      payload.selected_provider_id || payload.connected_provider_id || selectedProviderId || "deriv";
+    updateOnboardingCompletionSummaries();
+    setFeedback(
+      "Disconnected. Your platform choice is saved as not connected — reconnect & verify anytime, or pick a different platform."
+    );
+  } catch (error) {
+    if (error?.status !== 401) {
+      setFeedback(error?.message || "Could not disconnect right now. Please try again.");
+    }
+  } finally {
+    disconnectBusy = false;
+    renderAll();
   }
 }
 
@@ -498,6 +574,7 @@ export async function maybeShowOnboardingAfterSignIn() {
   try {
     const status = await getOnboardingStatus();
     onboardingStatus = status;
+    updateOnboardingCompletionSummaries(status);
     selectedProviderId = status.selected_provider_id || selectedProviderId || "deriv";
     if (status.status === "pending") {
       successPlatform = null;

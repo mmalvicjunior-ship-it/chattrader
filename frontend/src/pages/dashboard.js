@@ -25,6 +25,7 @@ import {
   setText,
   updateChatMessage,
 } from "../components/ui.js";
+import { updateOnboardingCompletionSummaries } from "./onboarding.js";
 
 const ACCOUNT_TICK_REFRESH_MS = 5000;
 const PROVIDER_STATUS_REFRESH_MS = 30000;
@@ -62,6 +63,8 @@ const state = {
   providerStatus: {},
   providerStatusError: null,
   providerStatusFetchedAt: null,
+  onboardingStatus: null,
+  onboardingProviderId: null,
   marketCatalog: { markets: [], asset_classes: [], provider_count: 0 },
   marketCatalogError: null,
   overviewIntelligenceResult: null,
@@ -451,6 +454,99 @@ function applyRegistryDefaults() {
   INTERVAL_SELECT_IDS.forEach((id) => setElementValue(id, defaults.interval));
   updateMarketLoadControls(defaults.descriptor);
   return defaults.descriptor;
+}
+
+// The provider the user chose during onboarding, when there is one. A
+// genuinely verified connection wins over a bare selection; neither ever
+// implies a broker account or real-money trading.
+export function onboardingProviderCandidate(status) {
+  return status?.connected_provider_id || status?.selected_provider_id || null;
+}
+
+// A saved onboarding choice may drive the workspace charts only when the
+// registry descriptor is implemented and actually registers symbols for
+// charting. Anything else stays a saved choice only — never a fake chart.
+export function chartCapableProviderId(descriptors, providerId) {
+  const list = Array.isArray(descriptors) ? descriptors : [];
+  const descriptor = list.find(
+    (item) => item.id === providerId || item.name === providerId
+  ) || null;
+  if (!descriptor?.implemented || !hasRegisteredSymbols(descriptor)) return null;
+  return descriptor.id;
+}
+
+function renderWorkspaceSelectedProvider() {
+  const element = document.getElementById("workspace-selected-provider");
+  if (!element) return;
+  const select = document.getElementById("workspace-provider-select");
+  const currentId = select ? select.value : null;
+  const descriptor = currentId ? providerDescriptor(currentId) : null;
+  const name = descriptor ? descriptor.name : currentId || "workspace default";
+  const status = state.onboardingStatus;
+  const candidate = onboardingProviderCandidate(status);
+  let suffix = "";
+  if (status?.status === "completed" && status.connected_provider_id === currentId) {
+    suffix = " — connected in your setup (verified read-only market data)";
+  } else if (candidate && candidate === currentId) {
+    suffix = " — your saved setup choice";
+  } else if (candidate && candidate !== currentId) {
+    const saved = providerDescriptor(candidate);
+    suffix = ` — your saved setup choice is ${saved ? saved.name : candidate}; pick it above to switch back`;
+  }
+  const notes = [];
+  if (currentId === "yahoo-finance") notes.push("historical data only, delayed snapshots");
+  if (currentId === "metatrader-4" || currentId === "metatrader-5") {
+    notes.push("uses your local terminal/bridge when it is running");
+  }
+  element.textContent = `Selected market-data provider: ${name}${suffix}${notes.length ? ` (${notes.join("; ")})` : ""}. Trading stays simulated (paper).`;
+}
+
+function applyOnboardingProviderToWorkspace(status) {
+  const candidate = onboardingProviderCandidate(status);
+  if (!candidate) {
+    renderWorkspaceSelectedProvider();
+    return false;
+  }
+  const providerId = chartCapableProviderId(providerDescriptors(), candidate);
+  if (!providerId) {
+    state.onboardingProviderId = candidate;
+    renderWorkspaceSelectedProvider();
+    return false;
+  }
+  const selection = providerSelectionFromRegistry(
+    providerDescriptors(),
+    providerId,
+    document.getElementById("symbol-input")?.value || "",
+    document.getElementById("interval-select")?.value || ""
+  );
+  PROVIDER_SELECT_IDS.forEach((id) => setElementValue(id, selection.providerId));
+  if (selection.symbol) {
+    SYMBOL_INPUT_IDS.forEach((id) => setElementValue(id, selection.symbol));
+  }
+  if (selection.interval) {
+    INTERVAL_SELECT_IDS.forEach((id) => setElementValue(id, selection.interval));
+  }
+  updateMarketLoadControls(selection.descriptor);
+  state.onboardingProviderId = providerId;
+  syncOverviewControls();
+  syncWorkspaceContext();
+  renderWorkspaceSelectedProvider();
+  return true;
+}
+
+// Best-effort: the saved onboarding choice is a closed-loop per-user
+// preference. Any failure (signed out, older backend, offline) keeps the
+// registry defaults and the workspace still opens.
+async function loadOnboardingProviderPreference() {
+  try {
+    const status = await api.getOnboardingStatus();
+    if (!status || typeof status !== "object") return;
+    state.onboardingStatus = status;
+    updateOnboardingCompletionSummaries(status);
+    applyOnboardingProviderToWorkspace(status);
+  } catch {
+    renderWorkspaceSelectedProvider();
+  }
 }
 
 function renderUnsupportedSymbol(reason, alternatives = [], descriptor = null) {
@@ -2259,6 +2355,11 @@ async function loadProviderDirectory() {
     applyRegistryDefaults();
     syncOverviewControls();
     syncWorkspaceContext();
+    // Apply the signed-in user's saved onboarding provider before the
+    // first chart load, so the workspace opens on their chosen feed.
+    await loadOnboardingProviderPreference();
+    syncOverviewControls();
+    syncWorkspaceContext();
     updateWatchlistFromRegistry();
     renderOverviewProviderStatus();
     renderOverviewIntelligence();
@@ -3103,6 +3204,10 @@ function botSettingsPayload() {
   };
 }
 
+function botManualPaused() {
+  return Boolean(state.botStatus?.session?.manual_paused ?? state.botStatus?.manual_paused);
+}
+
 function updateBotButtonLabels(status) {
   const starting = state.botAction === "starting" || status === "Starting";
   const stopping = state.botAction === "stopping" || status === "Stopping";
@@ -3112,11 +3217,24 @@ function updateBotButtonLabels(status) {
       ? "Starting…"
       : "Start Bot";
   const stopLabel = stopping ? "Stopping…" : "Stop Bot";
+  const pauseLabel = state.botAction === "pausing"
+    ? "Pausing…"
+    : state.botAction === "resuming"
+      ? "Resuming…"
+      : botManualPaused()
+        ? "Resume Bot"
+        : "Pause Bot";
   [
     document.getElementById("bot-start"),
     document.getElementById("overview-bot-start"),
   ].forEach((button) => {
     if (button) button.textContent = startLabel;
+  });
+  [
+    document.getElementById("bot-pause"),
+    document.getElementById("overview-bot-pause"),
+  ].forEach((button) => {
+    if (button) button.textContent = pauseLabel;
   });
   [
     document.getElementById("bot-stop"),
@@ -3136,12 +3254,17 @@ function setBotControlsDisabled(status) {
     "Stopping",
     "Error",
   ].includes(status);
+  const botPausable = ["Starting", "Running", "Paused"].includes(status);
   document.getElementById("bot-start").disabled = state.botBusy || botActive;
   document.getElementById("bot-stop").disabled = state.botBusy || !botStoppable;
+  const botPause = document.getElementById("bot-pause");
+  if (botPause) botPause.disabled = state.botBusy || !botPausable;
   const overviewStart = document.getElementById("overview-bot-start");
   const overviewStop = document.getElementById("overview-bot-stop");
+  const overviewPause = document.getElementById("overview-bot-pause");
   if (overviewStart) overviewStart.disabled = state.botBusy || botActive;
   if (overviewStop) overviewStop.disabled = state.botBusy || !botStoppable;
+  if (overviewPause) overviewPause.disabled = state.botBusy || !botPausable;
   updateBotButtonLabels(status);
   document.getElementById("bot-max-loss").disabled = state.botBusy || botActive || status === "Risk Limit Reached";
   document.getElementById("bot-stop-policy").disabled = state.botBusy || botActive || status === "Risk Limit Reached";
@@ -3523,7 +3646,11 @@ async function handleBotStart() {
   if (state.botBusy) return;
   const currentStatus = state.botStatus?.status || "Stopped";
   if (["Starting", "Running", "Paused", "Risk Limit Reached", "Stopping"].includes(currentStatus)) {
-    setBotFeedback(`The bot is already ${currentStatus.toLowerCase()}. Stop it before starting a new session.`);
+    setBotFeedback(
+      botManualPaused()
+        ? "The bot is already paused. Resume it to continue this session, or stop it before starting a new session."
+        : `The bot is already ${currentStatus.toLowerCase()}. Stop it before starting a new session.`
+    );
     await refreshBotStatus();
     return;
   }
@@ -3541,6 +3668,46 @@ async function handleBotStart() {
     renderOverview();
     setBotFeedback(
       "Bot started. It analyses one selected-chart candle at a time; all orders are simulated."
+    );
+  } catch (error) {
+    setBotFeedback(error.message);
+    await refreshBotStatus();
+  } finally {
+    state.botBusy = false;
+    state.botAction = null;
+    setBotControlsDisabled(state.botStatus?.status || "Stopped");
+  }
+}
+
+async function handleBotPauseResume() {
+  if (state.botBusy) return;
+  const currentStatus = state.botStatus?.status || "Stopped";
+  if (!["Starting", "Running", "Paused"].includes(currentStatus)) {
+    setBotFeedback("The bot is not running, so it cannot be paused or resumed. Start the bot first.");
+    await refreshBotStatus();
+    return;
+  }
+  const manuallyPaused = botManualPaused();
+  state.botBusy = true;
+  state.botAction = manuallyPaused ? "resuming" : "pausing";
+  setBotControlsDisabled(currentStatus);
+  setBotFeedback(manuallyPaused ? "Resuming the bot…" : "Pausing the bot…");
+  try {
+    const status = manuallyPaused ? await api.resumeBot() : await api.pauseBot();
+    renderBotStatus(status);
+    scheduleBotPolling(status.status);
+    pushRecentActivity(
+      manuallyPaused
+        ? "Educational paper-trading bot resumed."
+        : "Educational paper-trading bot paused."
+    );
+    renderOverview();
+    setBotFeedback(
+      manuallyPaused
+        ? "Bot resumed. It evaluates the next completed candle; candles already processed are not traded again. All orders remain simulated."
+        : status.session?.manual_paused
+          ? "Bot paused. No further simulated orders will be submitted until you resume or stop it."
+          : "Bot paused."
     );
   } catch (error) {
     setBotFeedback(error.message);
@@ -3603,8 +3770,10 @@ async function handleBotSettings() {
 
 function setupBot() {
   document.getElementById("bot-start").addEventListener("click", handleBotStart);
+  document.getElementById("bot-pause")?.addEventListener("click", handleBotPauseResume);
   document.getElementById("bot-stop").addEventListener("click", handleBotStop);
   document.getElementById("overview-bot-start").addEventListener("click", handleBotStart);
+  document.getElementById("overview-bot-pause")?.addEventListener("click", handleBotPauseResume);
   document.getElementById("overview-bot-stop").addEventListener("click", handleBotStop);
   document.getElementById("bot-max-loss").addEventListener("change", handleBotSettings);
   document.getElementById("bot-stop-policy").addEventListener("change", handleBotSettings);
@@ -4029,6 +4198,7 @@ function writeSelection(providerId, symbol, interval) {
   syncOverviewControls();
   syncWorkspaceContext();
   updateWatchlistFromRegistry();
+  renderWorkspaceSelectedProvider();
 }
 
 function applyProviderChange(providerId) {

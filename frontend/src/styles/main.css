@@ -2349,6 +2349,20 @@ body[data-active-view="paper"] .floating-trade-button {
   padding-left: 0.7rem;
 }
 
+.ecocash-requirements-heading {
+  margin: 0.4rem 0 0;
+}
+
+.ecocash-requirements-list {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0;
+}
+
+.onboarding-completion-summary {
+  font-weight: 600;
+}
+
 @media (max-width: 720px) {
   .payments-capabilities {
     grid-template-columns: 1fr;
@@ -3936,6 +3950,10 @@ body.auth-signed-out .app-shell {
 
 .onboarding-capabilities {
   margin: 8px 0;
+}
+
+.onboarding-disconnect-button {
+  margin-top: 10px;
 }
 
 .onboarding-actions {

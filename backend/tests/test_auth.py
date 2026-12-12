@@ -506,7 +506,7 @@ def test_vercel_deployment_requires_shared_database(monkeypatch):
 def test_private_endpoints_require_authentication(client):
     for path in ("/api/paper/account", "/api/bot/status", "/api/demo/status"):
         assert client.get(path).status_code == 401
-    for path in ("/api/paper/trade", "/api/paper/reset", "/api/bot/start", "/api/bot/stop", "/api/demo/start"):
+    for path in ("/api/paper/trade", "/api/paper/reset", "/api/bot/start", "/api/bot/pause", "/api/bot/resume", "/api/bot/stop", "/api/demo/start"):
         assert client.post(path, json={}).status_code == 401
 
     assert client.get("/api/health").status_code == 200

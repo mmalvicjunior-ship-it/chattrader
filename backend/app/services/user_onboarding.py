@@ -181,6 +181,33 @@ class UserOnboardingStore:
         assert result is not None
         return result
 
+    def record_disconnect(self, user_id: int) -> dict[str, Any]:
+        """Clear a verified connection, returning onboarding to ``pending``.
+
+        The platform selection is preserved so the user can reconnect the
+        same platform (or pick another) without re-choosing. Disconnecting
+        when nothing is connected is a harmless no-op that still returns
+        the current (pending) row.
+        """
+        now = _utc_now_iso()
+        with self._write_lock:
+            with self._connection() as connection:
+                connection.execute(
+                    "INSERT INTO user_onboarding "
+                    "(user_id, status, selected_provider_id, connected_provider_id, "
+                    "connected_at, skipped_at, created_at, updated_at) "
+                    "VALUES (?, 'pending', NULL, NULL, NULL, NULL, ?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET "
+                    "status = 'pending', "
+                    "connected_provider_id = NULL, "
+                    "connected_at = NULL, "
+                    "updated_at = excluded.updated_at",
+                    (int(user_id), now, now),
+                )
+        result = self.get_for_user(user_id)
+        assert result is not None
+        return result
+
     def record_connected(self, user_id: int, provider_id: str) -> dict[str, Any]:
         """Mark onboarding completed after a genuinely verified connection."""
         now = _utc_now_iso()

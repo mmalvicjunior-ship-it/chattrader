@@ -76,6 +76,34 @@ def start_bot(
         raise _storage_error() from error
 
 
+@router.post("/api/bot/pause", response_model=BotStatusResponse)
+def pause_bot(
+    user: AuthUser = Depends(get_current_user),
+) -> BotStatusResponse:
+    """Manually pause the active session; evaluation stops until resume/stop."""
+    active_bot = _bot_for(user)
+    try:
+        return active_bot.pause()
+    except BotStateError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except (sqlite3.Error, OSError, RuntimeError) as error:
+        raise _storage_error() from error
+
+
+@router.post("/api/bot/resume", response_model=BotStatusResponse)
+def resume_bot(
+    user: AuthUser = Depends(get_current_user),
+) -> BotStatusResponse:
+    """Resume a manually paused session (same session; no duplicate trades)."""
+    active_bot = _bot_for(user)
+    try:
+        return active_bot.resume()
+    except BotStateError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except (sqlite3.Error, OSError, RuntimeError) as error:
+        raise _storage_error() from error
+
+
 @router.post("/api/bot/stop", response_model=BotStatusResponse)
 def stop_bot(
     user: AuthUser = Depends(get_current_user),

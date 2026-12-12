@@ -730,7 +730,7 @@ BotStatus = Literal[
 BotStopPolicy = Literal["close_positions", "keep_positions"]
 BotActivityType = Literal[
     "start", "stop", "analysis", "entry", "exit", "rejection", "risk", "settings",
-    "error", "source", "correction"
+    "error", "source", "correction", "pause", "resume"
 ]
 BotDataSource = Literal["live", "demo", "none"]
 BotProviderStatus = Literal["ok", "fallback", "unavailable", "none"]
@@ -848,6 +848,7 @@ class BotSessionRecord(BaseModel):
     provider_error: str | None = None
     last_source_change: str | None = None
     latest_candle_complete: bool | None = None
+    manual_paused: bool = False
     # Bounded self-correction state: 0 = baseline strategy thresholds; higher
     # levels only ever tighten the entry threshold and pause new entries.
     correction_level: int = 0
@@ -883,6 +884,7 @@ class BotStatusResponse(BaseModel):
     provider_error: str | None = None
     last_source_change: str | None = None
     latest_candle_complete: bool | None = None
+    manual_paused: bool = False
     recent_signals: list[BotSignalRecord] = Field(default_factory=list)
     last_mark_price: float | None = None
     last_mark_source: str = "none"

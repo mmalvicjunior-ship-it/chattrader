@@ -9,6 +9,7 @@ import {
   ONBOARDING_STATE_LABELS,
   initOnboarding,
   marketDataStateLabel,
+  onboardingCompletionSummaryText,
   onboardingStateLabel,
   verifiedCapabilityLabels,
 } from "../src/pages/onboarding.js";
@@ -143,6 +144,7 @@ test("onboarding API helpers use the backend onboarding endpoints", () => {
   assert.ok(api.includes('requestJson("/api/onboarding/select"'));
   assert.ok(api.includes('requestJson("/api/onboarding/connect"'));
   assert.ok(api.includes('requestJson("/api/onboarding/skip"'));
+  assert.ok(api.includes('requestJson("/api/onboarding/disconnect"'));
   assert.ok(api.includes("body: { provider_id: providerId }"));
   assert.ok(api.includes("timeoutMs: options.timeoutMs ?? ONBOARDING_TIMEOUT_MS"));
 });
@@ -190,6 +192,49 @@ test("success, failure, skip, and reconnect flows are present in the UI logic", 
   }
   assert.match(onboarding, /platform\.onboarding_state === "connected"/);
   assert.match(onboarding, /platform\.onboarding_state === "not_supported_yet"/);
+});
+
+test("onboarding completion summaries describe every setup state honestly", () => {
+  assert.match(onboardingCompletionSummaryText(null), /not checked yet/);
+  assert.match(
+    onboardingCompletionSummaryText({ status: "pending", selected_provider_id: null }),
+    /not finished yet/
+  );
+  assert.match(
+    onboardingCompletionSummaryText({ status: "pending", selected_provider_id: "kraken" }),
+    /Kraken selected but not yet verified/
+  );
+  assert.match(
+    onboardingCompletionSummaryText({ status: "skipped", selected_provider_id: "deriv" }),
+    /skipped for now/
+  );
+  assert.match(
+    onboardingCompletionSummaryText({
+      status: "completed",
+      connected_provider_id: "deriv",
+      selected_provider_id: "deriv",
+    }),
+    /setup complete: Deriv connected and verified/
+  );
+  assert.match(
+    onboardingCompletionSummaryText({
+      status: "completed",
+      connected_provider_id: "deriv",
+      selected_provider_id: "deriv",
+    }),
+    /simulated \(paper\)/
+  );
+
+  // A summary sits next to each Manage Connections entry point, and the
+  // success screen offers a real disconnect control.
+  assert.ok((html.match(/class="onboarding-completion-summary/g) || []).length >= 2);
+  assert.ok(html.includes('id="onboarding-status-summary"'));
+  assert.ok(onboarding.includes("onboarding-disconnect-button"));
+  assert.ok(onboarding.includes("disconnectOnboardingNow"));
+  assert.ok(onboarding.includes("disconnectOnboarding()"));
+  assert.ok(onboarding.includes("updateOnboardingCompletionSummaries"));
+  assert.ok(css.includes(".onboarding-disconnect-button"));
+  assert.ok(css.includes(".onboarding-completion-summary"));
 });
 
 test("onboarding styles cover the overlay, cards, detail, success, and actions", () => {

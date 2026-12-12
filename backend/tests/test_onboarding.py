@@ -185,6 +185,10 @@ def _skip(client: TestClient):
     return client.post("/api/onboarding/skip", headers=_csrf(client))
 
 
+def _disconnect(client: TestClient):
+    return client.post("/api/onboarding/disconnect", headers=_csrf(client))
+
+
 def _sign_out_and_back_in(tmp_path, email: str) -> dict:
     """Fresh client, sign in again — proves the choice survives sign-out."""
     client = TestClient(app)
@@ -482,6 +486,49 @@ def test_connect_rejects_unknown_and_planned_providers(two_users, fake_providers
 
     assert fake_providers["calls"] == []
     assert _get(alice)["connected_provider_id"] is None
+
+
+def test_disconnect_clears_completion_preserves_selection(two_users, fake_providers):
+    alice, bob, _alice_id, _bob_id, tmp_path = two_users
+    _connected(fake_providers["control"], "deriv")
+    assert _connect(alice, "deriv").json()["connected"] is True
+    assert _get(alice)["status"] == "completed"
+
+    disconnected = _disconnect(alice)
+    assert disconnected.status_code == 200
+    body = disconnected.json()
+    assert body["status"] == "pending"
+    assert body["connected_provider_id"] is None
+    assert body["connected_at"] is None
+    # The choice itself is preserved so reconnecting needs no re-selection.
+    assert body["selected_provider_id"] == "deriv"
+    assert _platform(body, "deriv")["onboarding_state"] == "not_connected"
+
+    # Disconnect persists across sign-out/sign-in and is per-user: Bob's
+    # completed Kraken setup is unaffected by Alice's disconnect.
+    _connected(fake_providers["control"], "kraken")
+    assert _connect(bob, "kraken").json()["connected"] is True
+    again = _sign_out_and_back_in(tmp_path, "alice@example.com")
+    assert again["status"] == "pending"
+    assert again["connected_provider_id"] is None
+    assert again["selected_provider_id"] == "deriv"
+    assert _get(bob)["status"] == "completed"
+    assert _get(bob)["connected_provider_id"] == "kraken"
+
+    # Disconnecting again is a harmless no-op, and the preserved selection
+    # can reconnect straight away.
+    assert _disconnect(alice).json()["status"] == "pending"
+    reconnected = _connect(alice, "deriv").json()
+    assert reconnected["connected"] is True
+    assert reconnected["onboarding"]["status"] == "completed"
+
+
+def test_disconnect_requires_authentication_and_csrf(two_users, fake_providers):
+    alice, *_ = two_users
+    anon = TestClient(app)
+    assert anon.post("/api/onboarding/disconnect").status_code == 401
+    assert alice.post("/api/onboarding/disconnect").status_code == 403
+    assert _get(alice)["status"] == "pending"
 
 
 def test_existing_users_and_connections_are_preserved(two_users, fake_providers):

@@ -226,6 +226,7 @@
               <div class="command-grid">
                 <div class="command-actions">
                   <button id="overview-bot-start" type="button" class="button button-primary button-large">Start Bot</button>
+                  <button id="overview-bot-pause" type="button" class="button button-ghost" disabled>Pause Bot</button>
                   <button id="overview-bot-stop" type="button" class="button button-ghost">Stop Bot</button>
                 </div>
                 <div class="compact-summary command-facts">
@@ -399,6 +400,7 @@
                     <div><span>Chart feed</span><strong id="overview-kraken-selected">Not selected</strong></div>
                   </article>
                 </div>
+                <p class="onboarding-completion-summary muted fine-print" role="status">Market-platform setup: not checked yet. Use Manage Connections to choose a read-only market-data platform.</p>
                 <p class="muted fine-print">Market-data connections supply prices only. They do not create extra virtual profit, hold funds, or place orders.</p>
               </section>
             </div>
@@ -968,6 +970,7 @@
               <button id="workspace-fit-button" type="button" class="button button-ghost">Fit chart</button>
               <span id="workspace-toolbar-note" class="muted fine-print">Deriv default · Kraken is read-only public market data.</span>
             </div>
+            <p id="workspace-selected-provider" class="muted fine-print" role="status">Selected market-data provider: using the workspace default until your saved choice loads.</p>
 
             <div class="market-strip" aria-label="Selected market snapshot">
               <div><span>Market</span><strong id="workspace-market-symbol">—</strong></div>
@@ -1140,6 +1143,7 @@
                 </p>
                 <button id="onboarding-reopen-button" type="button" class="button button-ghost">Manage Connections</button>
               </div>
+              <p id="onboarding-status-summary" class="onboarding-completion-summary muted fine-print" role="status">Market-platform setup: not checked yet.</p>
               <div id="account-connections-summary">
                 <p class="muted">Loading your connected accounts…</p>
               </div>
@@ -1182,6 +1186,17 @@
                 integration would proceed only through a separately authorised, verified provider
                 integration — no deposit or withdrawal action is available here today.
               </p>
+              <h4 class="ecocash-requirements-heading">What a future EcoCash integration would still need</h4>
+              <ul class="plain-list ecocash-requirements-list" aria-label="Future EcoCash integration requirements">
+                <li><strong>Authorised payment-provider agreement</strong> <span class="payment-capability-state">Not available yet</span> — a verified EcoCash/payment-provider contract and live merchant credentials held securely by the provider, never entered by users here.</li>
+                <li><strong>Merchant onboarding and settlement account</strong> <span class="payment-capability-state">Not available yet</span> — completed business verification (KYC), settlement bank/wallet details, and fee/tax configuration.</li>
+                <li><strong>Deposits</strong> <span class="payment-capability-state">Unavailable</span> — no way to add real money to a Chattrader account exists today.</li>
+                <li><strong>Withdrawals and payouts</strong> <span class="payment-capability-state">Unavailable</span> — no payout path exists, and simulated paper profits can never be withdrawn.</li>
+                <li><strong>Reconciliation, refunds and audit trail</strong> <span class="payment-capability-state">Not available yet</span> — transaction matching, refund/chargeback handling, idempotent confirmations, and tamper-evident logging.</li>
+                <li><strong>Regulatory and payment-licensing review</strong> <span class="payment-capability-state">Not available yet</span> — licences and consumer-protection checks for every jurisdiction Chattrader would serve.</li>
+                <li><strong>Safe customer confirmation flow</strong> <span class="payment-capability-state">Not available yet</span> — any future approval would happen inside the provider's own verified flow; Chattrader must never ask for an EcoCash PIN, password, or one-time code (OTP).</li>
+              </ul>
+              <p class="muted fine-print">This checklist is information only. Nothing on this page starts a payment, opens an EcoCash account, or collects payment details.</p>
               <p id="ecocash-capability-status" class="muted fine-print" role="status">
                 Deposits and withdrawals are unavailable while EcoCash is coming soon.
               </p>
@@ -1295,6 +1310,7 @@
 
               <div class="control-row bot-controls">
                 <button id="bot-start" type="button" class="button">Start Bot</button>
+                <button id="bot-pause" type="button" class="button button-ghost" disabled>Pause Bot</button>
                 <button id="bot-stop" type="button" class="button button-ghost">Stop Bot</button>
                 <label for="bot-max-loss">Maximum session loss
                   <select id="bot-max-loss">

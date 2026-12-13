@@ -269,6 +269,22 @@ class TestMTUnavailableNoTerminal:
         with pytest.raises(market_data.MarketDataError, match="MetaTrader 5 market data unavailable"):
             get_ohlcv("EURUSD", "1d", "1d", allow_demo=False, provider="metatrader-5")
 
+    def test_mt5_package_missing_guidance_is_hosted_honest(self, monkeypatch):
+        # The package-missing message must not tell hosted users to install
+        # a package on a server they do not control: MT5 needs a backend on
+        # the same machine as the terminal.
+        detail = mt5_client.PACKAGE_MISSING_DETAIL
+        assert "same machine as the MT5 terminal" in detail
+        assert "hosted" in detail
+        assert "Deriv, Kraken or Yahoo Finance" in detail
+        assert mt5_client.safe_error(ImportError("No module named 'MetaTrader5'")) == detail
+
+        monkeypatch.setattr(mt5_client, "package_available", lambda: False)
+        snapshot = mt5_client.account_snapshot()
+        assert snapshot["state"] == "package_missing"
+        assert snapshot["detail"] == detail
+        assert snapshot["account"] is None
+
     def test_mt4_status_unavailable_no_bridge(self, monkeypatch):
         monkeypatch.setattr(mt4_client, "find_bridge_dirs", lambda: [])
         from app.data.market_data import get_ohlcv

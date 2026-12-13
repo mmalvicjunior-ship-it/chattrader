@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 
 import app.services.bot_trading as bot_service
 from app.api import bot as bot_api
-from app.data import MarketData, generate_demo_data
+from app.data import MarketData, MarketDataError, generate_demo_data
 from app.main import app
 from app.models.schemas import EvidenceItem
 from app.services.bot_trading import (
@@ -28,7 +28,10 @@ from app.services.bot_trading import (
     AutomatedPaperTradingService,
     BotStateError,
     BotValidationError,
+    evaluate_price_exit,
     evaluate_signal,
+    stop_loss_level,
+    take_profit_level,
     validate_market_frame,
 )
 from app.services.paper_storage import utc_now
@@ -924,6 +927,53 @@ def test_backend_restart_recovers_active_session_without_duplicate_trades(tmp_pa
 
     second.stop()
     assert second.status().status == "Stopped"
+
+
+def test_stop_loss_take_profit_levels_survive_backend_restart(tmp_path, monkeypatch):
+    """Persisted SL/TP levels are recovered and still close the position."""
+    account = PaperTradingAccount(db_path=tmp_path / "sltp-restart.sqlite3")
+    first = AutomatedPaperTradingService(account, poll_seconds=0.01)
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+    started = first.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    session_id = started.session.id
+    assert wait_until(lambda: first.status().session.entries == 1)
+    entry_price = float(holder["frame"]["close"].iloc[-1])
+    opened = first.status()
+    assert opened.session.stop_loss_price == pytest.approx(entry_price * 0.99)
+    assert opened.session.take_profit_price == pytest.approx(entry_price * 1.02)
+
+    # Process teardown (not a user STOP) must not lose the open position's
+    # automatic price exits.
+    first.shutdown()
+
+    second = AutomatedPaperTradingService(account, poll_seconds=0.01)
+    try:
+        assert wait_until(lambda: second.status().status == "Running")
+        recovered = second.status()
+        assert recovered.session is not None
+        assert recovered.session.id == session_id
+        assert recovered.session.entries == 1
+        assert recovered.session.exits == 0
+        assert recovered.open_positions
+        assert recovered.session.stop_loss_price == pytest.approx(entry_price * 0.99)
+        assert recovered.session.take_profit_price == pytest.approx(entry_price * 1.02)
+        buys = [t for t in account.snapshot()["trades"] if t["side"] == "buy"]
+        assert len(buys) == 1  # recovery did not duplicate the entry
+
+        # The recovered stop-loss (not merely the displayed value) closes the
+        # position on the next completed candle through the level.
+        holder["frame"] = next_candle(holder["frame"], -0.012)
+        assert wait_until(lambda: second.status().session.exits == 1)
+        closed = second.status()
+        assert len(closed.completed_trades) == 1
+        assert "Stop-loss" in closed.completed_trades[0].explanation
+        assert closed.open_positions == []
+        assert closed.session.stop_loss_price is None
+        assert closed.session.take_profit_price is None
+    finally:
+        if second._status in ACTIVE_STATUSES or second._status == "Risk Limit Reached":
+            second.stop()
 
 
 def test_backend_restart_preserves_stopped_session(tmp_path, monkeypatch):
@@ -1951,3 +2001,202 @@ def test_unavailable_volume_is_labelled_unavailable_not_confirmed():
     assert any("unavailable" in note.lower() for note in decision.notes)
     assert any("not treated as confirmed" in note.lower() for note in decision.notes)
     assert "not treated as confirmed" in decision.decision_reason.lower()
+
+
+# ---------------------------------------------------------------------------
+# Automatic stop-loss / take-profit and end-to-end reconciliation
+# ---------------------------------------------------------------------------
+
+
+def test_price_exit_evaluator_levels_and_gaps():
+    stop = stop_loss_level(100.0)
+    target = take_profit_level(100.0)
+    assert stop == pytest.approx(99.0)
+    assert target == pytest.approx(102.0)
+
+    assert "Stop-loss" in evaluate_price_exit(99.0, stop, target)
+    # A gap far through the level still reports the stop-loss exit.
+    assert "Stop-loss" in evaluate_price_exit(90.0, stop, target)
+    assert "Take-profit" in evaluate_price_exit(102.0, stop, target)
+    assert "Take-profit" in evaluate_price_exit(110.0, stop, target)
+    assert evaluate_price_exit(100.0, stop, target) is None
+    assert evaluate_price_exit(100.0, None, None) is None
+    assert evaluate_price_exit(float("nan"), stop, target) is None
+
+
+def test_stop_loss_closes_position_at_completed_close(service, monkeypatch):
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.entries == 1)
+    entry_price = float(holder["frame"]["close"].iloc[-1])
+
+    opened = service.status()
+    assert opened.session.stop_loss_price == pytest.approx(entry_price * 0.99)
+    assert opened.session.take_profit_price == pytest.approx(entry_price * 1.02)
+    # The entry candle itself can never exit the trade it created.
+    assert opened.session.exits == 0
+    assert opened.open_positions
+    entry_activity = [item for item in opened.activity if item.type == "entry"]
+    assert any("Stop-loss" in reason for reason in entry_activity[0].reasons)
+
+    # Next completed candle closes 1.2% below entry: through the −1.0% stop
+    # while still inside the $1.50 session loss limit.
+    holder["frame"] = next_candle(holder["frame"], -0.012)
+    assert wait_until(lambda: service.status().session.exits == 1)
+
+    closed = service.status()
+    assert len(closed.completed_trades) == 1
+    assert "Stop-loss" in closed.completed_trades[0].explanation
+    assert closed.completed_trades[0].price == pytest.approx(entry_price * 0.988)
+    assert closed.open_positions == []
+    assert closed.session.stop_loss_price is None
+    assert closed.session.take_profit_price is None
+    assert closed.realized_pnl == pytest.approx(-1.2, abs=0.06)
+
+
+def test_take_profit_closes_position_at_completed_close(service, monkeypatch):
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.entries == 1)
+    entry_price = float(holder["frame"]["close"].iloc[-1])
+
+    holder["frame"] = next_candle(holder["frame"], 0.025)
+    assert wait_until(lambda: service.status().session.exits == 1)
+
+    closed = service.status()
+    assert len(closed.completed_trades) == 1
+    assert "Take-profit" in closed.completed_trades[0].explanation
+    assert closed.completed_trades[0].price == pytest.approx(entry_price * 1.025)
+    assert closed.open_positions == []
+    assert closed.session.stop_loss_price is None
+    assert closed.realized_pnl == pytest.approx(2.5, abs=0.06)
+
+
+def test_gap_through_stop_loss_fills_at_candle_close(service, monkeypatch):
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+    # The live-mark feed is interrupted, so only the completed-candle path can
+    # close the position: the stop-loss must fill at the gapped close.
+    candle_fetch = bot_service.get_ohlcv
+
+    def no_live_mark(symbol, interval, range_, *, allow_demo=True, provider="deriv"):
+        if interval == "1m":
+            raise MarketDataError("live mark feed unavailable")
+        return candle_fetch(symbol, interval, range_, allow_demo=allow_demo, provider=provider)
+
+    monkeypatch.setattr(bot_service, "get_ohlcv", no_live_mark)
+
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.entries == 1)
+    entry_price = float(holder["frame"]["close"].iloc[-1])
+    stop_price = service.status().session.stop_loss_price
+
+    # One candle gaps −8%: the exit fills at that close, not at the level.
+    holder["frame"] = next_candle(holder["frame"], -0.08)
+    assert wait_until(lambda: service.status().session.exits == 1)
+
+    closed = service.status()
+    exit_trade = closed.completed_trades[0]
+    assert "Stop-loss" in exit_trade.explanation
+    assert exit_trade.price == pytest.approx(entry_price * 0.92)
+    assert exit_trade.price < stop_price
+    assert closed.realized_pnl == pytest.approx(-8.0, abs=0.1)
+    assert closed.open_positions == []
+
+
+def _real_uptrend_frame() -> "object":
+    """Deterministic steadily-rising candles for the *real* analysis pipeline."""
+    count = 90
+    closes = []
+    price = 100.0
+    for _ in range(count):
+        price *= 1.01
+        closes.append(price)
+    opens = [closes[0] * 0.999] + closes[:-1]
+    highs = [max(o, c) * 1.002 for o, c in zip(opens, closes)]
+    lows = [min(o, c) * 0.998 for o, c in zip(opens, closes)]
+    volumes = [1000.0 + (i % 7) * 50 for i in range(count)]
+    for i in range(count - 12, count):
+        volumes[i] = 1800.0 + (i - (count - 12)) * 60
+    end = pd.Timestamp.now(tz="UTC").normalize() - pd.Timedelta(days=2)
+    index = pd.date_range(end=end, periods=count, freq="1D", tz="UTC")
+    return pd.DataFrame(
+        {"open": opens, "high": highs, "low": lows, "close": closes, "volume": volumes},
+        index=index,
+    )
+
+
+def test_real_candle_fixture_full_cycle_reconciles(service, monkeypatch):
+    """Entry/exit/balances from genuine (unmocked) analysis on candle fixtures."""
+    frame = _real_uptrend_frame()
+    holder = install_market(monkeypatch, frame=frame)
+    starting = service.account.snapshot()
+    assert starting["trades"] == []
+    assert starting["positions"] == []
+
+    service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert wait_until(lambda: service.status().session.entries == 1, timeout=3.0)
+
+    opened = service.status()
+    signal = opened.session.last_signal
+    assert signal is not None and signal.action == "buy"
+    assert signal.score >= signal.required_score
+    assert signal.candle_complete
+    assert opened.open_positions
+
+    # One completed candle below the stop-loss closes the cycle automatically.
+    holder["frame"] = next_candle(frame, -0.04)
+    assert wait_until(lambda: service.status().session.exits == 1, timeout=3.0)
+
+    closed = service.status()
+    assert closed.open_positions == []
+    assert len(closed.completed_trades) == 1
+    buy = next(t for t in closed.account.trades if t.side == "buy")
+    sell = next(t for t in closed.account.trades if t.side == "sell")
+    expected_realized = (float(sell.price) - float(buy.price)) * float(buy.quantity)
+
+    # The ledger, the bot session, and the account snapshot must all agree.
+    assert float(sell.realized_pnl) == pytest.approx(expected_realized, abs=1e-4)
+    assert closed.account.total_realized_pnl == pytest.approx(expected_realized, abs=1e-4)
+    assert closed.realized_pnl == pytest.approx(expected_realized, abs=1e-4)
+    assert closed.account.cash == pytest.approx(10000.0 + expected_realized, abs=0.05)
+    assert closed.current_equity == pytest.approx(closed.account.cash, abs=0.05)
+    assert closed.session.stop_loss_price is None
+    assert closed.session.take_profit_price is None
+
+
+def test_bot_accounts_are_isolated_between_users(service, monkeypatch, tmp_path):
+    holder = install_market(monkeypatch)
+    install_bullish(monkeypatch)
+    other_account = PaperTradingAccount(db_path=tmp_path / "other.sqlite3")
+    other = AutomatedPaperTradingService(
+        other_account,
+        poll_seconds=0.02,
+        clock=lambda: 1000.0,
+        utc_now_fn=utc_now,
+        stop_join_seconds=0.05,
+    )
+    try:
+        service.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+        assert wait_until(lambda: service.status().session.entries == 1)
+
+        other_status = other.status()
+        assert other_status.status == "Stopped"
+        assert other_status.session is None
+        other_snapshot = other_account.snapshot()
+        assert other_snapshot["cash"] == pytest.approx(10000.0)
+        assert other_snapshot["trades"] == []
+        assert other_snapshot["positions"] == []
+
+        # The first user's full cycle completes without touching the second.
+        holder["frame"] = next_candle(holder["frame"], -0.02)
+        assert wait_until(lambda: service.status().session.exits == 1)
+        assert other_account.snapshot()["trades"] == []
+        assert other_account.snapshot()["cash"] == pytest.approx(10000.0)
+    finally:
+        if other._status in ACTIVE_STATUSES or other._status == "Risk Limit Reached":
+            other.stop()

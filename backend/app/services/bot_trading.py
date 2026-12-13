@@ -19,6 +19,12 @@ Strategy summary (all decisions are rule based and repeatable):
   60-second cooldown between entries.
 * One evaluation per candle; repeated processing of the same candle cannot
   create another order.
+* Automatic per-position stop-loss/take-profit on completed closes: stop
+  −1.0% and target +2.0% from the entry fill (2R on the $100 notional). The
+  stop sits inside every session loss limit ($1.00–$1.50), so a completed
+  candle through the level exits as a stop-loss first; a candle that gaps
+  through it exits at that candle's close. The marked loss limit still
+  applies independently via the live mark between candles.
 * A marked-to-market loss limit based only on bot-attributable P/L (default
   $1.50) pauses new entries, requires a manual restart, and can close only
   bot-managed virtual quantity. Manual paper-trading P/L never hides bot losses
@@ -107,6 +113,15 @@ TARGET_NOTIONAL = 100.0
 MAX_OPEN_POSITIONS = 1
 ALLOWED_LOSS_LIMITS = frozenset({1.0, 1.25, 1.5})
 MAX_ENTRIES_PER_SESSION = 4
+# Per-position price exits evaluated on completed-candle closes only. The
+# 1.0% stop-loss ($1.00 on the $100 target notional) sits at or inside every
+# selectable session loss limit ($1.00–$1.50), so a completed close through
+# the level exits as a stop-loss before the marked loss limit needs to act;
+# the 2.0% take-profit is a symmetric 2R target. A candle gapping through a
+# level exits at that candle's close (no slippage is simulated and the fill
+# is never pretended to be the level price itself).
+STOP_LOSS_PCT = 0.01
+TAKE_PROFIT_PCT = 0.02
 MAX_ACTIVITY_RECORDS = 120
 MAX_SESSION_RECORDS = 20
 MAX_CONSECUTIVE_DATA_FAILURES = 2
@@ -166,6 +181,7 @@ BOT_RISK_NOTES = [
     "Demo data, when shown, is deterministic simulated data and is not real market prices.",
     "The bot is long-only, uses one small notional per idea, and enforces a cooldown and entry cap.",
     "The loss limit uses only bot-attributable P/L; manual paper trades are reported separately.",
+    "Automatic stop-loss (−1.0%) and take-profit (+2.0%) exits apply on completed-candle closes; a gap through a level fills at the candle close.",
     "Bot state is persisted with the virtual account and recovered after a backend restart. In the separate-worker deployment a durable per-account lease ensures only one worker trades for an account.",
 ]
 
@@ -280,6 +296,11 @@ class _Session:
     last_correction_reason: str | None = None
     owned: dict[str, float] = field(default_factory=dict)
     owned_cost: dict[str, float] = field(default_factory=dict)
+    # Per-symbol automatic price exits set at entry (−1.0% / +2.0% by default)
+    # and cleared when the bot position fully closes. Persisted additively;
+    # older payloads without them default to {} and simply never trigger.
+    stop_loss: dict[str, float] = field(default_factory=dict)
+    take_profit: dict[str, float] = field(default_factory=dict)
     bot_realized: float = 0.0
     expected_fingerprint: tuple[Any, ...] | None = None
     account_epoch: int = 1
@@ -678,6 +699,57 @@ def evaluate_exit_signal(
     return reasons
 
 
+def stop_loss_level(entry_price: float) -> float:
+    """Stop-loss price for one bot entry fill (−1.0% by default)."""
+    entry = _finite(entry_price)
+    if entry is None or entry <= 0:
+        raise BotValidationError("Entry price must be positive to set a stop-loss level.")
+    return entry * (1.0 - STOP_LOSS_PCT)
+
+
+def take_profit_level(entry_price: float) -> float:
+    """Take-profit price for one bot entry fill (+2.0% by default)."""
+    entry = _finite(entry_price)
+    if entry is None or entry <= 0:
+        raise BotValidationError("Entry price must be positive to set a take-profit level.")
+    return entry * (1.0 + TAKE_PROFIT_PCT)
+
+
+def evaluate_price_exit(
+    latest_close: float,
+    stop_loss: float | None,
+    take_profit: float | None,
+) -> str | None:
+    """Return the reason to close at this completed close, or ``None``.
+
+    Price levels are hard exits evaluated before indicator-based exits: a
+    completed close at/below the stop-loss (or at/above the take-profit)
+    closes the position at that close. A gap through a level therefore fills
+    at the candle close, never at the (possibly untraded) level itself.
+    Missing/invalid levels simply do not trigger; entries made before these
+    levels existed keep working via the indicator exits and the loss limit.
+    """
+    close = _finite(latest_close)
+    if close is None or close <= 0:
+        return None
+    stop = _finite(stop_loss)
+    if stop is not None and stop > 0 and close <= stop:
+        return (
+            f"Stop-loss triggered: latest completed close {close:.6g} is at or "
+            f"below the stop-loss {stop:.6g} (−{STOP_LOSS_PCT * 100:.1f}% from "
+            "entry). The position was closed at the candle close; a gap "
+            "through the level fills at the close, not the level."
+        )
+    target = _finite(take_profit)
+    if target is not None and target > 0 and close >= target:
+        return (
+            f"Take-profit triggered: latest completed close {close:.6g} is at "
+            f"or above the take-profit {target:.6g} (+{TAKE_PROFIT_PCT * 100:.1f}% "
+            "from entry). The position was closed at the candle close."
+        )
+    return None
+
+
 def _validate_market_selection(provider_id: str, symbol: str) -> None:
     """Reject provider/symbol pairs the registry cannot serve.
 
@@ -809,7 +881,7 @@ class AutomatedPaperTradingService:
             kwargs[key] = [model(**item) for item in items if isinstance(item, dict)]
         if kwargs.get("expected_fingerprint") is not None:
             kwargs["expected_fingerprint"] = cls._tupleize(kwargs["expected_fingerprint"])
-        for key in ("owned", "owned_cost"):
+        for key in ("owned", "owned_cost", "stop_loss", "take_profit"):
             raw = kwargs.get(key) or {}
             kwargs[key] = {str(k): float(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
         raw_candle = kwargs.get("entry_candle") or {}
@@ -2141,9 +2213,11 @@ class AutomatedPaperTradingService:
                 return
             if self._ownership_uncertain_locked(session, info["snapshot"]):
                 return
-            if self._risk_limit_reached_locked(info):
-                self._trigger_risk_stop_locked(info, session=session)
-                return
+            # No risk-limit trigger here: completed-candle exits (stop-loss /
+            # take-profit / indicator) run below in this same cycle and only
+            # reduce exposure, so they must not be pre-empted on the very
+            # candle that triggers them. The loss limit is re-checked right
+            # after exits (and before any entry) and still latches the session.
 
             resumed_from_data_pause = False
             if self._status == "Paused" and session.data_paused and not session.manual_paused:
@@ -2875,6 +2949,11 @@ class AutomatedPaperTradingService:
         else:
             session.owned[symbol] = remaining
             session.owned_cost[symbol] = max(0.0, cost - removed_cost)
+        if symbol not in session.owned:
+            # Fully closed (indicator, price-level, or risk-limit exit): the
+            # automatic price levels for this symbol no longer apply.
+            session.stop_loss.pop(symbol, None)
+            session.take_profit.pop(symbol, None)
         session.bot_realized += realized
         return realized
 
@@ -3029,13 +3108,22 @@ class AutomatedPaperTradingService:
             return
         if self._ownership_uncertain_locked(session, self.account.snapshot()):
             return
-        reasons = evaluate_exit_signal(analysis, evidence, latest_close)
-        if not reasons:
-            return
+        indicator_reasons = evaluate_exit_signal(analysis, evidence, latest_close)
         for symbol, owned_quantity in list(session.owned.items()):
             if session.entry_candle.get(symbol) == candle_time:
                 continue  # never reverse a trade on the same candle as entry
             if symbol != session.symbol:
+                continue
+            # Automatic price exits are hard levels: a completed close beyond
+            # the stop-loss/take-profit closes first, ahead of the softer
+            # indicator-based reasons (which still apply inside the levels).
+            price_reason = evaluate_price_exit(
+                latest_close,
+                session.stop_loss.get(symbol),
+                session.take_profit.get(symbol),
+            )
+            reasons = [price_reason] if price_reason else indicator_reasons
+            if not reasons:
                 continue
             try:
                 self._validate_sell_locked(symbol, owned_quantity, latest_close)
@@ -3206,6 +3294,8 @@ class AutomatedPaperTradingService:
         # fails, the bot can still manage the paper position and its risk limit.
         session.owned[symbol] = quantity
         session.owned_cost[symbol] = session.owned_cost.get(symbol, 0.0) + cost
+        session.stop_loss[symbol] = stop_loss_level(fill_price)
+        session.take_profit[symbol] = take_profit_level(fill_price)
         session.entry_candle[symbol] = candle_time
         session.last_entry_clock = self._clock()
         session.last_entry_time = self._utc_now()
@@ -3233,6 +3323,10 @@ class AutomatedPaperTradingService:
                 if decision.notes
                 else ""
             )
+            + f" Automatic stop-loss ${session.stop_loss[symbol]:,.6f} "
+            f"(−{STOP_LOSS_PCT * 100:.1f}%) and take-profit "
+            f"${session.take_profit[symbol]:,.6f} (+{TAKE_PROFIT_PCT * 100:.1f}%) "
+            "apply on completed-candle closes."
             + " Fills use the latest selected-chart close with no fees or slippage. "
             + BOT_DISCLAIMER
         )
@@ -3253,7 +3347,16 @@ class AutomatedPaperTradingService:
                     interval=session.interval,
                     candle_time=candle_time,
                     source=source,
-                    reasons=[*decision.checks, BOT_DISCLAIMER],
+                    reasons=[
+                        *decision.checks,
+                        (
+                            f"Stop-loss ${session.stop_loss[symbol]:,.6f} "
+                            f"(−{STOP_LOSS_PCT * 100:.1f}%); take-profit "
+                            f"${session.take_profit[symbol]:,.6f} "
+                            f"(+{TAKE_PROFIT_PCT * 100:.1f}%) on completed closes."
+                        ),
+                        BOT_DISCLAIMER,
+                    ],
                 )
         except (TypeError, ValueError, KeyError, RuntimeError) as error:
             self._log_locked(
@@ -3369,6 +3472,8 @@ class AutomatedPaperTradingService:
             consecutive_losing_exits=session.consecutive_losing_exits,
             correction_pause_candles_remaining=session.correction_pause_candles_remaining,
             last_correction_reason=session.last_correction_reason,
+            stop_loss_price=session.stop_loss.get(session.symbol),
+            take_profit_price=session.take_profit.get(session.symbol),
         )
 
     def _marked_account_snapshot_locked(

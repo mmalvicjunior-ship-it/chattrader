@@ -407,6 +407,27 @@ def test_failed_metatrader_attempt_requires_configuration(two_users, fake_provid
     assert _get(alice)["connected_provider_id"] is None
 
 
+def test_failed_reverification_keeps_prior_completed_connection(two_users, fake_providers):
+    alice, *_ = two_users
+    _connected(fake_providers["control"], "deriv")
+    assert _connect(alice, "deriv").json()["connected"] is True
+
+    # Re-verifying a different platform fails (no local MT5 terminal), but
+    # the earlier verified Deriv connection and completion stay intact, and
+    # the failure detail says so instead of implying setup was lost.
+    body = _connect(alice, "metatrader-5").json()
+    assert body["connected"] is False
+    assert body["platform"]["onboarding_state"] == "requires_configuration"
+    assert "still active" in body["detail"]
+    assert "setup remains complete" in body["detail"]
+    assert body["onboarding"]["status"] == "completed"
+    assert body["onboarding"]["connected_provider_id"] == "deriv"
+    assert body["onboarding"]["selected_provider_id"] == "metatrader-5"
+    assert _platform(body["onboarding"], "deriv")["onboarding_state"] == "connected"
+    assert _get(alice)["status"] == "completed"
+    assert _get(alice)["connected_provider_id"] == "deriv"
+
+
 def test_reconnecting_after_failure_succeeds(two_users, fake_providers):
     alice, *_ = two_users
 

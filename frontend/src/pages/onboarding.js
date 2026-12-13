@@ -58,12 +58,12 @@ const PROCESS_STEPS = {
     "Optional read/query-only key verification stays in Connections — it is never part of onboarding.",
   ],
   "metatrader-5": [
-    "Install and start MetaTrader 5 on this machine, then log in to your broker account inside the terminal itself.",
+    "Run Chattrader on the same machine as MetaTrader 5: install and start the terminal there, then log in to your broker account inside the terminal itself. The hosted website runs on a server and cannot reach a terminal on your computer — on the hosted site, choose Deriv, Kraken or Yahoo Finance instead, or run Chattrader locally to use MetaTrader 5.",
     "Never enter your MetaTrader 5 password into Chattrader — it is not requested here or anywhere in the app.",
     "Verify makes one real, read-only request to the local terminal. Until the terminal genuinely answers, MetaTrader 5 stays Requires configuration and is never shown as connected.",
   ],
   "metatrader-4": [
-    "Install and start MetaTrader 4 on this machine, compile the bundled Chattrader_ReadOnly_Bridge.mq4 expert advisor, and attach it to a chart.",
+    "Run Chattrader on the same machine as MetaTrader 4: install and start MT4 there, compile the bundled Chattrader_ReadOnly_Bridge.mq4 expert advisor, and attach it to a chart. The hosted website runs on a server and cannot read a bridge on your computer — on the hosted site, choose Deriv, Kraken or Yahoo Finance instead, or run Chattrader locally to use MetaTrader 4.",
     "The bridge publishes market data only — it deliberately exposes no account identity, so Chattrader cannot recognize an MT4 account and never pretends to.",
     "Verify makes one real, read-only bridge request. Until the bridge heartbeat answers, MetaTrader 4 stays Requires configuration.",
   ],
@@ -482,6 +482,20 @@ export async function connectSelectedPlatform() {
       successPlatform = result.platform;
       setFeedback("");
     } else {
+      // Re-verifying a different platform must not hide an earlier verified
+      // connection: if setup is still complete via another platform, show
+      // its success panel again so the user can simply continue.
+      const stillConnectedId = onboardingStatus?.connected_provider_id;
+      if (
+        onboardingStatus?.status === "completed" &&
+        stillConnectedId &&
+        stillConnectedId !== providerId
+      ) {
+        successPlatform =
+          (result?.onboarding?.platforms || []).find(
+            (item) => item.provider_id === stillConnectedId
+          ) || null;
+      }
       setFeedback(result?.detail || "That platform could not be verified yet. Check it is ready, then try again — or skip for now.");
     }
   } catch (error) {

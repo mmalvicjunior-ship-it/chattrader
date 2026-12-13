@@ -187,6 +187,9 @@ test("success, failure, skip, and reconnect flows are present in the UI logic", 
     "skipOnboarding()",
     "That platform could not be verified yet",
     "Could not verify that platform",
+    "stillConnectedId",
+    "hosted website runs on a server and cannot reach a terminal on your computer",
+    "cannot read a bridge on your computer",
   ]) {
     assert.ok(onboarding.includes(token), `${token} is missing from onboarding.js`);
   }

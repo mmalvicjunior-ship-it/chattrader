@@ -855,6 +855,11 @@ class BotSessionRecord(BaseModel):
     consecutive_losing_exits: int = 0
     correction_pause_candles_remaining: int = 0
     last_correction_reason: str | None = None
+    # Automatic per-position price exits for the session symbol (−1.0%
+    # stop-loss / +2.0% take-profit from entry by default). None when no bot
+    # position is open or the entry predates price levels.
+    stop_loss_price: float | None = None
+    take_profit_price: float | None = None
 
 
 class BotStatusResponse(BaseModel):

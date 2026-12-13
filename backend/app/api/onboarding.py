@@ -131,15 +131,32 @@ def _platform_status(
     descriptor = provider.descriptor
     current = snapshot if snapshot is not None else provider.status_snapshot()
     provider_status = str(current.get("status") or "not_tested")
-    market_data_state = (
-        "available" if provider_status in {"connected", "stale"} else "unavailable"
-    )
 
     completed = bool(row) and str(row.get("status")) == "completed"
     connected_provider = str(row.get("connected_provider_id") or "") if row else ""
+    verified_for_provider = completed and connected_provider == provider_id
+
+    # A provider verified earlier for this account stays verified after a
+    # backend restart even when this process has not re-checked it yet
+    # (``not_tested`` snapshot). For hosted/public providers there is no
+    # per-user connection to lose, so market data stays "available" unless
+    # this process has actually seen a fresh failure (``unavailable``).
+    # Local MetaTrader terminals are stricter: they must genuinely answer in
+    # this process before their data can be called available again.
+    market_data_state = (
+        "available"
+        if provider_status in {"connected", "stale"}
+        or (
+            verified_for_provider
+            and provider_id not in _LOCAL_TERMINAL_IDS
+            and provider_status != "unavailable"
+        )
+        else "unavailable"
+    )
+
     if not descriptor.implemented or provider_status == "planned":
         state = "not_supported_yet"
-    elif completed and connected_provider == provider_id:
+    elif verified_for_provider:
         state = "connected"
     elif provider_id in _LOCAL_TERMINAL_IDS and provider_status not in {
         "connected",
@@ -152,6 +169,23 @@ def _platform_status(
         state = "not_connected"
 
     detail = str(current.get("detail") or "")
+    if verified_for_provider and provider_status == "not_tested":
+        # Cold snapshot after a restart: the saved verification is real, but
+        # this process has not re-checked freshness yet. Say both plainly so
+        # "Connected" is never read as a fresh check that did not happen.
+        connected_at = str(row.get("connected_at") or "") if row else ""
+        when = f" (verified {connected_at})" if connected_at else ""
+        detail = (
+            f"Your saved verified connection remains active{when}. This server "
+            "process has not re-checked it yet; opening Trading Workspace makes "
+            f"a fresh read-only request and reports data freshness there. {detail}"
+        ).strip()
+    elif verified_for_provider and provider_status == "unavailable":
+        detail = (
+            f"{detail} Your earlier verified selection remains saved, but "
+            "market data is currently unavailable until a fresh successful "
+            "request succeeds."
+        ).strip()
     note = _PROVIDER_NOTES.get(provider_id, "")
     if note and note not in detail:
         detail = f"{detail} {note}".strip()
@@ -284,6 +318,24 @@ def connect_onboarding_platform(
             "Your selection is saved; connect again when it is ready, or "
             "skip for now and connect later."
         )
+        # A failed re-verification of a different platform must not read as
+        # if setup was lost: an earlier genuinely verified connection (if
+        # any) is untouched by this attempt and setup stays complete.
+        prior_connected = str(row.get("connected_provider_id") or "") if row else ""
+        if (
+            row
+            and str(row.get("status")) == "completed"
+            and prior_connected
+            and prior_connected != provider_id
+        ):
+            try:
+                prior_name = get_provider(prior_connected).descriptor.name
+            except KeyError:
+                prior_name = prior_connected
+            detail += (
+                f" Your {prior_name} connection is still active, so your "
+                "setup remains complete — you can continue without skipping."
+            )
 
     platform = _platform_status(provider_id, row, snapshot=snapshot)
     return OnboardingConnectResponse(

@@ -3433,6 +3433,14 @@ function renderBotStatus(status) {
       : "No live mark yet"
   );
   setText(
+    "bot-sl-tp",
+    session.stop_loss_price !== null && session.stop_loss_price !== undefined
+      ? `SL ${formatMoney(session.stop_loss_price)} (−1.0%) · TP ${formatMoney(session.take_profit_price)} (+2.0%)`
+      : session.id
+        ? "No open bot position — levels apply automatically to the next entry"
+        : "No open bot position"
+  );
+  setText(
     "bot-mark-updated",
     session.last_mark_at
       ? `${formatUtcShort(session.last_mark_at)}${session.last_mark_candle_time ? ` · candle ${formatUtcShort(session.last_mark_candle_time)}` : ""}`

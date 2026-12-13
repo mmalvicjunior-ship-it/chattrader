@@ -27,6 +27,19 @@ import pandas as pd
 PROVIDER_ID = "metatrader-5"
 PROVIDER_NAME = "MetaTrader 5 (local terminal)"
 
+# MT5 can only be verified by a backend running on the same machine as the
+# terminal. The hosted deployment cannot reach a terminal on the visitor's
+# computer, so the guidance must say so plainly instead of telling hosted
+# users to install a package on a server they do not control.
+PACKAGE_MISSING_DETAIL = (
+    "The official MetaTrader5 Python package is not installed in the "
+    "Chattrader backend environment. MetaTrader 5 only works when the "
+    "backend runs on the same machine as the MT5 terminal — the hosted "
+    "website cannot reach a terminal on your computer. On the hosted site, "
+    "choose Deriv, Kraken or Yahoo Finance, or run Chattrader locally to "
+    "use MetaTrader 5."
+)
+
 SUPPORTED_INTERVALS = {
     "1m": "TIMEFRAME_M1",
     "5m": "TIMEFRAME_M5",
@@ -148,10 +161,7 @@ def safe_error(error: BaseException) -> str:
     if isinstance(error, MT5Error):
         return str(error)
     if isinstance(error, ImportError):
-        return (
-            "The official MetaTrader5 Python package is not installed in this "
-            "Python environment."
-        )
+        return PACKAGE_MISSING_DETAIL
     if isinstance(error, (TimeoutError,)):
         return "The MetaTrader 5 terminal request timed out."
     if isinstance(error, (PermissionError, OSError)):
@@ -193,10 +203,7 @@ def _import_module() -> Any:
     try:
         import MetaTrader5 as mt5  # type: ignore[import-not-found]
     except Exception as error:  # noqa: BLE001 - package absence is an honest state
-        raise MT5Error(
-            "The official MetaTrader5 Python package is not installed in this "
-            "Python environment. Install it with a compatible Python version."
-        ) from error
+        raise MT5Error(PACKAGE_MISSING_DETAIL) from error
     return mt5
 
 
@@ -618,12 +625,7 @@ def account_snapshot(mt5: Any | None = None) -> dict[str, Any]:
     if not package_available():
         return {
             "state": "package_missing",
-            "detail": (
-                "The official MetaTrader5 Python package is not installed in "
-                "this server's Python environment. Install a supported Python "
-                "3.10-3.12 environment with the MetaTrader5 package, then "
-                "install and start the MetaTrader 5 terminal."
-            ),
+            "detail": PACKAGE_MISSING_DETAIL,
             "account": None,
         }
     if not find_terminal_installations():
@@ -740,11 +742,7 @@ def status_snapshot() -> dict[str, Any]:
         )
     elif not package_ready:
         state = "unavailable"
-        detail = (
-            "The official MetaTrader5 Python package is not installed in this "
-            "Python environment. Install it under a supported Python version and "
-            "run a local MetaTrader 5 terminal."
-        )
+        detail = PACKAGE_MISSING_DETAIL
     elif not installations:
         state = "unavailable"
         detail = (

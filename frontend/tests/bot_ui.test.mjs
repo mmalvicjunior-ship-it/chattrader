@@ -112,3 +112,10 @@ test("bot status displays its last successful evaluation and strategy signal", (
   assert.ok(dashboard.includes("session.last_evaluated_at"));
   assert.ok(dashboard.includes("session.last_signal"));
 });
+
+test("bot status displays automatic stop-loss and take-profit levels", () => {
+  assert.ok(index.includes('id="bot-sl-tp"'), "bot-sl-tp is missing from the bot dashboard");
+  assert.ok(dashboard.includes('"bot-sl-tp"'), "bot-sl-tp is not updated from bot status");
+  assert.ok(dashboard.includes("session.stop_loss_price"));
+  assert.ok(dashboard.includes("session.take_profit_price"));
+});

@@ -256,6 +256,12 @@ def connect_postgres() -> PgConnection:
     return PgConnection(connection)
 
 
+_CREATE_TABLE_RE = re.compile(
+    r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+\"?(?P<table>[A-Za-z_][A-Za-z0-9_]*)\"?",
+    re.IGNORECASE,
+)
+
+
 class SchemaInitializer:
     """Run idempotent DDL once per process/database/schema.
 
@@ -268,6 +274,21 @@ class SchemaInitializer:
     ``pg_type`` unique violation) therefore cannot overlap, and the lock is
     always released on commit, rollback, or connection close — including
     when a process dies mid-initialization.
+
+    The in-process cache alone is not trusted: it is keyed by the
+    environment-derived ``database_key()``, while queries resolve tables
+    through each connection's own ``search_path``. When those diverge —
+    a schema created empty by ``connect_postgres`` while the real tables
+    live under a different context, a session-level ``search_path`` lost
+    across pooled backends, or a schema dropped/recreated under a
+    long-lived worker — a cache hit must not skip the DDL or queries
+    fail with ``UndefinedTable``. A cache hit therefore re-verifies, on
+    the very connection about to serve queries, that every table the DDL
+    creates actually exists in the schema that connection resolves to
+    (``current_schema()``); if any is missing, the idempotent DDL runs
+    again and heals the schema in place. Existing rows are never
+    touched: every statement is ``CREATE ... IF NOT EXISTS`` or an
+    additive ``ALTER ... ADD COLUMN IF NOT EXISTS``.
     """
 
     def __init__(self, lock_name: str = "shared") -> None:
@@ -280,10 +301,59 @@ class SchemaInitializer:
         # parallel; it never includes hosts, credentials, or the DSN.
         return f"chattrader:schema-init:{self._lock_name}:{database_schema() or 'default'}"
 
+    @staticmethod
+    def _expected_tables(statements: tuple[str, ...]) -> set[str]:
+        """Table names the DDL statements create (lowercase, unquoted)."""
+        tables: set[str] = set()
+        for statement in statements:
+            for match in _CREATE_TABLE_RE.finditer(statement):
+                tables.add(match.group("table").lower())
+        return tables
+
+    def _tables_present(
+        self, statements: tuple[str, ...], connection: PgConnection
+    ) -> bool:
+        """True when every DDL-created table exists in the current schema.
+
+        Runs on the caller's connection before it serves any query, so it
+        verifies the schema that connection actually resolves to. Any
+        probe failure returns False: the caller then takes the healing
+        DDL path, where genuine connection/DDL errors surface honestly
+        instead of being masked or converted into query-time
+        ``UndefinedTable`` failures.
+        """
+        expected = self._expected_tables(statements)
+        if not expected:
+            return True
+        try:
+            rows = connection.execute(
+                "SELECT tablename FROM pg_catalog.pg_tables "
+                "WHERE schemaname = current_schema() AND tablename = ANY(?)",
+                (sorted(expected),),
+            ).fetchall()
+        except Exception:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            return False
+        found: set[str] = set()
+        for row in rows or []:
+            if isinstance(row, dict):
+                value = row.get("tablename")
+            else:
+                try:
+                    value = row["tablename"]
+                except Exception:
+                    value = row[0]
+            if value:
+                found.add(str(value).lower())
+        return expected <= found
+
     def ensure(self, statements: tuple[str, ...], connection: PgConnection) -> None:
         key = database_key()
         with self._lock:
-            if key in self._done:
+            if key in self._done and self._tables_present(statements, connection):
                 return
             try:
                 connection.execute(

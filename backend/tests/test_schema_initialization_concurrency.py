@@ -13,6 +13,7 @@ safely under thread contention. The real-PostgreSQL counterpart lives in
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -33,11 +34,14 @@ _DDL = (
 
 
 class _FakeCursor:
+    def __init__(self, rows=None):
+        self._rows = list(rows or [])
+
     def fetchone(self):
-        return None
+        return self._rows[0] if self._rows else None
 
     def fetchall(self):
-        return []
+        return list(self._rows)
 
     def __iter__(self):
         return iter(())
@@ -53,15 +57,26 @@ class _FakePgServer:
         self.max_active_ddl = 0
         self.ddl_statements = 0
         self.lock_keys: list[str] = []
+        # Tables the fake server has "created"; tests clear this to model
+        # a schema context that diverges from a warm in-process cache
+        # (recreated schema, lost session search_path, dropped tables).
+        self.tables: set[str] = set()
 
 
 class _FakePgConnection:
     """One fake connection; holds the fake xact lock until commit/rollback."""
 
-    def __init__(self, server: _FakePgServer, *, fail_on_ddl: int | None = None) -> None:
+    def __init__(
+        self,
+        server: _FakePgServer,
+        *,
+        fail_on_ddl: int | None = None,
+        fail_on_probe: bool = False,
+    ) -> None:
         self._server = server
         self._holds_lock = False
         self._fail_on_ddl = fail_on_ddl
+        self._fail_on_probe = fail_on_probe
         self._ddl_seen = 0
         self.statements: list[tuple[str, object]] = []
         self.commits = 0
@@ -74,6 +89,14 @@ class _FakePgConnection:
             self._holds_lock = True
             self._server.lock_keys.append(params[0] if params else "")
             return _FakeCursor()
+        if "pg_tables" in sql:
+            # SchemaInitializer presence probe: answer from the fake catalog.
+            if self._fail_on_probe:
+                raise RuntimeError("simulated probe failure")
+            wanted = set(params[0]) if params else set()
+            with self._server.counter_lock:
+                present = sorted(wanted & self._server.tables)
+            return _FakeCursor(rows=[{"tablename": name} for name in present])
         self._ddl_seen += 1
         if self._fail_on_ddl is not None and self._ddl_seen == self._fail_on_ddl:
             raise RuntimeError("simulated DDL failure")
@@ -84,8 +107,13 @@ class _FakePgConnection:
             )
             self._server.ddl_statements += 1
         time.sleep(0.005)  # widen the race window so overlap would be seen
+        match = re.search(
+            r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+\"?(\w+)\"?", sql, re.IGNORECASE
+        )
         with self._server.counter_lock:
             self._server.active_ddl -= 1
+            if match:
+                self._server.tables.add(match.group(1).lower())
         return _FakeCursor()
 
     def _release(self) -> None:
@@ -121,14 +149,18 @@ def test_ensure_takes_advisory_lock_before_any_ddl(monkeypatch):
     assert "://" not in lock_key
     assert "@" not in lock_key
 
-    # Cached per process: a second ensure on this initializer is a no-op...
+    # Cached per process: a second ensure on this initializer verifies the
+    # tables in the current schema (one probe) but runs no DDL...
     initializer.ensure(_DDL, connection)
-    assert len(connection.statements) == 1 + len(_DDL)
+    assert len(connection.statements) == 1 + len(_DDL) + 1
+    assert "pg_tables" in connection.statements[-1][0]
+    assert connection.commits == 1
 
-    # ...until reset (used when a schema is dropped and recreated).
+    # ...until reset (used when a schema is dropped and recreated), which
+    # forces the advisory-locked DDL path again.
     initializer.reset()
     initializer.ensure(_DDL, connection)
-    assert len(connection.statements) == 2 * (1 + len(_DDL))
+    assert len(connection.statements) == 2 * (1 + len(_DDL)) + 1
     assert connection.commits == 2
 
 
@@ -151,6 +183,51 @@ def test_ensure_failure_rolls_back_releases_lock_and_can_retry():
     initializer.ensure(_DDL, healthy)
     assert healthy.commits == 1
     assert [sql for sql, _ in healthy.statements][1:] == list(_DDL)
+
+
+def test_ensure_heals_tables_missing_after_cache_warm():
+    """Regression for the production bot ``UndefinedTable`` failure.
+
+    The old cache trusted the environment-derived key alone: once warm,
+    ``ensure()`` skipped the DDL even when the tables were missing from
+    the schema the connection resolved to (schema recreated empty,
+    session ``search_path`` lost across pooled backends, or a table
+    added to the DDL after the database was created), and the next
+    query failed with ``UndefinedTable``. The probe must detect the
+    missing table on the querying connection and rerun the idempotent
+    DDL instead of skipping it.
+    """
+    server = _FakePgServer()
+    initializer = SchemaInitializer("paper")
+    connection = _FakePgConnection(server)
+
+    initializer.ensure(_DDL, connection)
+    assert server.tables == {"example_table"}
+    ddl_after_cold = server.ddl_statements
+
+    # Warm ensure with tables present: probe only, no DDL.
+    initializer.ensure(_DDL, connection)
+    assert server.ddl_statements == ddl_after_cold
+
+    # Production divergence: tables gone while this process stays warm.
+    server.tables.clear()
+    initializer.ensure(_DDL, connection)
+    assert server.tables == {"example_table"}  # healed in place
+    assert server.ddl_statements == ddl_after_cold + len(_DDL)
+
+
+def test_ensure_falls_back_to_ddl_when_probe_fails():
+    """A probe error heals via DDL instead of masking or being cached."""
+    server = _FakePgServer()
+    initializer = SchemaInitializer("paper")
+    healthy = _FakePgConnection(server)
+    initializer.ensure(_DDL, healthy)
+    assert server.tables == {"example_table"}
+
+    flaky = _FakePgConnection(server, fail_on_probe=True)
+    initializer.ensure(_DDL, flaky)  # must not raise
+    assert flaky.rollbacks == 1  # failed probe transaction rolled back
+    assert any("CREATE TABLE" in sql for sql, _ in flaky.statements)
 
 
 def test_concurrent_initializers_never_overlap_ddl():

@@ -958,3 +958,150 @@ def test_pg_bot_worker_single_owner_no_duplicate_trades(pg_schema, monkeypatch):
     finally:
         first.shutdown()
         second.shutdown()
+
+
+def test_pg_bot_heals_missing_bot_state_and_preserves_ledger(pg_schema, monkeypatch):
+    """Regression: bot startup when ``bot_state`` is missing from the schema.
+
+    Reproduces the production ``UndefinedTable`` shape against a
+    disposable schema: every paper table exists and this process's
+    schema cache is warm, but ``bot_state`` (added to the PostgreSQL
+    DDL after the production database was created) is absent from the
+    schema the connections resolve to. Bot-state reads/writes, bot
+    start/stop, a simulated entry/exit and ledger reconciliation must
+    heal the table additively without touching existing account rows.
+    """
+    import time as _time
+
+    import pandas as pd
+
+    import app.services.bot_trading as bot_service_module
+    from app.data import MarketData, generate_demo_data
+    from app.services.bot_trading import AutomatedPaperTradingService
+    from app.services.bot_worker import BotAccountScope, BotWorkerSupervisor
+    from app.services.paper_storage import load_bot_state_record, save_bot_state
+
+    dsn, schema = pg_schema
+
+    def _account():
+        return PaperTradingAccount(user_id=7401, namespace="paper")
+
+    account = _account()
+    assert account.snapshot()["cash"] == 10_000.0  # tables created, cache warm
+    account.buy("AAPL", 2, price=100.0)  # pre-existing ledger row to preserve
+    assert save_bot_state(
+        {"status": "Idle"}, postgres=True, user_id=7401, namespace="paper"
+    )
+    assert load_bot_state_record(
+        postgres=True, user_id=7401, namespace="paper"
+    )["payload"] == {"status": "Idle"}
+
+    # Production shape in this disposable schema only: bot_state missing,
+    # the account ledger intact, this process's schema cache still warm.
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f'SET search_path TO "{schema}"')
+            cur.execute("DROP TABLE bot_state")
+        conn.commit()
+
+    # Healing reads/writes: no UndefinedTable, existing ledger preserved.
+    assert (
+        load_bot_state_record(postgres=True, user_id=7401, namespace="paper") is None
+    )
+    healed = _account().snapshot()
+    assert healed["cash"] == pytest.approx(9_800.0)
+    assert [p["symbol"] for p in healed["positions"]] == ["AAPL"]
+    # Close the preserved seed position (its ledger rows remain) so the
+    # symbol is flat: the bot never enters over an existing position.
+    _account().sell("AAPL", 2, 110.0)
+    assert _account().snapshot()["positions"] == []
+    assert save_bot_state(
+        {"status": "Idle"}, postgres=True, user_id=7401, namespace="paper"
+    )
+
+    frame = generate_demo_data("AAPL", "1d", "6mo", count=60)
+    frame.index = frame.index - pd.Timedelta(days=2)
+    close = float(frame["close"].iloc[-1])
+    monkeypatch.setattr(
+        bot_service_module, "get_ohlcv",
+        lambda symbol, interval, range_, *, allow_demo=True, provider="deriv": MarketData(
+            frame=frame.copy(deep=True), source="live", symbol=symbol,
+            provider_symbol=symbol, provider_status="ok", completeness_known=True,
+        ),
+    )
+    monkeypatch.setattr(
+        bot_service_module, "build_analysis",
+        lambda _f, _i: {
+            "trend": {"direction": "uptrend"},
+            "moving_averages": {
+                "SMA short": [{"value": close * 0.98}],
+                "SMA long": [{"value": close * 0.96}],
+            },
+            "rsi": [{"value": 55.0}],
+            "macd": {"macd": [{"value": 1.0}], "signal": [{"value": 0.5}], "histogram": [{"value": 0.5}]},
+            "volume": {
+                "observation": "above_average", "relative_volume": 1.4,
+                "price_relation": "Price rose with above-average volume.",
+            },
+            "volatility": {"classification": "moderate"},
+            "patterns": {"patterns": [{"name": "Bullish engulfing", "direction": "bullish"}]},
+        },
+    )
+    monkeypatch.setattr(
+        bot_service_module, "build_evidence_items",
+        lambda _a, _i: [{"category": "bullish"}, {"category": "bullish"}],
+    )
+
+    def _wait(predicate, timeout=15.0):
+        end = _time.monotonic() + timeout
+        while _time.monotonic() < end:
+            if predicate():
+                return True
+            _time.sleep(0.5)
+        return predicate()
+
+    scope = BotAccountScope(user_id=7401, namespace="paper")
+    api = AutomatedPaperTradingService(
+        _account(), manage_worker_thread=False, poll_seconds=0.01
+    )
+    started = api.start(symbol="AAPL", interval="1d", range_="6mo", provider="yahoo-finance")
+    assert started.status == "Starting"  # strict durable persist healed
+
+    # Remote PostgreSQL: avoid SQLite-speed polling, which would churn
+    # connections and starve the worker's first evaluation cycle.
+    worker = BotWorkerSupervisor(
+        worker_id="pg-heal-worker", poll_seconds=1.0, scan_seconds=1.0,
+        account_factory=lambda _s: _account(),
+        scopes_provider=lambda: [scope],
+    )
+    try:
+        assert worker.run_once() == 1
+        # Seed buy + simulated bot entry.
+        assert _wait(
+            lambda: len([t for t in _account().snapshot()["trades"] if t["side"] == "buy"]) == 2,
+            timeout=120.0,
+        ), f"bot did not enter; status={api.status().status}"
+        stopped = api.stop()
+        assert stopped.status == "Stopping"
+        assert _wait(lambda: api.status().status == "Stopped")
+
+        # Simulated exit of the full position at an explicit price, then
+        # ledger reconciliation: cash and realized P/L must exactly match
+        # the persisted fills (seed buy preserved, bot buy, exit sell).
+        before = _account().snapshot()
+        quantity = float(before["positions"][0]["quantity"])
+        _account().sell("AAPL", quantity, 210.0)
+        after = _account().snapshot()
+        assert after["positions"] == []
+        expected_cash = 10_000.0
+        expected_realized = 0.0
+        for trade in after["trades"]:
+            amount = float(trade["quantity"]) * float(trade["price"])
+            expected_cash += amount if trade["side"] == "sell" else -amount
+            if trade["realized_pnl"] is not None:
+                expected_realized += float(trade["realized_pnl"])
+        assert after["cash"] == pytest.approx(expected_cash)
+        assert after["total_realized_pnl"] == pytest.approx(expected_realized)
+        assert expected_realized > 0  # exit above both entry prices
+    finally:
+        worker.shutdown()

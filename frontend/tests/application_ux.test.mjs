@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-const dashboard = await readFile(new URL("../src/pages/dashboard.js", import.meta.url), "utf8");
+const dashboard = (await readFile(new URL("../src/pages/dashboard.js", import.meta.url), "utf8")).replace(/\r\n/g, "\n");
 const index = await readFile(new URL("../index.html", import.meta.url), "utf8");
 const css = await readFile(new URL("../src/styles/main.css", import.meta.url), "utf8");
 

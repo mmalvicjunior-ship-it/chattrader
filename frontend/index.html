@@ -1153,10 +1153,12 @@
             <article class="panel payments-panel" aria-labelledby="payments-heading">
               <div class="panel-heading">
                 <div>
-                  <h3 id="payments-heading">Payments — EcoCash coming soon</h3>
+                  <h3 id="payments-heading">Payments — EcoCash and cards</h3>
                   <p class="muted fine-print">
-                    EcoCash support is being prepared for a future, authorised payment-provider
-                    integration. It is not active today, and this section takes no payment action.
+                    Choose EcoCash or Visa/Mastercard through an authorised payment gateway.
+                    Neither method is live today: real payments stay disabled until merchant
+                    onboarding and approval are complete, and this section never collects card
+                    details, CVVs, EcoCash PINs, passwords or one-time codes.
                   </p>
                 </div>
                 <span class="mini-badge payments-coming-soon-badge" id="ecocash-status-badge">Coming soon</span>
@@ -1174,6 +1176,23 @@
                   <span class="payment-capability-label">Paper-trading profits</span>
                   <span class="payment-capability-state">Virtual only — cannot be withdrawn</span>
                 </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">EcoCash provider connection</span>
+                  <span class="payment-capability-state" id="ecocash-connection-state">Not connected</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Visa / Mastercard payments</span>
+                  <span class="payment-capability-state" id="card-deposits-state">Unavailable</span>
+                  <span class="mini-badge payments-coming-soon-badge" id="card-status-badge">Coming soon</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Card refunds</span>
+                  <span class="payment-capability-state" id="card-withdrawals-state">Tracked separately</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Card gateway connection</span>
+                  <span class="payment-capability-state" id="card-connection-state">Not connected</span>
+                </div>
               </div>
               <p class="muted fine-print">
                 Paper-trading balances and profits are simulated values. They are not real money,
@@ -1181,25 +1200,79 @@
                 or any other payment method.
               </p>
               <p class="muted fine-print payments-credential-warning">
-                Chattrader will never ask for your EcoCash PIN, password or one-time code (OTP).
-                Never share those with any website claiming to be Chattrader. A future EcoCash
-                integration would proceed only through a separately authorised, verified provider
-                integration — no deposit or withdrawal action is available here today.
+                Chattrader will never ask for your EcoCash PIN, password or one-time code (OTP),
+                and never asks for your card number, expiry date or CVV. Never share those with
+                any website claiming to be Chattrader. EcoCash approval happens only inside the
+                provider's own verified flow, and card details are entered only in the authorised
+                gateway's hosted checkout — no real deposit or withdrawal action is available here today.
               </p>
-              <h4 class="ecocash-requirements-heading">What a future EcoCash integration would still need</h4>
-              <ul class="plain-list ecocash-requirements-list" aria-label="Future EcoCash integration requirements">
-                <li><strong>Authorised payment-provider agreement</strong> <span class="payment-capability-state">Not available yet</span> — a verified EcoCash/payment-provider contract and live merchant credentials held securely by the provider, never entered by users here.</li>
+              <h4 class="ecocash-requirements-heading">Checkout</h4>
+              <div class="payment-checkout" id="payment-checkout">
+                <fieldset class="payment-method-options">
+                  <legend>Payment method</legend>
+                  <label class="payment-method-option">
+                    <input type="radio" name="payment-method" value="ecocash" checked />
+                    <span>EcoCash</span>
+                    <span class="payment-capability-state" id="ecocash-method-state">Unavailable</span>
+                  </label>
+                  <label class="payment-method-option">
+                    <input type="radio" name="payment-method" value="card" />
+                    <span>Visa / Mastercard</span>
+                    <span class="payment-capability-state" id="card-method-state">Unavailable</span>
+                  </label>
+                </fieldset>
+                <div class="payment-checkout-fields">
+                  <label class="payment-checkout-field">
+                    <span>Amount</span>
+                    <input id="payment-amount" type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="0.00" />
+                  </label>
+                  <label class="payment-checkout-field">
+                    <span>Currency</span>
+                    <input id="payment-currency" type="text" maxlength="3" value="USD" autocomplete="off" />
+                  </label>
+                </div>
+                <button type="button" class="button payment-checkout-start" id="payment-checkout-start" disabled>
+                  Continue to secure checkout
+                </button>
+                <p id="payment-checkout-feedback" class="muted fine-print" role="status">
+                  Payments are unavailable until an authorised provider is configured. No payment can start here today.
+                </p>
+                <p class="muted fine-print">
+                  In live mode, card checkout continues on the payment gateway's hosted checkout page and we
+                  only honour the gateway's verified server confirmation — never a browser success message.
+                  A payment is only recorded as successful after that verified confirmation.
+                </p>
+              </div>
+              <p id="payments-capability-status" class="muted fine-print" role="status">
+                Deposits and withdrawals are unavailable while EcoCash and card payments are coming soon.
+              </p>
+              <h4 class="ecocash-requirements-heading">What a live payment integration would still need</h4>
+              <ul class="plain-list ecocash-requirements-list" aria-label="Future payment integration requirements">
+                <li><strong>Authorised EcoCash agreement</strong> <span class="payment-capability-state">Not available yet</span> — a verified EcoCash/payment-provider contract and live merchant credentials held securely by the provider, never entered by users here.</li>
+                <li><strong>Authorised card gateway merchant account</strong> <span class="payment-capability-state">Not available yet</span> — Visa/Mastercard merchant onboarding with the selected gateway, including hosted checkout, webhook signing, refunds and chargebacks.</li>
                 <li><strong>Merchant onboarding and settlement account</strong> <span class="payment-capability-state">Not available yet</span> — completed business verification (KYC), settlement bank/wallet details, and fee/tax configuration.</li>
                 <li><strong>Deposits</strong> <span class="payment-capability-state">Unavailable</span> — no way to add real money to a Chattrader account exists today.</li>
                 <li><strong>Withdrawals and payouts</strong> <span class="payment-capability-state">Unavailable</span> — no payout path exists, and simulated paper profits can never be withdrawn.</li>
                 <li><strong>Reconciliation, refunds and audit trail</strong> <span class="payment-capability-state">Not available yet</span> — transaction matching, refund/chargeback handling, idempotent confirmations, and tamper-evident logging.</li>
                 <li><strong>Regulatory and payment-licensing review</strong> <span class="payment-capability-state">Not available yet</span> — licences and consumer-protection checks for every jurisdiction Chattrader would serve.</li>
-                <li><strong>Safe customer confirmation flow</strong> <span class="payment-capability-state">Not available yet</span> — any future approval would happen inside the provider's own verified flow; Chattrader must never ask for an EcoCash PIN, password, or one-time code (OTP).</li>
+                <li><strong>Safe customer confirmation flow</strong> <span class="payment-capability-state">Not available yet</span> — EcoCash approval happens inside the provider's verified flow; card details belong only to the gateway's hosted checkout. Chattrader must never ask for an EcoCash PIN, password, one-time code (OTP), card number or CVV.</li>
               </ul>
-              <p class="muted fine-print">This checklist is information only. Nothing on this page starts a payment, opens an EcoCash account, or collects payment details.</p>
-              <p id="ecocash-capability-status" class="muted fine-print" role="status">
-                Deposits and withdrawals are unavailable while EcoCash is coming soon.
-              </p>
+              <p class="muted fine-print">This checklist is information only. Nothing on this page opens an EcoCash account or collects payment details.</p>
+              <h4 class="ecocash-requirements-heading">Payment transaction status</h4>
+              <ul class="plain-list ecocash-status-legend" aria-label="Payment transaction status meanings">
+                <li><strong>Pending</strong> <span class="payment-capability-state">Awaiting confirmation</span> — recorded in the ledger, not yet confirmed by the provider or gateway.</li>
+                <li><strong>Successful</strong> <span class="payment-capability-state">Confirmed</span> — confirmed only by a verified provider/gateway callback (or the sandbox mock in development).</li>
+                <li><strong>Failed / declined</strong> <span class="payment-capability-state">Not completed</span> — the provider reported the payment did not complete, or the card issuer declined it. You can retry with a new attempt.</li>
+                <li><strong>Cancelled</strong> <span class="payment-capability-state">Stopped before completion</span> — cancelled while still pending; no money moved.</li>
+                <li><strong>Refund</strong> <span class="payment-capability-state">Tracked separately</span> — card refunds have their own pending/successful/failed status, shown in your history.</li>
+              </ul>
+              <h4 class="ecocash-requirements-heading">Your payment transaction history</h4>
+              <div id="payment-transactions" class="ecocash-transactions" aria-live="polite">
+                <p class="muted fine-print">
+                  No payment transactions yet. Deposits and withdrawals are unavailable, and nothing
+                  here moves real money or your simulated paper-trading balance.
+                </p>
+              </div>
             </article>
 
             <article class="panel platform-controls" aria-label="Platform directory filters">

@@ -464,49 +464,98 @@ test("account-connection API client targets the authenticated endpoints", () => 
   }
 });
 
-test("EcoCash payments panel is coming-soon, unavailable and credential-free", () => {
+test("Payments panel covers EcoCash and cards, unavailable and credential-free", () => {
   for (const id of [
     "payments-heading",
     "ecocash-status-badge",
     "ecocash-deposits-state",
     "ecocash-withdrawals-state",
-    "ecocash-capability-status",
+    "ecocash-connection-state",
+    "ecocash-method-state",
+    "card-status-badge",
+    "card-deposits-state",
+    "card-withdrawals-state",
+    "card-connection-state",
+    "card-method-state",
+    "payments-capability-status",
+    "payment-checkout",
+    "payment-amount",
+    "payment-currency",
+    "payment-checkout-start",
+    "payment-checkout-feedback",
+    "payment-transactions",
   ]) {
     assert.ok(index.includes(`id="${id}"`), `${id} is missing from index.html`);
   }
   for (const token of [
-    "Payments — EcoCash coming soon",
+    "Payments — EcoCash and cards",
+    "Visa / Mastercard",
     "Coming soon",
     "Deposits and withdrawals are unavailable",
     "Virtual only — cannot be withdrawn",
     "Paper-trading balances and profits are simulated values",
     "will never ask for your EcoCash PIN, password or one-time code (OTP)",
-    "separately authorised, verified provider",
-    "What a future EcoCash integration would still need",
-    "Authorised payment-provider agreement",
+    "never asks for your card number, expiry date or CVV",
+    "hosted checkout",
+    "Continue to secure checkout",
+    "What a live payment integration would still need",
+    "Authorised EcoCash agreement",
+    "Authorised card gateway merchant account",
     "Merchant onboarding and settlement account",
     "Reconciliation, refunds and audit trail",
     "Regulatory and payment-licensing review",
     "Safe customer confirmation flow",
     "Not available yet",
     "This checklist is information only",
+    "EcoCash provider connection",
+    "Card gateway connection",
+    "Not connected",
+    "Payment transaction status",
+    "Awaiting confirmation",
+    "Failed / declined",
+    "Your payment transaction history",
+    "No payment transactions yet",
   ]) {
-    assert.ok(index.includes(token), `${token} is missing from the EcoCash panel`);
+    assert.ok(index.includes(token), `${token} is missing from the payments panel`);
   }
-  // The panel is informational only: scoped to its own markup it offers no
-  // input, form, deposit/withdraw action or storage of any kind.
+  // Checkout collects only a method, amount and currency: scoped to its own
+  // markup the panel offers no form and no sensitive payment input at all.
   const panelStart = index.indexOf('class="panel payments-panel"');
   const panelEnd = index.indexOf('<article class="panel platform-controls"', panelStart);
-  assert.ok(panelStart > 0 && panelEnd > panelStart, "EcoCash panel markup not found");
+  assert.ok(panelStart > 0 && panelEnd > panelStart, "payments panel markup not found");
   const panel = index.slice(panelStart, panelEnd);
-  assert.ok(!/<input|<form|<button/i.test(panel), "EcoCash panel must not collect payment input");
+  assert.ok(!/<form/i.test(panel), "payments panel must not use a form");
+  assert.ok(
+    !/type="password"|autocomplete="cc-|name="[^"]*(card_number|cvv|pin|otp|password)|id="[^"]*(card-number|cvv|pin|otp|password)/i.test(panel),
+    "payments panel must never collect card details, CVVs, PINs or passwords"
+  );
+  assert.ok(panel.includes('id="payment-checkout-start"'), "checkout start control missing");
   assert.ok(!/localStorage|sessionStorage/.test(panel + connections + api), "payment flow must not touch browser storage");
-  for (const selector of [".payments-panel", ".payments-capabilities", ".payment-capability", ".payments-coming-soon-badge", ".ecocash-requirements-heading", ".ecocash-requirements-list"]) {
+  for (const selector of [".payments-panel", ".payments-capabilities", ".payment-capability", ".payments-coming-soon-badge", ".ecocash-requirements-heading", ".ecocash-requirements-list", ".ecocash-status-legend", ".ecocash-transactions", ".ecocash-transaction-row", ".payment-status-successful", ".payment-checkout", ".payment-method-option", ".payment-checkout-field", ".payment-transaction-actions"]) {
     assert.ok(css.includes(selector), `${selector} is missing from main.css`);
   }
   assert.ok(api.includes('"/api/payments/capabilities"'), "payment capability client missing from api.js");
   assert.ok(api.includes("getPaymentCapabilities"), "getPaymentCapabilities missing from api.js");
+  assert.ok(api.includes('"/api/payments/transactions"'), "payment transaction client missing from api.js");
+  assert.ok(api.includes("getPaymentTransactions"), "getPaymentTransactions missing from api.js");
+  assert.ok(api.includes("createPaymentTransaction"), "createPaymentTransaction missing from api.js");
+  assert.ok(api.includes("cancelPaymentTransaction"), "cancelPaymentTransaction missing from api.js");
+  assert.ok(api.includes("mockConfirmPaymentTransaction"), "mockConfirmPaymentTransaction missing from api.js");
+  assert.ok(api.includes("requestPaymentRefund"), "requestPaymentRefund missing from api.js");
+  assert.ok(api.includes("/refund-request"), "refund request client missing from api.js");
   assert.ok(connections.includes("getPaymentCapabilities"), "capability refresh missing from connections.js");
+  assert.ok(connections.includes("getPaymentTransactions"), "transaction history fetch missing from connections.js");
+  assert.ok(connections.includes("createPaymentTransaction"), "checkout creation missing from connections.js");
+  assert.ok(connections.includes("renderPaymentTransactions"), "transaction history rendering missing from connections.js");
+  assert.ok(connections.includes("payment-transactions"), "transaction history container wiring missing");
+  assert.ok(connections.includes("-connection-state"), "provider connection state wiring missing");
+  assert.ok(connections.includes("${prefix}-status-badge"), "per-method badge wiring missing");
+  assert.ok(connections.includes("paymentMethodOfProvider"), "per-method provider mapping missing");
+  assert.ok(connections.includes("card_gateway"), "card provider handling missing from connections.js");
+  assert.ok(connections.includes("payment-checkout-start"), "checkout wiring missing from connections.js");
+  assert.ok(connections.includes("startPaymentCheckout"), "checkout handler missing from connections.js");
+  assert.ok(connections.includes("sandbox_enabled"), "sandbox gating missing from connections.js");
+  assert.ok(connections.includes("sandbox"), "sandbox capability state handling missing");
   assert.ok(connections.includes("refreshPaymentCapabilities"), "refreshPaymentCapabilities missing from connections.js");
   assert.ok(connections.includes("deposits_enabled === false"), "disabled-deposits gate missing");
   assert.ok(connections.includes("coming_soon"), "coming-soon gate missing");

@@ -46,6 +46,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.sqlite3"))
     monkeypatch.setenv("USER_DATA_ROOT", str(tmp_path / "users"))
     monkeypatch.setenv("AUTH_SECRET", STRONG_SECRET)
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
     for name in (
         "APP_ENV",
         "ENVIRONMENT",
@@ -55,6 +56,14 @@ def client(tmp_path, monkeypatch):
         "AUTH_COOKIE_SECURE",
         "AUTH_SESSION_SECONDS",
         "DATABASE_URL",
+        "PAYMENTS_MODE",
+        "ECOCASH_BASE_URL",
+        "ECOCASH_MERCHANT_ID",
+        "ECOCASH_CALLBACK_SECRET",
+        "CARD_GATEWAY_MODE",
+        "CARD_GATEWAY_BASE_URL",
+        "CARD_GATEWAY_MERCHANT_ID",
+        "CARD_GATEWAY_CALLBACK_SECRET",
     ):
         monkeypatch.delenv(name, raising=False)
     reset_auth_state()

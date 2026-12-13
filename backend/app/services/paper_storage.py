@@ -26,7 +26,7 @@ from app.services.database import (
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _BACKEND_DIR / "data" / "paper_trading.sqlite3"
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 _SCHEMA_SQL = (
     """
@@ -89,6 +89,39 @@ _SCHEMA_SQL = (
         state_version INTEGER NOT NULL DEFAULT 0
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS payment_transactions (
+        provider TEXT NOT NULL,
+        payment_method TEXT NOT NULL DEFAULT 'ecocash' CHECK (payment_method IN ('ecocash', 'card')),
+        reference TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('deposit', 'withdrawal')),
+        amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+        currency TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('pending', 'successful', 'failed', 'cancelled')),
+        mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'live')),
+        client_reference TEXT,
+        provider_event_id TEXT UNIQUE,
+        failure_code TEXT,
+        refund_status TEXT NOT NULL DEFAULT 'none' CHECK (refund_status IN ('none', 'pending', 'successful', 'failed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (provider, reference),
+        UNIQUE (user_id, client_reference)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS payment_events (
+        id INTEGER PRIMARY KEY,
+        provider TEXT NOT NULL,
+        reference TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        from_status TEXT,
+        to_status TEXT,
+        actor TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
 )
 
 # Each key is the version produced by its statements. Migrations are additive and
@@ -123,12 +156,51 @@ _BOT_LEASE_MIGRATION = (
     "ALTER TABLE bot_state ADD COLUMN lease_expires_at TEXT",
     "ALTER TABLE bot_state ADD COLUMN state_version INTEGER NOT NULL DEFAULT 0",
 )
+_PAYMENTS_MIGRATION = (
+    """
+    CREATE TABLE IF NOT EXISTS payment_transactions (
+        provider TEXT NOT NULL,
+        reference TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('deposit', 'withdrawal')),
+        amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+        currency TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('pending', 'successful', 'failed', 'cancelled')),
+        mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'live')),
+        client_reference TEXT,
+        provider_event_id TEXT UNIQUE,
+        failure_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (provider, reference),
+        UNIQUE (user_id, client_reference)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS payment_events (
+        id INTEGER PRIMARY KEY,
+        provider TEXT NOT NULL,
+        reference TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        from_status TEXT,
+        to_status TEXT,
+        actor TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+)
+_PAYMENT_METHODS_MIGRATION = (
+    "ALTER TABLE payment_transactions ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'ecocash' CHECK (payment_method IN ('ecocash', 'card'))",
+    "ALTER TABLE payment_transactions ADD COLUMN refund_status TEXT NOT NULL DEFAULT 'none' CHECK (refund_status IN ('none', 'pending', 'successful', 'failed'))",
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_SQL,
     2: (_ACCOUNT_EPOCH_MIGRATION,),
     3: _IDEMPOTENCY_MIGRATION,
     4: _BOT_STATE_MIGRATION,
     5: _BOT_LEASE_MIGRATION,
+    6: _PAYMENTS_MIGRATION,
+    7: _PAYMENT_METHODS_MIGRATION,
 }
 
 # PostgreSQL schema. A single account row per (user_id, namespace); the SQLite
@@ -205,6 +277,42 @@ _PG_SCHEMA_SQL = (
         lease_expires_at TEXT,
         state_version INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (user_id, namespace)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS payment_transactions (
+        provider TEXT NOT NULL,
+        payment_method TEXT NOT NULL DEFAULT 'ecocash' CHECK (payment_method IN ('ecocash', 'card')),
+        reference TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('deposit', 'withdrawal')),
+        amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+        currency TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('pending', 'successful', 'failed', 'cancelled')),
+        mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'live')),
+        client_reference TEXT,
+        provider_event_id TEXT,
+        failure_code TEXT,
+        refund_status TEXT NOT NULL DEFAULT 'none' CHECK (refund_status IN ('none', 'pending', 'successful', 'failed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (provider, reference),
+        UNIQUE (user_id, client_reference)
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_provider_event ON payment_transactions(provider_event_id) WHERE provider_event_id IS NOT NULL",
+    "ALTER TABLE payment_transactions ADD COLUMN IF NOT EXISTS payment_method TEXT NOT NULL DEFAULT 'ecocash'",
+    "ALTER TABLE payment_transactions ADD COLUMN IF NOT EXISTS refund_status TEXT NOT NULL DEFAULT 'none'",
+    """
+    CREATE TABLE IF NOT EXISTS payment_events (
+        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        provider TEXT NOT NULL,
+        reference TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        from_status TEXT,
+        to_status TEXT,
+        actor TEXT NOT NULL,
+        created_at TEXT NOT NULL
     )
     """,
     # Existing PostgreSQL tables gain the lease/version columns additively.

@@ -335,10 +335,53 @@ export function disconnectOnboarding(options = {}) {
   return requestJson("/api/onboarding/disconnect", { ...options, method: "POST" });
 }
 
-// Payment readiness is informational only: EcoCash is "coming soon" with
-// deposits/withdrawals disabled and no credential is ever sent or collected.
+// Payment readiness for EcoCash and credit/debit card (gateway hosted
+// checkout): live processing stays disabled and no credential is ever sent
+// or collected by Chattrader — no card numbers, CVVs or EcoCash PINs. The
+// transaction endpoints are owner-scoped; a created transaction is only a
+// pending ledger entry until a verified provider callback confirms it.
 export function getPaymentCapabilities(options = {}) {
   return requestJson("/api/payments/capabilities", options);
+}
+
+export function getPaymentTransactions(options = {}) {
+  return requestJson("/api/payments/transactions", options);
+}
+
+export function createPaymentTransaction(payload, options = {}) {
+  return requestJson("/api/payments/transactions", {
+    ...options,
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function cancelPaymentTransaction(reference, options = {}) {
+  return requestJson(
+    `/api/payments/transactions/${encodeURIComponent(reference)}/cancel`,
+    { ...options, method: "POST" }
+  );
+}
+
+export function mockConfirmPaymentTransaction(reference, outcome, options = {}) {
+  return requestJson(
+    `/api/payments/transactions/${encodeURIComponent(reference)}/mock-confirm`,
+    { ...options, method: "POST", body: { outcome } }
+  );
+}
+
+export function requestPaymentRefund(reference, options = {}) {
+  return requestJson(
+    `/api/payments/transactions/${encodeURIComponent(reference)}/refund-request`,
+    { ...options, method: "POST" }
+  );
+}
+
+export function mockConfirmPaymentRefund(reference, outcome, options = {}) {
+  return requestJson(
+    `/api/payments/transactions/${encodeURIComponent(reference)}/mock-confirm-refund`,
+    { ...options, method: "POST", body: { outcome } }
+  );
 }
 
 export function sendChatMessage(payload, options = {}) {

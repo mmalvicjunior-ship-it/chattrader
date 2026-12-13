@@ -2304,7 +2304,7 @@ body[data-active-view="paper"] .floating-trade-button {
   gap: 0.7rem;
 }
 
-/* EcoCash coming-soon panel: informational only — no inputs or actions. */
+/* Payments panel (EcoCash + cards): availability, checkout, history. */
 .payments-panel {
   display: grid;
   gap: 0.7rem;
@@ -2357,6 +2357,124 @@ body[data-active-view="paper"] .floating-trade-button {
   display: grid;
   gap: 0.45rem;
   margin: 0;
+}
+
+.ecocash-status-legend {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0;
+}
+
+/* Shared transaction history: rows, status pills and owner actions. */
+.ecocash-transactions {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.ecocash-transaction-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-alt);
+  padding: 0.6rem 0.8rem;
+}
+
+.ecocash-transaction-reference {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 0.8rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.payment-status {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.12rem 0.55rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.payment-status-pending {
+  border-color: color-mix(in srgb, var(--pending) 35%, var(--border));
+  color: var(--pending);
+}
+
+.payment-status-successful {
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--border));
+  color: var(--ok);
+}
+
+.payment-status-failed {
+  border-color: color-mix(in srgb, var(--error) 35%, var(--border));
+  color: var(--error);
+}
+
+.payment-status-cancelled {
+  color: var(--muted);
+}
+
+/* Checkout: method/amount/currency only — card details stay with the gateway. */
+.payment-checkout {
+  display: grid;
+  gap: 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-alt);
+  padding: 0.8rem;
+}
+
+.payment-method-options {
+  display: grid;
+  gap: 0.45rem;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.payment-method-option {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.7rem;
+  font-weight: 600;
+}
+
+.payment-checkout-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+}
+
+.payment-checkout-field {
+  display: grid;
+  gap: 0.3rem;
+  font-weight: 600;
+}
+
+.payment-checkout-field input {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 0.5rem 0.65rem;
+  font: inherit;
+}
+
+.payment-checkout-start {
+  justify-self: start;
+}
+
+.payment-transaction-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.payment-action {
+  padding: 0.35rem 0.7rem;
 }
 
 .onboarding-completion-summary {

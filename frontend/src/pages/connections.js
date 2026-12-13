@@ -11,7 +11,13 @@ import {
   disconnectProviderAccount,
   getAccountConnections,
   getDerivIntegrationStatus,
+  cancelPaymentTransaction,
+  createPaymentTransaction,
   getPaymentCapabilities,
+  getPaymentTransactions,
+  mockConfirmPaymentRefund,
+  mockConfirmPaymentTransaction,
+  requestPaymentRefund,
   getProviderDirectory,
   getProviderStatus,
   testDerivIntegration,
@@ -1091,29 +1097,385 @@ async function refreshAccountConnections(feedbackText = "") {
   repaintAccountSection(feedbackText);
 }
 
-// EcoCash is coming soon: reflect the backend capability registry when it
-// answers, but the static panel is already honest if it cannot (signed out,
-// offline, or an older backend). This is display-only — no payment action,
-// input or credential is ever offered here.
+// Payments readiness (EcoCash + Visa/Mastercard): reflect the backend
+// capability registry when it answers (coming soon / unavailable / not
+// configured / sandbox-mock), but the static panel is already honest if it
+// cannot (signed out, offline, or an older backend). Checkout collects only a
+// method, amount and currency — card details belong to the gateway's hosted
+// checkout and EcoCash approval to EcoCash's own flow, never to this page.
+// A transaction counts as successful only after a verified provider
+// callback; sandbox buttons below exist only when the backend itself
+// reports sandbox mode, and they move ledger test entries — never balances.
+const PAYMENT_STATUS_LABELS = {
+  pending: "Pending",
+  successful: "Successful",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+const PAYMENT_METHOD_LABELS = {
+  ecocash: "EcoCash",
+  card: "Visa / Mastercard",
+};
+
+const paymentProviderByMethod = {};
+let paymentTransactionsCache = [];
+
+function paymentMethodOfProvider(provider) {
+  if (provider?.payment_method === "card" || provider?.id === "card_gateway") return "card";
+  return "ecocash";
+}
+
+function formatPaymentAmount(transaction) {
+  const cents = Number(transaction?.amount_cents);
+  const amount = Number.isFinite(cents) ? (cents / 100).toFixed(2) : "—";
+  const currency = String(transaction?.currency || "").trim().toUpperCase();
+  return currency ? `${currency} ${amount}` : amount;
+}
+
+function setPaymentCheckoutFeedback(text) {
+  const feedback = document.getElementById("payment-checkout-feedback");
+  if (feedback) feedback.textContent = text;
+}
+
+function selectedPaymentMethod() {
+  const checked = document.querySelector('input[name="payment-method"]:checked');
+  return PAYMENT_METHOD_LABELS[checked?.value] ? checked.value : "ecocash";
+}
+
+function updatePaymentCheckoutAvailability() {
+  const button = document.getElementById("payment-checkout-start");
+  if (!button) return;
+  const method = selectedPaymentMethod();
+  const provider = paymentProviderByMethod[method];
+  const label = PAYMENT_METHOD_LABELS[method];
+  if (provider?.sandbox_enabled === true) {
+    button.disabled = false;
+    button.textContent = "Start sandbox test payment";
+    setPaymentCheckoutFeedback(
+      `${label} sandbox checkout is available for testing only: it creates a pending test transaction. No real payment is taken and no card details or EcoCash credentials are entered here.`
+    );
+  } else {
+    button.disabled = true;
+    button.textContent = "Continue to secure checkout";
+    setPaymentCheckoutFeedback(
+      provider?.configured === true
+        ? `${label} live processing is not activated yet, so no payment can start. Paper-trading balances are simulated and are never funded by payments.`
+        : `Payments are unavailable until an authorised ${label} provider is configured. No payment can start here today.`
+    );
+  }
+}
+
+async function runPaymentAction(action, successText) {
+  setPaymentCheckoutFeedback("Working…");
+  try {
+    await action();
+    setPaymentCheckoutFeedback(successText);
+    await refreshPaymentHistory();
+  } catch (error) {
+    setPaymentCheckoutFeedback(
+      `${error?.message || "The payment action failed."} No payment state changed. Please check the message and try again.`
+    );
+    await refreshPaymentHistory();
+  }
+}
+
+async function startPaymentCheckout() {
+  const method = selectedPaymentMethod();
+  const provider = paymentProviderByMethod[method];
+  const label = PAYMENT_METHOD_LABELS[method];
+  if (provider?.sandbox_enabled !== true) {
+    updatePaymentCheckoutAvailability();
+    return;
+  }
+  const amountInput = document.getElementById("payment-amount");
+  const currencyInput = document.getElementById("payment-currency");
+  const amount = Number(amountInput?.value);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    setPaymentCheckoutFeedback("Enter an amount greater than zero. No payment was started.");
+    return;
+  }
+  const amountCents = Math.round(amount * 100);
+  if (amountCents <= 0) {
+    setPaymentCheckoutFeedback("Enter an amount greater than zero. No payment was started.");
+    return;
+  }
+  const currency = String(currencyInput?.value || "").trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) {
+    setPaymentCheckoutFeedback(
+      "Enter a three-letter currency code (for example USD). No payment was started."
+    );
+    return;
+  }
+  const button = document.getElementById("payment-checkout-start");
+  if (button) button.disabled = true;
+  setPaymentCheckoutFeedback(`Creating your pending ${label} test transaction…`);
+  try {
+    const transaction = await createPaymentTransaction(
+      { payment_method: method, kind: "deposit", amount_cents: amountCents, currency },
+      { timeoutMs: 8000 }
+    );
+    setPaymentCheckoutFeedback(
+      `${label} sandbox checkout created (${transaction.reference}) — pending confirmation. No real payment was taken, and no card details or EcoCash credentials were entered here.`
+    );
+    await refreshPaymentHistory();
+  } catch (error) {
+    setPaymentCheckoutFeedback(
+      `Could not start the ${label} payment: ${error?.message || "request failed."} No payment was taken. Check the amount and try again.`
+    );
+  } finally {
+    updatePaymentCheckoutAvailability();
+  }
+}
+
+function bindPaymentCheckout() {
+  const section = document.getElementById("payment-checkout");
+  if (!section || section.dataset.bound === "true") return;
+  section.dataset.bound = "true";
+  section.querySelectorAll('input[name="payment-method"]').forEach((input) => {
+    input.addEventListener("change", updatePaymentCheckoutAvailability);
+  });
+  document
+    .getElementById("payment-checkout-start")
+    ?.addEventListener("click", () => void startPaymentCheckout());
+}
+
+function paymentActionButton(label, onClick) {
+  const button = make("button", "button button-ghost payment-action", label);
+  button.type = "button";
+  button.addEventListener("click", () => void onClick());
+  return button;
+}
+
+function renderPaymentTransactions(transactions) {
+  const container = document.getElementById("payment-transactions");
+  if (!container) return;
+  const items = Array.isArray(transactions) ? transactions : [];
+  paymentTransactionsCache = items;
+  container.replaceChildren();
+  if (!items.length) {
+    container.append(
+      make(
+        "p",
+        "muted fine-print",
+        "No payment transactions yet. Deposits and withdrawals are unavailable, and nothing here moves real money or your simulated paper-trading balance."
+      )
+    );
+    return;
+  }
+  items.forEach((transaction) => {
+    const status = PAYMENT_STATUS_LABELS[transaction?.status] ? transaction.status : "pending";
+    const method = PAYMENT_METHOD_LABELS[transaction?.payment_method]
+      ? transaction.payment_method
+      : transaction?.provider === "card_gateway"
+        ? "card"
+        : "ecocash";
+    const provider = paymentProviderByMethod[method];
+    const sandboxAvailable = provider?.sandbox_enabled === true && transaction?.mode === "sandbox";
+    const declined = status === "failed" && transaction?.failure_code === "card_declined";
+    const row = make("div", "ecocash-transaction-row payment-transaction-row");
+    const detailParts = [
+      PAYMENT_METHOD_LABELS[method],
+      transaction?.kind === "withdrawal" ? "Withdrawal" : "Deposit",
+      formatPaymentAmount(transaction),
+    ];
+    if (transaction?.mode === "sandbox") detailParts.push("Sandbox mock");
+    if (transaction?.refund_status && transaction.refund_status !== "none") {
+      detailParts.push(`Refund: ${transaction.refund_status}`);
+    }
+    const created = String(transaction?.created_at || "");
+    if (created.slice(4, 5) === "-" && created.slice(7, 8) === "-") {
+      detailParts.push(created.slice(0, 10));
+    }
+    row.append(
+      make("span", "ecocash-transaction-reference", String(transaction?.reference || "—")),
+      make("span", "", detailParts.join(" · ")),
+      make(
+        "span",
+        `payment-status payment-status-${status}`,
+        declined ? "Failed / declined" : PAYMENT_STATUS_LABELS[status]
+      )
+    );
+
+    const actions = make("div", "payment-transaction-actions");
+    const reference = String(transaction?.reference || "");
+    if (reference && status === "pending") {
+      actions.append(
+        paymentActionButton("Cancel", () =>
+          runPaymentAction(
+            () => cancelPaymentTransaction(reference, { timeoutMs: 8000 }),
+            `${reference} cancelled. No money moved.`
+          )
+        )
+      );
+      if (sandboxAvailable) {
+        actions.append(
+          paymentActionButton("Sandbox: succeed", () =>
+            runPaymentAction(
+              () => mockConfirmPaymentTransaction(reference, "successful", { timeoutMs: 8000 }),
+              `${reference} marked successful (sandbox mock only).`
+            )
+          ),
+          paymentActionButton(method === "card" ? "Sandbox: decline" : "Sandbox: fail", () =>
+            runPaymentAction(
+              () =>
+                mockConfirmPaymentTransaction(
+                  reference,
+                  method === "card" ? "declined" : "failed",
+                  { timeoutMs: 8000 }
+                ),
+              `${reference} marked failed (sandbox mock only).`
+            )
+          )
+        );
+      }
+    }
+    if (reference && (status === "failed" || status === "cancelled")) {
+      actions.append(
+        paymentActionButton("Retry payment", () =>
+          runPaymentAction(
+            () =>
+              createPaymentTransaction(
+                {
+                  payment_method: method,
+                  kind: transaction?.kind === "withdrawal" ? "withdrawal" : "deposit",
+                  amount_cents: Number(transaction?.amount_cents),
+                  currency: String(transaction?.currency || ""),
+                },
+                { timeoutMs: 8000 }
+              ),
+            `A new pending ${PAYMENT_METHOD_LABELS[method]} attempt was created.`
+          )
+        )
+      );
+    }
+    if (
+      reference &&
+      method === "card" &&
+      status === "successful" &&
+      (transaction?.refund_status === "none" || transaction?.refund_status === "failed" || !transaction?.refund_status)
+    ) {
+      actions.append(
+        paymentActionButton("Request refund", () =>
+          runPaymentAction(
+            () => requestPaymentRefund(reference, { timeoutMs: 8000 }),
+            `Refund requested for ${reference} — its status is tracked separately.`
+          )
+        )
+      );
+    }
+    if (reference && method === "card" && transaction?.refund_status === "pending" && sandboxAvailable) {
+      actions.append(
+        paymentActionButton("Sandbox: refund succeeds", () =>
+          runPaymentAction(
+            () => mockConfirmPaymentRefund(reference, "successful", { timeoutMs: 8000 }),
+            `Refund for ${reference} marked successful (sandbox mock only).`
+          )
+        ),
+        paymentActionButton("Sandbox: refund fails", () =>
+          runPaymentAction(
+            () => mockConfirmPaymentRefund(reference, "failed", { timeoutMs: 8000 }),
+            `Refund for ${reference} marked failed (sandbox mock only).`
+          )
+        )
+      );
+    }
+    if (actions.childNodes.length) row.append(actions);
+    container.append(row);
+  });
+}
+
+async function refreshPaymentHistory() {
+  try {
+    const history = await getPaymentTransactions({ timeoutMs: 8000 });
+    renderPaymentTransactions(history?.transactions);
+  } catch {
+    // Keep the static history copy; signed-out or offline panels stay honest.
+  }
+}
+
+function applyPaymentProviderState(provider) {
+  const method = paymentMethodOfProvider(provider);
+  paymentProviderByMethod[method] = provider;
+  const prefix = method;
+  const badge = document.getElementById(`${prefix}-status-badge`);
+  const deposits = document.getElementById(`${prefix}-deposits-state`);
+  const withdrawals = document.getElementById(`${prefix}-withdrawals-state`);
+  const connection = document.getElementById(`${prefix}-connection-state`);
+  const methodState = document.getElementById(`${prefix}-method-state`);
+  const disabled = provider.deposits_enabled === false && provider.withdrawals_enabled === false;
+  const configured = provider.configured === true;
+  const sandbox = provider.sandbox_enabled === true || provider.status === "sandbox";
+  const mode = provider.mode || "unavailable";
+  if (badge) {
+    badge.textContent = sandbox
+      ? "Sandbox"
+      : provider.status === "coming_soon"
+        ? "Coming soon"
+        : configured
+          ? "Unavailable"
+          : "Not configured";
+  }
+  if (deposits) deposits.textContent = sandbox ? "Sandbox only" : "Unavailable";
+  if (withdrawals) withdrawals.textContent = sandbox ? "Sandbox only" : "Unavailable";
+  if (methodState) {
+    methodState.textContent = sandbox
+      ? "Sandbox test"
+      : provider.status === "coming_soon"
+        ? "Coming soon"
+        : configured
+          ? "Not activated"
+          : "Unavailable";
+  }
+  if (connection) {
+    connection.textContent = sandbox
+      ? "Sandbox (mock) — no real payments"
+      : mode === "live"
+        ? configured
+          ? "Configured — live processing not activated"
+          : "Not configured"
+        : provider.status === "coming_soon"
+          ? "Not connected"
+          : configured
+            ? "Configured — live processing not activated"
+            : "Not configured";
+  }
+  return disabled;
+}
+
+function describePaymentProvider(provider) {
+  const method = paymentMethodOfProvider(provider);
+  const label = PAYMENT_METHOD_LABELS[method];
+  if (provider.sandbox_enabled === true || provider.status === "sandbox") {
+    return `${label} is in sandbox (mock) mode for development and testing — transactions are test ledger entries only and no real money moves.`;
+  }
+  if (provider.status === "coming_soon") {
+    return method === "card"
+      ? "Visa/Mastercard via an authorised gateway's hosted checkout is coming soon — payments are disabled, and Chattrader never collects card numbers or CVVs."
+      : "EcoCash is coming soon — deposits and withdrawals are disabled, and Chattrader never asks for an EcoCash PIN, password or one-time code.";
+  }
+  return provider.configured === true
+    ? `${label} settings exist, but live processing is not activated — deposits and withdrawals are unavailable.`
+    : `${label} is not configured by the operator — deposits and withdrawals are unavailable.`;
+}
+
 async function refreshPaymentCapabilities() {
-  const status = document.getElementById("ecocash-capability-status");
+  const status =
+    document.getElementById("payments-capability-status") ||
+    document.getElementById("ecocash-capability-status");
   if (!status) return;
   try {
     const payload = await getPaymentCapabilities({ timeoutMs: 8000 });
     const providers = Array.isArray(payload?.providers) ? payload.providers : [];
-    const ecocash = providers.find((item) => item?.id === "ecocash");
-    if (!ecocash) return;
-    const disabled = ecocash.deposits_enabled === false && ecocash.withdrawals_enabled === false;
-    if (ecocash.status === "coming_soon" && disabled) {
-      status.textContent =
-        "Server-verified: EcoCash is coming soon — deposits and withdrawals are disabled, and paper-trading profits are virtual and cannot be withdrawn.";
-      const badge = document.getElementById("ecocash-status-badge");
-      if (badge) badge.textContent = "Coming soon";
-      const deposits = document.getElementById("ecocash-deposits-state");
-      if (deposits) deposits.textContent = "Unavailable";
-      const withdrawals = document.getElementById("ecocash-withdrawals-state");
-      if (withdrawals) withdrawals.textContent = "Unavailable";
-    }
+    const known = providers.filter(
+      (item) => item?.id === "ecocash" || item?.id === "card_gateway"
+    );
+    if (!known.length) return;
+    known.forEach((provider) => applyPaymentProviderState(provider));
+    const descriptions = known.map((provider) => describePaymentProvider(provider));
+    status.textContent = `Server-verified: ${descriptions.join(" ")} Paper-trading profits are virtual and cannot be withdrawn.`;
+    updatePaymentCheckoutAvailability();
+    await refreshPaymentHistory();
   } catch {
     // Keep the static coming-soon copy; a signed-out or offline panel must
     // look exactly as unavailable as a signed-in one.
@@ -1753,6 +2115,7 @@ export function initConnections() {
   renderDirectory();
   refreshProviderDirectory();
   refreshAccountConnections();
+  bindPaymentCheckout();
   refreshPaymentCapabilities();
   ["provider-select", "overview-provider-select", "workspace-provider-select"].forEach((id) => {
     document.getElementById(id)?.addEventListener("change", refreshProviderAccountHint);

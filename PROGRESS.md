@@ -8,12 +8,11 @@ Updated: 2026-12-18
 - Remote: `https://github.com/mmalvicjunior-ship-it/chattrader.git`
 - Current branch: `staging`
 - Base commit before this work: `73c40d704f6eb1b6d01ac8ee81d0c462564cf4f2`
-- Previous verified code commit: `58211edbcd38890a874ff4fb99e8db507eb6ad28`
-- Previous code commit message: `Fix bot schema readiness, market movement validation and provider status labels`
-- Latest verified code commit: `762f7ec82f2f05462287c66ee7494ff25210afa1`
-- Code commit message: `Add isolated owner payment profile and customer payment experience`
-- Latest overall commit recorded before this phase: `e829656759bf6159b1adabe78584896e65422cf6`
-- Push status before this phase: **pushed** with exit code 0 to `origin staging`. Remote `staging` was verified at `e829656759bf6159b1adabe78584896e65422cf6`; local `staging` was clean before the sandbox-provider changes below.
+- Earlier verified code commit: `58211edbcd38890a874ff4fb99e8db507eb6ad28` (`Fix bot schema readiness, market movement validation and provider status labels`)
+- Previous verified code commit: `762f7ec82f2f05462287c66ee7494ff25210afa1` (`Add isolated owner payment profile and customer payment experience`)
+- Latest verified code commit: `a3ff884cc23e30ee2adbfc93f9176694d6c5c781`
+- Code commit message: `Add opt-in Paynow sandbox provider and checkout status flow`
+- Push status: **pushed** with exit code 0 to `origin staging`. Remote `staging` was verified at `a3ff884cc23e30ee2adbfc93f9176694d6c5c781`; local `staging` was clean after the push.
 - Deployment status: **not deployed**. No Vercel deployment, production push, or branch promotion was performed.
 
 The originally active extracted project at `C:\Users\jrmal\Downloads\chattrader-main\chattrader-main` has no `.git` directory. To perform Git work safely, `staging` was cloned into a separate directory and only the verified source, test, and documentation files were transferred explicitly. No local files were overwritten or deleted.
@@ -87,9 +86,10 @@ Executed in `C:\Users\jrmal\Downloads\chattrader-git`:
 - Focused backend regressions: **70 passed, 1 warning** (`test_bot_schema_readiness`, `test_schema_initialization_concurrency`, `test_market_movement_regressions`, `test_market_intelligence`, `test_kraken_integration`).
 - Focused payment-profile backend suite: **7 passed, 1 warning** (`test_payment_profiles`).
 - Focused payment backend suites after the sandbox adapter: **70 passed, 1 warning** (`test_payments_paynow`, `test_payments_ecocash`, `test_payments_cards`, `test_payment_profiles`).
-- Full backend suite after the sandbox adapter: **664 passed, 26 skipped, 1 warning in 287.45s**; 0 failures.
+- Full backend suite after the final URL-validation change: **664 passed, 26 skipped, 1 warning in 283.16s**; 0 failures.
 - Focused frontend sandbox-status suite: **4 passed, 0 failed**.
-- Full frontend suite after the sandbox adapter: **171 passed, 0 failed, 0 skipped**.
+- Full frontend suite after the sandbox adapter and final confirmation: **171 passed, 0 failed, 0 skipped**.
+- One post-push confirmation attempt ran the full backend and frontend suites concurrently; a timing-sensitive live-tick relay test failed once under that CPU contention. The live-tick test then passed 20 repeated focused runs, and both full suites passed again when not run concurrently. No assertion was weakened and no product or test code was changed.
 - Original extracted worktree final verification before transfer: backend **644 passed, 26 skipped**; frontend **162 passed**; focused verification **10 passed**; WebSocket repeat verification **10 passed**.
 - The only warning is the existing Starlette/httpx `TestClient` deprecation warning.
 
@@ -127,4 +127,4 @@ Executed in `C:\Users\jrmal\Downloads\chattrader-git`:
 
 ## Next recommended task
 
-Commit and push this verified sandbox-provider phase to `origin staging`, then run the isolated Neon PostgreSQL suite. No production deployment or live payment activation should occur without separate explicit approval.
+Run the isolated Neon PostgreSQL suite, then verify the opt-in Paynow adapter against the authorised test integration using local environment variables only. No production deployment or live payment activation should occur without separate explicit approval.

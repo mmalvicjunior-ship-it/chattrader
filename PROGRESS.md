@@ -8,10 +8,12 @@ Updated: 2026-12-18
 - Remote: `https://github.com/mmalvicjunior-ship-it/chattrader.git`
 - Current branch: `staging`
 - Base commit before this work: `73c40d704f6eb1b6d01ac8ee81d0c462564cf4f2`
-- Latest verified code commit: `58211edbcd38890a874ff4fb99e8db507eb6ad28`
-- Code commit message: `Fix bot schema readiness, market movement validation and provider status labels`
-- Latest overall commit: `24e2e98f7b39a601555672f4adb57d77b82bc7cf`
-- Push status: **pushed** with exit code 0 to `origin staging`. The earlier `Missing or invalid credentials.` and transient `Could not resolve host: github.com` errors did not recur on the final verified push. Remote `staging` now points to `24e2e98f7b39a601555672f4adb57d77b82bc7cf`; `git status` reports no divergence.
+- Previous verified code commit: `58211edbcd38890a874ff4fb99e8db507eb6ad28`
+- Previous code commit message: `Fix bot schema readiness, market movement validation and provider status labels`
+- Latest verified code commit: `762f7ec82f2f05462287c66ee7494ff25210afa1`
+- Code commit message: `Add isolated owner payment profile and customer payment experience`
+- Latest overall commit before this progress update: `762f7ec82f2f05462287c66ee7494ff25210afa1`
+- Push status: **local only at this point** — the owner/customer payment work is committed on `staging` and ready for the verified non-interactive push to `origin staging`. Earlier authenticated pushes succeeded with exit code 0.
 - Deployment status: **not deployed**. No Vercel deployment, production push, or branch promotion was performed.
 
 The originally active extracted project at `C:\Users\jrmal\Downloads\chattrader-main\chattrader-main` has no `.git` directory. To perform Git work safely, `staging` was cloned into a separate directory and only the verified source, test, and documentation files were transferred explicitly. No local files were overwritten or deleted.

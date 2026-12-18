@@ -9,9 +9,10 @@ Updated: 2026-12-18
 - Current branch: `staging`
 - Base commit before this work: `73c40d704f6eb1b6d01ac8ee81d0c462564cf4f2`
 - Latest verified code commit: `58211edbcd38890a874ff4fb99e8db507eb6ad28`
-- Commit message: `Fix bot schema readiness, market movement validation and provider status labels`
-- Push status: **blocked** — the completed push attempt reported `Missing or invalid credentials.` from Git credential manager, then `fatal: unable to access ... Could not resolve host: github.com` after the hung credential process was stopped. The DNS failure was transient: a subsequent read-only `git ls-remote --heads origin staging` succeeded and still shows remote `staging` at `73c40d704f6eb1b6d01ac8ee81d0c462564cf4f2`. No stored GitHub credential, token, or GitHub CLI session is available locally.
-- Deployment status: **not deployed**. No production push, Vercel deployment, or branch promotion was performed.
+- Code commit message: `Fix bot schema readiness, market movement validation and provider status labels`
+- Latest overall commit: `24e2e98f7b39a601555672f4adb57d77b82bc7cf`
+- Push status: **pushed** with exit code 0 to `origin staging`. The earlier `Missing or invalid credentials.` and transient `Could not resolve host: github.com` errors did not recur on the final verified push. Remote `staging` now points to `24e2e98f7b39a601555672f4adb57d77b82bc7cf`; `git status` reports no divergence.
+- Deployment status: **not deployed**. No Vercel deployment, production push, or branch promotion was performed.
 
 The originally active extracted project at `C:\Users\jrmal\Downloads\chattrader-main\chattrader-main` has no `.git` directory. To perform Git work safely, `staging` was cloned into a separate directory and only the verified source, test, and documentation files were transferred explicitly. No local files were overwritten or deleted.
 
@@ -76,19 +77,18 @@ Executed in `C:\Users\jrmal\Downloads\chattrader-git`:
 
 ## Outstanding work
 
-1. Authenticate Git pushing (stored credential, PAT via secure local config, or GitHub CLI), then push the verified `staging` commit.
-2. Run PostgreSQL tests against an isolated Neon staging database using a temporary schema and per-test cleanup.
-3. Perform authenticated Paynow sandbox verification using local environment variables only.
-4. Perform authenticated EcoCash sandbox verification using local environment variables only.
-5. Repeat production integration and data-integrity checks after deployment approval.
+1. Run PostgreSQL tests against an isolated Neon staging database using a temporary schema and per-test cleanup.
+2. Perform authenticated Paynow sandbox verification using local environment variables only.
+3. Perform authenticated EcoCash sandbox verification using local environment variables only.
+4. Repeat production integration and data-integrity checks after deployment approval.
 
 ## Required credentials or external actions
 
-- GitHub push authentication: secure local Git credential or GitHub CLI login. Do not paste credentials into chat.
 - Neon staging DSN for an isolated disposable schema.
 - Paynow and EcoCash sandbox credentials in local environment variables only.
 - Separate explicit approval before any production deployment.
+- No further GitHub authentication action is required for the current verified push.
 
 ## Next recommended task
 
-After Git authentication is restored, push commit `58211ed` to `staging`, then run the isolated Neon PostgreSQL suite. No production deployment should occur without separate explicit approval.
+Run the isolated Neon PostgreSQL suite. No production deployment should occur without separate explicit approval.

@@ -12,7 +12,7 @@ Updated: 2026-12-18
 - Previous verified code commit: `762f7ec82f2f05462287c66ee7494ff25210afa1` (`Add isolated owner payment profile and customer payment experience`)
 - Latest verified code commit: `a3ff884cc23e30ee2adbfc93f9176694d6c5c781`
 - Code commit message: `Add opt-in Paynow sandbox provider and checkout status flow`
-- Push status: **pushed** with exit code 0 to `origin staging`. Remote `staging` was verified at `a3ff884cc23e30ee2adbfc93f9176694d6c5c781`; local `staging` was clean after the push.
+- Push status: **pushed** with exit code 0 to `origin staging`. The sandbox code push was verified remotely at `a3ff884cc23e30ee2adbfc93f9176694d6c5c781`, and the subsequent report-only update was pushed as well; local `staging` was clean after each push.
 - Deployment status: **not deployed**. No Vercel deployment, production push, or branch promotion was performed.
 
 The originally active extracted project at `C:\Users\jrmal\Downloads\chattrader-main\chattrader-main` has no `.git` directory. To perform Git work safely, `staging` was cloned into a separate directory and only the verified source, test, and documentation files were transferred explicitly. No local files were overwritten or deleted.

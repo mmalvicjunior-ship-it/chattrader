@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: chattrader-backend
+    env: python
+    plan: free
+    rootDir: backend
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+    healthCheckPath: "/api/health"
+    autoDeploy: true
+    env:
+      - key: DATABASE_URL
+        value: ""  # Neon PostgreSQL DSN with sslmode=require; set in Render Dashboard
+      - key: AUTH_SECRET
+        value: ""  # Random >=32 char secret; set in Render Dashboard
+      - key: AUTH_COOKIE_SECURE
+        value: "true"  # Must be true in production
+      - key: CORS_ORIGINS
+        value: ""  # Comma‑separated HTTPS origins; set in Render Dashboard
+      - key: TRUSTED_PROXY_IPS
+        value: ""  # Space‑separated IPs; leave empty for direct Render ingress
+      - key: AUTH_RENDER_PROXY_MODE
+        value: "true"  # Opt‑in Render proxy mode (recommended on Render)
+      - key: PAYMENTS_MODE
+        value: "sandbox"  # Keep payment integrations sandbox/mock‑only

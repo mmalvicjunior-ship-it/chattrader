@@ -329,6 +329,26 @@ def reset_paper_schema_cache() -> None:
     _paper_schema.reset()
 
 
+def ensure_schema_initialized() -> None:
+    """Make the active database/schema ready for paper/bot access.
+
+    Every ``connect()`` call already runs the idempotent, advisory-locked DDL
+    before it yields a connection, so this is a deliberate startup barrier:
+    long-lived bot workers call it once before they discover accounts or claim
+    a lease, and the API calls it during lifespan. It never resets or drops
+    anything — it only runs ``CREATE ... IF NOT EXISTS`` and additive
+    ``ALTER ... ADD COLUMN IF NOT EXISTS`` statements. With the SQLite default
+    each per-user file is initialized when it is first opened, so there is
+    nothing to prepare globally here.
+    """
+    if not using_postgres():
+        return
+    with connect() as _connection:
+        # Entering connect() is the initialization: it calls
+        # _paper_schema.ensure(_PG_SCHEMA_SQL, connection) before yielding.
+        return None
+
+
 def utc_now() -> str:
     """Consistent UTC ISO-8601 timestamp used by every persisted record."""
     return datetime.now(timezone.utc).isoformat()

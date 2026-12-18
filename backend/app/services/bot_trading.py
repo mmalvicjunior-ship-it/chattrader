@@ -2067,8 +2067,13 @@ class AutomatedPaperTradingService:
         except Exception as error:  # keep the loop bounded and explain failures
             with self._lock:
                 if self._session is worker.session and self._status in ACTIVE_STATUSES:
+                    # Record the full, sanitized exception detail (for a
+                    # PostgreSQL UndefinedTable this names the missing table and
+                    # the failing SQL operation) instead of only its class name.
+                    # The bot still stops instead of retrying indefinitely.
                     self._error_locked(
-                        f"Unexpected bot error: {type(error).__name__}. "
+                        f"Unexpected bot error: {type(error).__name__}: "
+                        f"{_safe_detail(error)}. "
                         "The bot stopped instead of retrying indefinitely.",
                         session=worker.session,
                     )

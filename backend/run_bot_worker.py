@@ -26,7 +26,7 @@ from app.services.bot_worker import (
     discover_sqlite_scopes,
 )
 from app.services.database import using_postgres, validate_database_url
-from app.services.paper_storage import load_bot_state_record
+from app.services.paper_storage import ensure_schema_initialized, load_bot_state_record
 from app.services.user_services import resolve_user_data_root
 
 
@@ -52,6 +52,12 @@ def main() -> None:
 
     if using_postgres():
         validate_database_url()
+
+    # Complete all additive schema initialization before the worker ever
+    # discovers scopes, claims a bot_state lease, or reads/writes a ledger.
+    # A missing bot_state (or a pre-v5 one missing its lease columns) used to
+    # surface as an UndefinedTable error inside the bot's run loop.
+    ensure_schema_initialized()
 
     scope = _single_scope(args.user_id, args.db_path)
     if scope is not None:

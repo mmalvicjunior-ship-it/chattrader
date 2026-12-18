@@ -80,6 +80,45 @@ KRAKEN_WS_SYMBOLS: dict[str, str] = {
     "LINKUSD": "LINK/USD",
 }
 
+def accepted_result_keys(symbol: str) -> tuple[str, ...]:
+    """Provider response keys that are known to belong to one curated symbol.
+
+    A response key must be matched explicitly. Accepting "whichever single
+    non-'last' key came back" silently paired one asset's candles with a
+    different symbol (and could mix USD and USDT price bases). The REST pair,
+    its slash form and the v2 WebSocket/display pair are the only documented
+    aliases for a curated Chattrader symbol.
+    """
+    normalized = (symbol or "").strip().upper()
+    rest_pair = KRAKEN_REST_PAIRS.get(normalized, normalized)
+    candidates = [
+        KRAKEN_WS_SYMBOLS.get(normalized, ""),
+        f"{rest_pair[:3]}/{rest_pair[3:]}" if "/" not in rest_pair else rest_pair,
+        rest_pair,
+    ]
+    keys: list[str] = []
+    for candidate in candidates:
+        if candidate and candidate not in keys:
+            keys.append(candidate)
+    return tuple(keys)
+
+
+def resolve_result_key(symbol: str, result: dict[str, Any]) -> str:
+    """Return the one response key that provably belongs to ``symbol``."""
+    pairs = [key for key in result if key != "last"]
+    if len(pairs) != 1:
+        # No pair, or more than one: the response is not an unambiguous
+        # answer to a single-symbol request.
+        raise KrakenError("Provider response did not match the requested symbol.")
+    key = pairs[0]
+    if key in accepted_result_keys(symbol):
+        return key
+    raise KrakenError(
+        "Provider response did not match the requested symbol "
+        f"({key} is not a known alias for {symbol}). No substitute was used."
+    )
+
+
 RANGE_SECONDS = {
     "1d": 86_400,
     "5d": 432_000,
@@ -368,6 +407,19 @@ def requested_candle_count(interval: str, range_: str) -> int:
     return max(MIN_CANDLE_COUNT, min(MAX_CANDLES, needed))
 
 
+def range_start_epoch(range_: str, *, now: float | None = None) -> int:
+    """Inclusive UTC epoch start for a requested history range.
+
+    Kraken's OHLC endpoint otherwise ignores "range" and returns up to 720
+    candles regardless of what the caller asked for. Sending ``since`` and
+    trimming the response keeps every consumer on the same, labelled window.
+    """
+    seconds = RANGE_SECONDS.get(range_, RANGE_SECONDS["6mo"])
+    reference = time.time() if now is None else float(now)
+    # One second of slack keeps the boundary candle that ``since`` excludes.
+    return int(reference - seconds - 1)
+
+
 def candles_to_frame(candles: Any) -> pd.DataFrame:
     """Validate Kraken OHLC rows and convert to Chattrader's frame format."""
     if not isinstance(candles, list) or not candles:
@@ -426,11 +478,16 @@ def request_candles(
         raise KrakenError("Provider does not support that timeframe.")
 
     pair = KRAKEN_REST_PAIRS[normalized]
+    start_epoch = range_start_epoch(range_)
     query = urllib.parse.urlencode(
         {
             "pair": pair,
             "interval": SUPPORTED_INTERVALS[interval],
             "assetVersion": 1,
+            # Without ``since`` Kraken ignores the requested range and returns
+            # its full 720-candle history, which previously made a "1mo" move
+            # display a ~2-year price change.
+            "since": start_epoch,
         }
     )
     request = urllib.request.Request(
@@ -474,26 +531,35 @@ def request_candles(
     if not isinstance(result, dict):
         raise KrakenError("Provider response could not be parsed.")
 
-    expected_key = KRAKEN_WS_SYMBOLS[normalized]
-    candles = result.get(expected_key)
-    if candles is None:
-        keys = [key for key in result if key != "last"]
-        if len(keys) == 1:
-            candles = result[keys[0]]
-        else:
-            raise KrakenError("Provider response did not match the requested symbol.")
+    # Match the response key against the requested symbol explicitly. A
+    # silently accepted "single other key" could be a different asset or a
+    # different quote currency (USD vs USDT), producing a plausible-looking
+    # but meaningless price base.
+    key = resolve_result_key(normalized, result)
+    candles = result[key]
     frame = candles_to_frame(candles)
+    # Defensive trim: a provider change must never silently widen the labelled
+    # window again. The frame index is naive UTC (see candles_to_frame).
+    start = pd.to_datetime(start_epoch, unit="s", utc=True).tz_localize(None)
+    frame = frame.loc[frame.index >= start].copy(deep=True)
+    if frame.empty:
+        raise KrakenError(
+            "Provider returned no candles inside the requested historical window."
+        )
     count = requested_candle_count(interval, range_)
-    record_success(normalized, len(frame))
+    received = len(frame)
+    record_success(normalized, received)
+    window_start = frame.index[0].isoformat()
+    window_end = frame.index[-1].isoformat()
     history_note = (
-        f"Kraken REST returns up to {MAX_CANDLES} recent candles, so long ranges "
-        "may contain less history than requested. The newest row is the current, "
-        "not-yet-committed candle."
+        f"Kraken OHLC candles from {window_start} to {window_end} UTC for the "
+        f"requested {range_} window ({received} candles). The newest row may be "
+        "the current, not-yet-committed candle."
     )
     return KrakenCandleResult(
         frame=frame,
         requested_count=count,
-        received_count=len(frame),
+        received_count=received,
         history_note=history_note,
     )
 

@@ -430,7 +430,9 @@ function joinSummaries(items) {
 
 const CONNECTION_LABELS = {
   connected: "Connected (verified)",
-  not_tested: "Not tested",
+  // This badge reports live-feed verification only. Historical data can be
+  // loaded without a Test connection request having succeeded here.
+  not_tested: "Not tested (live feed)",
   stale: "Stale",
   checking: "Checking",
   requires_credentials: "Requires credentials",

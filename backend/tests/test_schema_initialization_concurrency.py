@@ -61,6 +61,9 @@ class _FakePgServer:
         # a schema context that diverges from a warm in-process cache
         # (recreated schema, lost session search_path, dropped tables).
         self.tables: set[str] = set()
+        # Columns added by additive ALTERs. Models information_schema.columns
+        # for the schema the fake connection resolves to.
+        self.columns: set[tuple[str, str]] = set()
 
 
 class _FakePgConnection:
@@ -97,6 +100,18 @@ class _FakePgConnection:
             with self._server.counter_lock:
                 present = sorted(wanted & self._server.tables)
             return _FakeCursor(rows=[{"tablename": name} for name in present])
+        if "information_schema.columns" in sql:
+            # Additive-column presence probe.
+            if self._fail_on_probe:
+                raise RuntimeError("simulated probe failure")
+            with self._server.counter_lock:
+                present = sorted(self._server.columns)
+            return _FakeCursor(
+                rows=[
+                    {"table_name": table, "column_name": column}
+                    for table, column in present
+                ]
+            )
         self._ddl_seen += 1
         if self._fail_on_ddl is not None and self._ddl_seen == self._fail_on_ddl:
             raise RuntimeError("simulated DDL failure")
@@ -114,6 +129,16 @@ class _FakePgConnection:
             self._server.active_ddl -= 1
             if match:
                 self._server.tables.add(match.group(1).lower())
+            alter = re.search(
+                r'ALTER\s+TABLE\s+"?(\w+)"?\s+ADD\s+COLUMN\s+'
+                r'(?:IF\s+NOT\s+EXISTS\s+)?"?(\w+)"?',
+                sql,
+                re.IGNORECASE,
+            )
+            if alter:
+                self._server.columns.add(
+                    (alter.group(1).lower(), alter.group(2).lower())
+                )
         return _FakeCursor()
 
     def _release(self) -> None:
@@ -299,3 +324,60 @@ def test_sqlite_provider_store_concurrent_initialize_and_upsert(tmp_path, monkey
             f"DRV{100000 + index}"
         )
     assert store.list_for_user(9999) == []
+
+
+_DDL_WITH_COLUMN = (
+    "CREATE TABLE IF NOT EXISTS bot_state (payload TEXT NOT NULL)",
+    "ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS state_version INTEGER NOT NULL DEFAULT 0",
+)
+
+
+def test_ensure_heals_missing_additive_column_after_cache_warm():
+    """Regression: a pre-upgrade table with a missing column must be healed.
+
+    A table-only probe reports the schema as initialized and lets a warm cache
+    skip the additive ALTER. For ``bot_state`` that left the lease/version
+    columns absent, and the bot hit a database error instead of starting. The
+    readiness probe must notice the missing column and rerun the idempotent
+    DDL without touching existing rows.
+    """
+    server = _FakePgServer()
+    initializer = SchemaInitializer("paper")
+    connection = _FakePgConnection(server)
+
+    initializer.ensure(_DDL_WITH_COLUMN, connection)
+    assert server.tables == {"bot_state"}
+    assert server.columns == {("bot_state", "state_version")}
+    ddl_after_cold = server.ddl_statements
+
+    # Production shape: the older table survives but the new column is gone.
+    server.columns.clear()
+    initializer.ensure(_DDL_WITH_COLUMN, connection)
+    assert ("bot_state", "state_version") in server.columns
+    assert server.ddl_statements > ddl_after_cold
+
+
+def test_paper_schema_probe_detects_dropped_bot_state_and_missing_columns():
+    """The real paper DDL is checked table-by-table and column-by-column."""
+    from app.services.paper_storage import _PG_SCHEMA_SQL
+
+    server = _FakePgServer()
+    initializer = SchemaInitializer("paper")
+    connection = _FakePgConnection(server)
+
+    initializer.ensure(_PG_SCHEMA_SQL, connection)
+    assert "bot_state" in server.tables
+    expected = initializer._expected_columns(_PG_SCHEMA_SQL)
+    assert ("bot_state", "owner_id") in expected
+    assert expected <= server.columns
+
+    # Simulate the production failure: the table vanishes while the process
+    # cache is warm, and the ledger tables remain untouched.
+    server.tables.discard("bot_state")
+    server.columns = {
+        pair for pair in server.columns if pair[0] != "bot_state"
+    }
+    initializer.ensure(_PG_SCHEMA_SQL, connection)
+    assert "bot_state" in server.tables
+    assert expected <= server.columns
+    assert {"accounts", "positions", "trades"} <= server.tables

@@ -2266,26 +2266,32 @@ function renderOverviewProviderStatus() {
     const selected = params.provider === id;
     const marketConfirmed = providerMarketConfirmed(id);
     const tickConfirmed = providerTickConfirmed(id);
-    const confirmed = backendStatus === "connected" || marketConfirmed || tickConfirmed;
-    const latestCandidates = [
-      streaming.last_success_at,
-      data?.last_success_at,
-      marketConfirmed ? state.market?.fetched_at : null,
-      tickConfirmed ? state.liveTick?.received_at : null,
-    ].filter(Boolean);
-    const latest = latestCandidates.reduce(
+    // Historical candles loading is NOT a live-feed verification. Keep the two
+    // concepts separate so this card can never claim a live connection just
+    // because a public historical snapshot was returned.
+    const liveVerified = backendStatus === "connected" || tickConfirmed;
+    const latestOf = (values) => values.filter(Boolean).reduce(
       (acc, value) => (!acc || String(value) > String(acc) ? value : acc),
       null
     );
+    // A live verification timestamp and a historical snapshot timestamp are
+    // different successes; never let the latter masquerade as a live update.
+    const liveLatest = latestOf([
+      streaming.last_success_at,
+      data?.last_success_at,
+      tickConfirmed ? state.liveTick?.received_at : null,
+    ]);
+    const historicalLatest = marketConfirmed ? state.market?.fetched_at : null;
 
     let badgeLabel = "Checking";
     let badgeKind = "pending";
-    if (!data && !confirmed) {
+    if (!data && !liveVerified) {
       badgeLabel = "Checking";
     } else if (backendStatus === "stale" && !tickConfirmed) {
       badgeLabel = "Stale";
-    } else if (confirmed) {
-      badgeLabel = "Verified";
+    } else if (liveVerified) {
+      // Only a real read-only request or an accepted live tick earns this.
+      badgeLabel = "Live verified";
       badgeKind = "ok";
     } else if (backendStatus === "not_tested") {
       badgeLabel = "Not tested";
@@ -2300,21 +2306,24 @@ function renderOverviewProviderStatus() {
     setBadge(`overview-${id}-connection`, badgeLabel, badgeKind);
 
     let availability = "Checking…";
-    if (data || confirmed) {
+    if (data || liveVerified || marketConfirmed) {
       if (backendStatus === "stale" && !tickConfirmed) {
-        availability = "Stale — last successful update shown below; latest verification failed";
-      } else if (!confirmed) {
-        availability = backendStatus === "unavailable"
-          ? "Unavailable — last verification failed"
+        availability = "Stale live feed — last successful update shown below; latest verification failed";
+      } else if (!liveVerified) {
+        const liveReason = backendStatus === "unavailable"
+          ? "Unavailable — last live verification failed"
           : backendStatus === "requires_credentials"
             ? "Requires credentials"
             : backendStatus === "planned"
               ? "Planned"
               : "Not verified in this server instance yet";
+        availability = marketConfirmed
+          ? `Historical data: Public candles received in this session; live connection ${liveReason}`
+          : `Live connection ${liveReason}; historical data availability is reported separately`;
       } else if (tickConfirmed) {
         availability = "Live ticks arriving on this chart";
       } else if (marketConfirmed) {
-        availability = "Public candles received in this session";
+        availability = "Live feed verified; historical candles also available in this session";
       } else if (streaming.active && capabilities.live_ticks) {
         availability = "Backend stream active; no tick received in this tab";
       } else if (capabilities.historical_candles) {
@@ -2332,9 +2341,13 @@ function renderOverviewProviderStatus() {
     );
     setText(
       `overview-${id}-updated`,
-      latest ? formatUtcShort(latest) : "No update recorded"
+      liveLatest
+        ? `${formatUtcShort(liveLatest)} (live verification)`
+        : historicalLatest
+          ? `${formatUtcShort(historicalLatest)} (historical snapshot only)`
+          : "No update recorded"
     );
-    setText(`overview-${id}-selected`, selected ? "Selected for chart" : "Not selected");
+    setText(`overview-${id}-selected`, selected ? "Selected chart provider" : "Not selected");
   }
 }
 
@@ -3029,7 +3042,9 @@ function renderOverviewIntelligence() {
             ? "unavailable"
             : "partial";
         const reason = entry.reasons.length ? ` — ${clipText(entry.reasons.join("; "), 90, "")}` : "";
-        return `${entry.label}: ${entry.loaded}/${total} loaded (${outcome})${reason}`;
+        // This is historical-snapshot availability only; it says nothing
+        // about a live-feed connection being tested in this server instance.
+        return `${entry.label}: ${entry.loaded}/${total} historical snapshots loaded (${outcome})${reason}`;
       })
       : [],
     "Provider results appear after the first snapshot."

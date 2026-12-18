@@ -38,6 +38,7 @@ from app.api import payments as payments_api
 from app.services.bot_trading import bot as legacy_bot
 from app.services.database import using_postgres
 from app.services.demo_simulation import demo_simulation as legacy_demo_simulation
+from app.services.paper_storage import ensure_schema_initialized
 from app.services.provider_connections import get_provider_connection_store
 from app.services.user_onboarding import get_user_onboarding_store
 from app.services.user_services import (
@@ -51,6 +52,9 @@ async def lifespan(_app: FastAPI):
     """Validate storage, then stop local workers cleanly when the app exits."""
     validate_auth_configuration()
     initialize_user_data_root()
+    # Paper/bot tables (including bot_state and its lease columns) must be
+    # ready before any per-user bot service is created or started.
+    ensure_schema_initialized()
     get_auth_store().initialize()
     # Additive masked-connection registry; existing auth data is preserved.
     get_provider_connection_store().initialize()

@@ -261,6 +261,17 @@ _CREATE_TABLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Additive column migrations must be part of the readiness check too. A table
+# created by an older deployment can already exist while a later-added column
+# (the bot-state lease/version columns are the production example) is absent.
+# Checking only table names let a warm cache skip the ALTER statements, so the
+# bot later failed against a schema that looked initialized but was not.
+_ADD_COLUMN_RE = re.compile(
+    r"ALTER\s+TABLE\s+\"?(?P<table>[A-Za-z_][A-Za-z0-9_]*)\"?\s+"
+    r"ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?\"?(?P<column>[A-Za-z_][A-Za-z0-9_]*)\"?",
+    re.IGNORECASE,
+)
+
 
 class SchemaInitializer:
     """Run idempotent DDL once per process/database/schema.
@@ -284,11 +295,14 @@ class SchemaInitializer:
     long-lived worker — a cache hit must not skip the DDL or queries
     fail with ``UndefinedTable``. A cache hit therefore re-verifies, on
     the very connection about to serve queries, that every table the DDL
-    creates actually exists in the schema that connection resolves to
-    (``current_schema()``); if any is missing, the idempotent DDL runs
-    again and heals the schema in place. Existing rows are never
-    touched: every statement is ``CREATE ... IF NOT EXISTS`` or an
-    additive ``ALTER ... ADD COLUMN IF NOT EXISTS``.
+    creates — and every column its additive ALTERs add — exists in the
+    schema that connection resolves to (``current_schema()``); if any is
+    missing, the idempotent DDL runs again and heals the schema in place.
+    This also heals a pre-upgrade ``bot_state`` (table present, lease or
+    version column absent) that a table-only probe would have skipped.
+    Existing rows are never touched: every statement is
+    ``CREATE ... IF NOT EXISTS`` or an additive
+    ``ALTER ... ADD COLUMN IF NOT EXISTS``.
     """
 
     def __init__(self, lock_name: str = "shared") -> None:
@@ -309,6 +323,32 @@ class SchemaInitializer:
             for match in _CREATE_TABLE_RE.finditer(statement):
                 tables.add(match.group("table").lower())
         return tables
+
+    @staticmethod
+    def _expected_columns(
+        statements: tuple[str, ...],
+    ) -> set[tuple[str, str]]:
+        """``(table, column)`` pairs added by additive ALTER statements."""
+        pairs: set[tuple[str, str]] = set()
+        for statement in statements:
+            for match in _ADD_COLUMN_RE.finditer(statement):
+                pairs.add(
+                    (match.group("table").lower(), match.group("column").lower())
+                )
+        return pairs
+
+    @staticmethod
+    def _column(value: Any, key: str) -> Any:
+        """Read a column from a dict or tuple row without assuming a row type."""
+        if isinstance(value, dict):
+            return value.get(key)
+        try:
+            return value[key]
+        except Exception:
+            try:
+                return value[0]
+            except Exception:
+                return None
 
     def _tables_present(
         self, statements: tuple[str, ...], connection: PgConnection
@@ -339,21 +379,57 @@ class SchemaInitializer:
             return False
         found: set[str] = set()
         for row in rows or []:
-            if isinstance(row, dict):
-                value = row.get("tablename")
-            else:
-                try:
-                    value = row["tablename"]
-                except Exception:
-                    value = row[0]
+            value = self._column(row, "tablename")
             if value:
                 found.add(str(value).lower())
         return expected <= found
 
+    def _columns_present(
+        self, statements: tuple[str, ...], connection: PgConnection
+    ) -> bool:
+        """True when columns added by additive ALTERs exist in this schema.
+
+        Complements :meth:`_tables_present`: a pre-upgrade ``bot_state`` table
+        can exist while its lease/version columns do not. A warm cache must
+        still rerun the idempotent ALTERs in that case instead of letting the
+        bot fail later with an undefined-column/table error.
+        """
+        expected = self._expected_columns(statements)
+        if not expected:
+            return True
+        try:
+            # Read the schema's columns and compare in Python: passing a list
+            # of (table, column) tuples to a SQL IN clause is not portable
+            # across psycopg adaptations, and the catalog is small.
+            rows = connection.execute(
+                "SELECT table_name, column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema()"
+            ).fetchall()
+        except Exception:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            return False
+        found: set[tuple[str, str]] = set()
+        for row in rows or []:
+            table = self._column(row, "table_name")
+            column = self._column(row, "column_name")
+            if table and column:
+                found.add((str(table).lower(), str(column).lower()))
+        return expected <= found
+
+    def _schema_satisfies(
+        self, statements: tuple[str, ...], connection: PgConnection
+    ) -> bool:
+        return self._tables_present(statements, connection) and self._columns_present(
+            statements, connection
+        )
+
     def ensure(self, statements: tuple[str, ...], connection: PgConnection) -> None:
         key = database_key()
         with self._lock:
-            if key in self._done and self._tables_present(statements, connection):
+            if key in self._done and self._schema_satisfies(statements, connection):
                 return
             try:
                 connection.execute(

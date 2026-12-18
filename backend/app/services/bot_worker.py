@@ -37,6 +37,7 @@ from app.services.bot_trading import (
 )
 from app.services.database import using_postgres
 from app.services.paper_storage import (
+    ensure_schema_initialized,
     list_bot_state_scopes,
     load_bot_state_record,
 )
@@ -132,6 +133,10 @@ class BotWorkerSupervisor:
         self._managed: dict[tuple[int, str, str], AutomatedPaperTradingService] = {}
         self._lock = threading.Lock()
         self.stop_event = threading.Event()
+        # One startup barrier before any scope is discovered or claimed; the
+        # DDL is idempotent, so a long-lived worker heals a schema changed
+        # while it slept without dropping or rewriting existing rows.
+        self._schema_ready = False
 
     @property
     def managed_scopes(self) -> set[tuple[int, str, str]]:
@@ -167,6 +172,12 @@ class BotWorkerSupervisor:
         """One discovery/claim pass. Returns the number of scopes now managed."""
         if self.stop_event.is_set():
             return len(self.managed_scopes)
+        if not self._schema_ready:
+            # Required tables/columns must exist before the bot reads bot_state
+            # or the paper ledger. Fail loudly here rather than letting a
+            # query-time UndefinedTable stop an already-running bot loop.
+            ensure_schema_initialized()
+            self._schema_ready = True
         self._cleanup_finished_locked()
         try:
             scopes = self._scopes_provider()

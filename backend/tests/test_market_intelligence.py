@@ -32,10 +32,11 @@ PROVIDER_NAMES = {
 }
 
 
-def make_frame(base: float) -> pd.DataFrame:
-    values = [base + index * 0.25 for index in range(40)]
+def make_frame(base: float, periods: int = 40) -> pd.DataFrame:
+    values = [base + index * 0.25 for index in range(periods)]
+    # End two days back so the final daily candle is conservatively complete.
     index = pd.date_range(
-        end=pd.Timestamp.now(tz="UTC").floor("D"),
+        end=pd.Timestamp.now(tz="UTC").floor("D") - pd.Timedelta(days=2),
         periods=len(values),
         freq="D",
         name="time",

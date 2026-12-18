@@ -31,7 +31,11 @@ EXPECTED_KRAKEN_WS_PAIRS = {
 
 
 @pytest.fixture(autouse=True)
-def reset_kraken_state():
+def reset_kraken_state(monkeypatch):
+    # Fixture candles use fixed 2025 epochs. Pin the range window so these
+    # tests stay deterministic and do not drift with the wall clock; the
+    # range-limiting behaviour itself is covered in the movement regressions.
+    monkeypatch.setattr(kraken_client, "range_start_epoch", lambda range_: 1_700_000_000)
     market_data._market_cache.clear()
     market_data._cache_inflight.clear()
     with kraken_client._status_lock:

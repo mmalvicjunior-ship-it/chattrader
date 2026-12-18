@@ -7,6 +7,10 @@ const index = await readFile(new URL("../index.html", import.meta.url), "utf8");
 const css = await readFile(new URL("../src/styles/main.css", import.meta.url), "utf8");
 const api = await readFile(new URL("../src/services/api.js", import.meta.url), "utf8");
 const live = await readFile(new URL("../src/services/live.js", import.meta.url), "utf8");
+const connections = await readFile(
+  new URL("../src/pages/connections.js", import.meta.url),
+  "utf8"
+);
 
 function overviewSection() {
   const start = index.indexOf('<section class="view" id="view-overview"');
@@ -319,4 +323,17 @@ test("Overview chart controls drive the shared market loader", () => {
   assert.match(dashboard, /loadButton\.addEventListener\("click", applyOverviewSelection\)/);
   assert.match(dashboard, /function syncOverviewControls/);
   assert.match(dashboard, /loadMarketAndAnalysis\(\);/);
+});
+
+test("Provider status labels separate historical data from live verification", () => {
+  const overview = overviewSection();
+
+  // Historical loads must never be presented as a verified live connection.
+  assert.match(dashboard, /const liveVerified = backendStatus === "connected" \|\| tickConfirmed;/);
+  assert.ok(!dashboard.includes('confirmed = backendStatus === "connected" || marketConfirmed'));
+  assert.match(dashboard, /historical snapshots loaded/);
+  assert.match(dashboard, /live connection \$\{liveReason\}/);
+  assert.match(overview, /Latest successful update/);
+  assert.match(overview, /Selected chart provider/);
+  assert.match(connections, /not_tested: "Not tested \(live feed\)"/);
 });

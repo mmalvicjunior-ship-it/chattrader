@@ -12,18 +12,22 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from itertools import combinations
+from math import isfinite
+from statistics import median
 from threading import BoundedSemaphore
 from typing import Any
 
 from app.data import (
     DEMO_PROVIDER,
     MarketDataError,
+    completed_candle_frame,
     get_ohlcv,
     latest_candle_is_complete,
     latest_candle_is_stale,
     validate_interval,
     validate_range,
 )
+from app.data.kraken_client import RANGE_SECONDS
 from app.integrations import provider_registry
 from app.models.schemas import (
     EDUCATIONAL_DISCLAIMER,
@@ -101,23 +105,84 @@ def _choose_range(requested: str | None, fallback: str) -> str:
     return validate_range(requested) if requested else fallback
 
 
-def _movement(frame) -> tuple[str | None, float | None, float | None, float | None]:
+def _movement(
+    frame, interval: str, range_: str
+) -> tuple[str | None, float | None, float | None, float | None, str | None]:
+    """Compute a comparable historical move from completed candles.
+
+    A provider that ignores the requested range (Kraken previously returned its
+    full 720-candle history for ``1mo``) used to produce a correctly calculated
+    percentage for the wrong window. Reject rows whose actual span is
+    implausible instead of reporting a mislabelled move. Returns
+    ``(candle_time, close, change, percent, note)``.
+    """
+    empty: tuple[str | None, float | None, float | None, float | None, str | None] = (
+        None, None, None, None, None
+    )
     if frame is None or len(frame) == 0:
-        return None, None, None, None
+        return empty
+
+    # Use completed candles so the newest in-progress row is never an endpoint
+    # of a labelled historical movement.
+    evaluated = completed_candle_frame(frame, interval)
+    if evaluated is None or len(evaluated) < 2:
+        return empty
+
+    # Ordering and duplicate checks belong here, not in a provider-specific
+    # client: a duplicated or out-of-order observation would silently change
+    # which candles are treated as the window's endpoints.
+    if bool(getattr(evaluated.index, "has_duplicates", False)):
+        return empty
+    evaluated = evaluated.sort_index()
     try:
-        closes = [float(value) for value in frame["close"].tolist()]
+        eval_closes = [float(value) for value in evaluated["close"].tolist()]
     except (KeyError, TypeError, ValueError):
-        return None, None, None, None
-    if not closes:
-        return None, None, None, None
-    candle_time = str(frame.index[-1])
-    close = closes[-1]
-    if len(closes) < 2:
-        return candle_time, close, None, None
-    first = closes[0]
+        return empty
+    if len(eval_closes) < 2:
+        return empty
+    if not all(isfinite(value) and value > 0 for value in eval_closes):
+        note = (
+            "Provider candles contain a missing, non-positive or non-finite "
+            "price; movement is withheld until the observation is valid."
+        )
+        return str(evaluated.index[-1]), eval_closes[-1], None, None, note
+
+    expected = RANGE_SECONDS.get(range_)
+    if expected:
+        try:
+            span = (evaluated.index[-1] - evaluated.index[0]).total_seconds()
+        except (TypeError, ValueError):
+            span = None
+        if span is not None and (
+            span < expected * 0.5 or span > expected * 1.5 + 86_400
+        ):
+            note = (
+                f"Provider candles span {span / 86_400:.0f} days, which does not "
+                f"match the requested {range_} window; movement is withheld."
+            )
+            return str(evaluated.index[-1]), eval_closes[-1], None, None, note
+
+    first = eval_closes[0]
+    close = eval_closes[-1]
+    # Reject an endpoint whose price basis is inconsistent with its neighbours
+    # (for example a USD/USDT unit mix-up or a single corrupt observation)
+    # rather than presenting it as a genuine one-month move.
+    head = median(eval_closes[:3])
+    tail = median(eval_closes[-3:])
+    if (
+        first > head * 10 or first < head / 10
+        or close > tail * 10 or close < tail / 10
+    ):
+        note = (
+            "Endpoint prices are inconsistent with neighbouring candles "
+            "(possible mismatched price units or an invalid observation); "
+            "movement is withheld."
+        )
+        return str(evaluated.index[-1]), close, None, None, note
+
     change = close - first
     percent = (change / first * 100.0) if first else None
-    return candle_time, close, change, percent
+    return str(evaluated.index[-1]), close, change, percent, None
 
 
 def _load_one(
@@ -154,13 +219,17 @@ def _load_one(
             f"({symbol}'s latest candle is {age_text})."
         )
 
-    candle_time, close, change, change_percent = _movement(data.frame)
+    candle_time, close, change, change_percent, movement_note = _movement(
+        data.frame, interval, range_
+    )
     latest_complete = (
         latest_candle_is_complete(data.frame, interval)
         if data.completeness_known
         else None
     )
     note = data.note
+    if movement_note:
+        note = f"{note} {movement_note}".strip()
     if data.provider != catalog_item["provider"]:
         note = (
             f"Requested {catalog_item['provider']}; {data.provider} supplied the data. "

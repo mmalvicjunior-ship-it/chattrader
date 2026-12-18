@@ -34,6 +34,7 @@ import logging
 import re
 import sqlite3
 import time
+import urllib.parse
 import uuid
 from typing import Any
 
@@ -41,6 +42,13 @@ from app.integrations.payments import (
     PaymentProviderConfig,
     get_card_payment_config,
     get_payment_config,
+)
+from app.integrations.paynow import (
+    PaynowError,
+    amount_to_cents,
+    map_paynow_status,
+    sandbox_client,
+    verify_paynow_message,
 )
 from app.services.paper_storage import connect, utc_now
 
@@ -68,12 +76,18 @@ CALLBACK_TOLERANCE_SECONDS = 300
 _COLUMNS = (
     "provider", "payment_method", "reference", "user_id", "kind", "amount_cents",
     "currency", "status", "mode", "client_reference", "provider_event_id",
-    "failure_code", "refund_status", "created_at", "updated_at",
+    "failure_code", "refund_status", "merchant_owner_user_id",
+    "provider_payment_id", "browser_url", "poll_url", "initiation_status",
+    "last_provider_status", "last_status_check_at", "created_at", "updated_at",
 )
+# The poll URL and merchant owner id are deliberately private server-side
+# state: customers see only their own row's safe hosted browser URL and
+# initiation/status labels, never the owner's merchant association.
 _PUBLIC_FIELDS = (
     "provider", "payment_method", "reference", "kind", "amount_cents", "currency",
     "status", "refund_status", "mode", "client_reference", "failure_code",
-    "created_at", "updated_at",
+    "provider_payment_id", "initiation_status",
+    "last_provider_status", "last_status_check_at", "created_at", "updated_at",
 )
 
 
@@ -271,7 +285,10 @@ def _to_dict(row: Any) -> dict[str, Any] | None:
 
 
 def _public(row: dict[str, Any]) -> dict[str, Any]:
-    return {field: row.get(field) for field in _PUBLIC_FIELDS}
+    payload = {field: row.get(field) for field in _PUBLIC_FIELDS}
+    payload["customer_user_id"] = row.get("user_id")
+    payload["checkout_url"] = row.get("browser_url") or None
+    return payload
 
 
 def _is_unique_violation(error: Exception) -> bool:
@@ -369,6 +386,7 @@ def _create_pending(
     *, config: PaymentProviderConfig, user_id: int, kind: str, amount_cents: int,
     currency: str, client_reference: str | None,
     provider_id: Any = None, payment_method: Any = None,
+    merchant_owner_user_id: int | None = None,
     db_path: Any = None, postgres: bool | None = None,
 ) -> dict[str, Any]:
     provider_text, method_text = _normalize_provider_method(
@@ -397,15 +415,39 @@ def _create_pending(
         for _attempt in range(3):
             reference = f"{prefix}-{uuid.uuid4().hex}"
             stamp = utc_now()
+            record = {
+                "provider": provider_text,
+                "payment_method": method_text,
+                "reference": reference,
+                "user_id": int(user_id),
+                "kind": kind,
+                "amount_cents": int(amount_cents),
+                "currency": currency,
+                "status": "pending",
+                "mode": "sandbox",
+                "client_reference": client_reference,
+                "provider_event_id": None,
+                "failure_code": None,
+                "refund_status": "none",
+                "merchant_owner_user_id": (
+                    int(merchant_owner_user_id) if merchant_owner_user_id is not None else None
+                ),
+                "provider_payment_id": None,
+                "browser_url": None,
+                "poll_url": None,
+                "initiation_status": "not_initiated",
+                "last_provider_status": None,
+                "last_status_check_at": None,
+                "created_at": stamp,
+                "updated_at": stamp,
+            }
+            columns = ", ".join(_COLUMNS)
+            placeholders = ", ".join("?" for _ in _COLUMNS)
             try:
                 with connection:
                     connection.execute(
-                        "INSERT INTO payment_transactions "
-                        f"({', '.join(_COLUMNS)}) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'sandbox', ?, NULL, NULL, 'none', ?, ?)",
-                        (
-                            provider_text, method_text, reference, int(user_id), kind,
-                            amount_cents, currency, client_reference, stamp, stamp,
-                        ),
+                        f"INSERT INTO payment_transactions ({columns}) VALUES ({placeholders})",
+                        tuple(record[column] for column in _COLUMNS),
                     )
                     _audit(
                         connection, reference=reference, event_type="created",
@@ -432,6 +474,7 @@ def create_payment_transaction(
     *, user_id: int, kind: Any, amount_cents: Any, currency: Any = "",
     client_reference: Any = None, config: PaymentProviderConfig | None = None,
     provider_id: Any = None, payment_method: Any = None,
+    merchant_owner_user_id: int | None = None,
     db_path: Any = None, postgres: bool | None = None,
 ) -> dict[str, Any]:
     """Create a pending transaction through the selected provider.
@@ -451,6 +494,7 @@ def create_payment_transaction(
         user_id=int(user_id), kind=kind_text, amount_cents=amount,
         currency=currency_text, client_reference=client_text,
         provider_id=provider_text, payment_method=method_text,
+        merchant_owner_user_id=merchant_owner_user_id,
         db_path=db_path, postgres=postgres,
     )
 
@@ -760,3 +804,291 @@ def apply_provider_callback(
                 if existing is not None:
                     return _public(existing)
             raise
+
+
+# ---------------------------------------------------------------------------
+# Sandbox provider initiation, status polling and signed status updates
+# ---------------------------------------------------------------------------
+
+# Provider transport failures are always surfaced as typed, credential-free
+# errors. No timeout or malformed reply is ever turned into a success.
+_PROVIDER_ERROR_MAP = {
+    "provider_not_configured": (503, "provider_not_configured"),
+    "provider_unavailable": (503, "provider_unavailable"),
+    "provider_timeout": (504, "provider_timeout"),
+    "provider_error": (502, "provider_error"),
+    "provider_rejected": (502, "provider_rejected"),
+    "invalid_provider_signature": (502, "invalid_provider_signature"),
+    "provider_response_invalid": (502, "provider_response_invalid"),
+    "provider_reference_mismatch": (502, "provider_reference_mismatch"),
+    "provider_amount_mismatch": (502, "provider_amount_mismatch"),
+    "provider_status_unrecognized": (502, "provider_status_unrecognized"),
+}
+
+
+def _provider_error(error: PaynowError) -> PaymentError:
+    status_code, code = _PROVIDER_ERROR_MAP.get(error.code, (502, "provider_error"))
+    return PaymentError(status_code, code, error.message)
+
+
+def _provider_event_id(provider_payment_id: str, raw_status: str) -> str:
+    """Stable provider event id; repeated polls of one state are idempotent."""
+    return f"provider:{provider_payment_id}:{raw_status}"[:128]
+
+
+def _record_provider_state(
+    connection: Any, *, row: dict[str, Any], event_type: str,
+    initiation_status: str | None = None,
+    provider_payment_id: str | None = None,
+    browser_url: str | None = None,
+    poll_url: str | None = None,
+    last_provider_status: str | None = None,
+    last_status_check_at: str | None = None,
+) -> None:
+    """Persist provider-side metadata only; never touches ledger status."""
+    values: dict[str, Any] = {"updated_at": utc_now()}
+    for column, value in (
+        ("initiation_status", initiation_status),
+        ("provider_payment_id", provider_payment_id),
+        ("browser_url", browser_url),
+        ("poll_url", poll_url),
+        ("last_provider_status", last_provider_status),
+        ("last_status_check_at", last_status_check_at),
+    ):
+        if value is not None:
+            values[column] = str(value)[:2048] if column in {"browser_url", "poll_url"} else value
+    assignments = ", ".join(f"{column} = ?" for column in values)
+    provider_text = str(row.get("provider") or ECOCASH_PROVIDER_ID)
+    with connection:
+        connection.execute(
+            f"UPDATE payment_transactions SET {assignments} "
+            "WHERE provider = ? AND reference = ?",
+            (*values.values(), provider_text, row["reference"]),
+        )
+        _audit(
+            connection, reference=str(row["reference"]), event_type=event_type,
+            from_status=None, to_status=None, actor="provider_client",
+            provider=provider_text,
+        )
+
+
+def _sandbox_client_ready(
+    provider_text: str, config: PaymentProviderConfig | None
+) -> PaymentProviderConfig:
+    resolved = _resolve_config(provider_text, config)
+    if not resolved.sandbox_enabled or not resolved.provider_client_ready:
+        raise PaymentError(
+            503, "provider_unavailable",
+            "Sandbox provider is not available. No live processing is active.",
+        )
+    return resolved
+
+
+def initiate_sandbox_transaction(
+    *, user_id: int, reference: str, post_fn: Any = None,
+    config: PaymentProviderConfig | None = None,
+    db_path: Any = None, postgres: bool | None = None,
+) -> dict[str, Any]:
+    """Start the configured sandbox provider's hosted-checkout flow.
+
+    Only server-side operator configuration supplies the integration id/key
+    and return/result URLs. The returned row contains a public hosted browser
+    URL; the signed poll URL stays private server-side state. A provider
+    timeout/error is recorded as a failed initiation and never as a payment.
+    """
+    with connect(db_path, postgres=postgres) as connection:
+        row = _owned_pending(connection, user_id=int(user_id), reference=reference)
+        provider_text = str(row.get("provider") or ECOCASH_PROVIDER_ID)
+        resolved = _sandbox_client_ready(provider_text, config)
+        if str(row.get("status")) in TERMINAL_STATUSES:
+            raise PaymentError(
+                409, "invalid_transition",
+                "Transaction is already in a terminal state and cannot be initiated.",
+            )
+        existing_initiation = str(row.get("initiation_status") or "not_initiated")
+        # Repeating initiation is idempotent: no second provider request.
+        if existing_initiation in {"initiated", "checked"}:
+            return _public(row)
+        try:
+            client = sandbox_client(resolved, post_fn=post_fn)
+            result = client.initiate(
+                reference=str(row["reference"]),
+                amount_cents=int(row["amount_cents"]),
+                customer_reference=row.get("client_reference"),
+            )
+        except PaynowError as error:
+            failure = _provider_error(error)
+            _record_provider_state(
+                connection, row=row, event_type="provider_initiation_failed",
+                initiation_status="failed", last_provider_status=error.code,
+                last_status_check_at=utc_now(),
+            )
+            raise failure from error
+        _record_provider_state(
+            connection, row=row, event_type="provider_initiated",
+            initiation_status="initiated",
+            provider_payment_id=result.provider_payment_id,
+            browser_url=result.browser_url,
+            poll_url=result.poll_url,
+            last_provider_status=result.provider_status,
+        )
+        updated = _fetch(
+            connection, provider=provider_text, reference=str(row["reference"])
+        )
+        if updated is None:  # pragma: no cover - row was just updated
+            raise _not_found()
+        return _public(updated)
+
+
+def check_sandbox_transaction_status(
+    *, user_id: int, reference: str, post_fn: Any = None,
+    config: PaymentProviderConfig | None = None,
+    db_path: Any = None, postgres: bool | None = None,
+) -> dict[str, Any]:
+    """Poll the configured sandbox provider for an authenticated status.
+
+    A signed ``pending`` response only refreshes the provider label. A signed
+    terminal response is applied through the same state machine as a callback,
+    with an idempotent provider event id; conflicting terminal states are 409.
+    """
+    with connect(db_path, postgres=postgres) as connection:
+        row = _owned_pending(connection, user_id=int(user_id), reference=reference)
+        provider_text = str(row.get("provider") or ECOCASH_PROVIDER_ID)
+        resolved = _sandbox_client_ready(provider_text, config)
+        if str(row.get("status")) in TERMINAL_STATUSES:
+            return _public(row)
+        if str(row.get("initiation_status") or "not_initiated") == "not_initiated":
+            raise PaymentError(
+                409, "provider_not_initiated",
+                "Start the sandbox checkout before checking its status.",
+            )
+        try:
+            client = sandbox_client(resolved, post_fn=post_fn)
+            result = client.check_status(
+                poll_url=str(row.get("poll_url") or ""),
+                expected_reference=str(row["reference"]),
+                expected_amount_cents=int(row["amount_cents"]),
+                provider_payment_id=row.get("provider_payment_id"),
+            )
+        except PaynowError as error:
+            failure = _provider_error(error)
+            _record_provider_state(
+                connection, row=row, event_type="provider_status_check_failed",
+                initiation_status="checked", last_provider_status=error.code,
+                last_status_check_at=utc_now(),
+            )
+            raise failure from error
+        _record_provider_state(
+            connection, row=row, event_type="provider_status_checked",
+            initiation_status="checked",
+            provider_payment_id=result.provider_payment_id or None,
+            last_provider_status=result.raw_status,
+            last_status_check_at=utc_now(),
+        )
+        updated = _fetch(
+            connection, provider=provider_text, reference=str(row["reference"])
+        )
+        if updated is None:  # pragma: no cover - row was just updated
+            raise _not_found()
+        if result.status == "pending":
+            return _public(updated)
+        event_id = _provider_event_id(result.provider_payment_id, result.raw_status)
+        if _fetch_by_event(
+            connection, provider=provider_text, provider_event_id=event_id
+        ) is not None:
+            return _public(updated)
+        return _transition_pending(
+            connection, row=updated, to_status=result.status,
+            actor="provider_status_check", event_type="provider_status_applied",
+            provider_event_id=event_id, failure_code=result.failure_code,
+        )
+
+
+def apply_paynow_status_update(
+    raw_body: bytes, *, config: PaymentProviderConfig | None = None,
+    db_path: Any = None, postgres: bool | None = None,
+) -> dict[str, Any]:
+    """Verify a Paynow-style form status update and apply it to the ledger.
+
+    The whole form body (including its upper-case SHA-512 hash) is verified
+    with the server-side integration key. References carry the provider prefix,
+    so a card update cannot move an EcoCash row and vice versa. ``pending``
+    updates refresh the provider label; terminal updates use the same enforced
+    state machine as the JSON callback endpoint.
+    """
+    # The verification key is only read from server configuration; a caller
+    # cannot select it. The reference prefix decides which configured provider
+    # key verifies the signed form body.
+    try:
+        text = bytes(raw_body).decode("utf-8") if raw_body else ""
+    except UnicodeDecodeError:
+        text = ""
+    reference_hint = ""
+    for pair in text.split("&"):
+        if pair.startswith("reference="):
+            reference_hint = urllib.parse.unquote_plus(pair.split("=", 1)[1]).strip()
+            break
+    provider_text = (
+        CARD_PROVIDER_ID
+        if reference_hint.upper().startswith("CRD-")
+        else ECOCASH_PROVIDER_ID
+    )
+    resolved = _sandbox_client_ready(provider_text, config)
+    if resolved.sandbox_adapter != "paynow":
+        raise PaymentError(
+            503, "provider_unavailable",
+            "Signed status updates are not enabled for this sandbox adapter.",
+        )
+    fields = verify_paynow_message(raw_body, resolved.api_key)
+    if fields is None:
+        logger.warning("paynow status update rejected: invalid signature or body")
+        raise PaymentError(
+            401, "invalid_callback_signature", "Provider status update could not be verified."
+        )
+    reference = str(fields.get("reference") or "").strip()
+    if not reference or len(reference) > 128:
+        raise _validation("Provider status update reference is invalid.")
+    expected, _method = _normalize_provider_method(provider_id=provider_text)
+    if not reference.upper().startswith(REFERENCE_PREFIXES[expected]):
+        raise _validation("Provider status update referenced another payment method.")
+    if str(fields.get("status") or "").strip().lower() == "error":
+        raise PaymentError(502, "provider_rejected", "Provider rejected the status update.")
+    try:
+        raw_status = str(fields.get("status") or "").strip()
+        status, failure_code = map_paynow_status(raw_status)
+        amount_cents = amount_to_cents(fields.get("amount"))
+    except PaynowError as error:
+        raise _provider_error(error) from error
+    provider_payment_id = str(fields.get("paynowreference") or "")[:128]
+    event_id = _provider_event_id(provider_payment_id or reference, raw_status)
+    with connect(db_path, postgres=postgres) as connection:
+        already = _fetch_by_event(
+            connection, provider=provider_text, provider_event_id=event_id
+        )
+        if already is not None:
+            return _public(already)
+        row = _fetch(connection, provider=provider_text, reference=reference)
+        if row is None:
+            raise _not_found()
+        if int(row["amount_cents"]) != amount_cents:
+            raise _validation("Provider amount does not match the transaction.")
+        _record_provider_state(
+            connection, row=row, event_type="provider_status_update_verified",
+            initiation_status="checked",
+            provider_payment_id=provider_payment_id or None,
+            poll_url=str(row.get("poll_url") or "") or None,
+            last_provider_status=raw_status,
+            last_status_check_at=utc_now(),
+        )
+        updated = _fetch(
+            connection, provider=provider_text, reference=reference
+        )
+        if updated is None:  # pragma: no cover - row was just updated
+            raise _not_found()
+        if status == "pending":
+            return _public(updated)
+        return _transition_pending(
+            connection, row=updated, to_status=status,
+            actor="provider_status_update", event_type="provider_status_applied",
+            provider_event_id=event_id, failure_code=failure_code,
+        )

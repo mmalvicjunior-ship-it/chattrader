@@ -655,8 +655,8 @@ def test_card_flow_never_moves_paper_balance(signed_in, monkeypatch):
     assert after["positions"] == before["positions"]
 
 
-def test_v6_database_upgrades_to_v7_preserving_rows(tmp_path):
-    """A pre-existing v6 payment ledger gains method/refund columns safely."""
+def test_v6_database_upgrades_preserving_rows(tmp_path):
+    """A pre-existing v6 payment ledger gains method/refund/provider columns safely."""
     db_path = tmp_path / "legacy-v6.sqlite3"
     connection = sqlite3.connect(db_path)
     with connection:
@@ -714,7 +714,7 @@ def test_v6_database_upgrades_to_v7_preserving_rows(tmp_path):
             "SELECT payment_method, refund_status, amount_cents FROM payment_transactions "
             "WHERE reference = 'ECO-legacy1'"
         ).fetchone()
-    assert version == "7"
+    assert version == "8"
     assert tuple(row) == ("ecocash", "none", 1234)
 
     fetched = get_payment_transaction(

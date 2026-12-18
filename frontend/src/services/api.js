@@ -356,6 +356,20 @@ export function createPaymentTransaction(payload, options = {}) {
   });
 }
 
+export function initiatePaymentTransaction(reference, options = {}) {
+  return requestJson(
+    `/api/payments/transactions/${encodeURIComponent(reference)}/initiate`,
+    { ...options, method: "POST" }
+  );
+}
+
+export function checkPaymentTransactionStatus(reference, options = {}) {
+  return requestJson(
+    `/api/payments/transactions/${encodeURIComponent(reference)}/check-status`,
+    { ...options, method: "POST" }
+  );
+}
+
 export function cancelPaymentTransaction(reference, options = {}) {
   return requestJson(
     `/api/payments/transactions/${encodeURIComponent(reference)}/cancel`,

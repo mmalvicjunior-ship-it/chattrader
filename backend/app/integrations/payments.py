@@ -20,7 +20,7 @@ paper-trading profits remain virtual and can never be withdrawn.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -104,16 +104,25 @@ class PaymentProviderConfig:
     """Operator-side payment configuration, sourced only from the environment.
 
     ``mode`` is one of ``unavailable`` (default, fail-closed), ``sandbox``
-    (mock provider for development/tests only) or ``live`` (recognised but
-    never activated by this codebase). ``configured`` only reports whether the
-    operator supplied the required values; the values themselves are never
-    serialised into any API response or log line.
+    (sandbox provider for development/tests only) or ``live`` (recognised but
+    never activated by this codebase). ``configured`` keeps its original
+    meaning (operator supplied the legacy callback fields); the newer
+    ``provider_client_ready`` flag reports whether a documented sandbox
+    provider client can actually be used. Secret values are excluded from
+    ``repr`` and are never serialised into an API response or log line.
     """
 
     mode: str = "unavailable"
     base_url: str = ""
     merchant_id: str = ""
-    callback_secret: str = ""
+    callback_secret: str = field(default="", repr=False)
+    # Paynow-style sandbox interface credentials (server-side only).
+    integration_id: str = ""
+    api_key: str = field(default="", repr=False)
+    return_url: str = ""
+    result_url: str = ""
+    sandbox_adapter: str = "mock"
+    timeout_seconds: float = 5.0
     provider_id: str = "ecocash"
     payment_method: str = "ecocash"
 
@@ -125,19 +134,58 @@ class PaymentProviderConfig:
     def sandbox_enabled(self) -> bool:
         return self.mode == "sandbox"
 
+    @property
+    def provider_client_ready(self) -> bool:
+        """Whether an explicit sandbox provider client can be constructed.
+
+        The mock adapter is always ready in sandbox mode; the Paynow adapter
+        additionally needs its integration id/key and return/result URLs.
+        """
+        if not self.sandbox_enabled:
+            return False
+        if self.sandbox_adapter == "mock":
+            return True
+        return bool(
+            self.base_url
+            and self.integration_id
+            and self.api_key
+            and self.return_url
+            and self.result_url
+        )
+
 
 def _read_mode(env_name: str) -> str:
     mode = (os.getenv(env_name) or "unavailable").strip().lower()
     return mode if mode in {"sandbox", "live"} else "unavailable"
 
 
+def _read_adapter(env_name: str) -> str:
+    adapter = (os.getenv(env_name) or "mock").strip().lower()
+    return adapter if adapter in {"mock", "paynow"} else "mock"
+
+
+def _read_timeout(env_name: str) -> float:
+    try:
+        value = float((os.getenv(env_name) or "5").strip())
+    except (TypeError, ValueError):
+        return 5.0
+    return min(30.0, max(1.0, value))
+
+
 def get_payment_config() -> PaymentProviderConfig:
     """Read EcoCash configuration from the environment (never from requests)."""
+    merchant_id = (os.getenv("ECOCASH_MERCHANT_ID") or "").strip()
     return PaymentProviderConfig(
         mode=_read_mode("PAYMENTS_MODE"),
         base_url=(os.getenv("ECOCASH_BASE_URL") or "").strip(),
-        merchant_id=(os.getenv("ECOCASH_MERCHANT_ID") or "").strip(),
+        merchant_id=merchant_id,
         callback_secret=(os.getenv("ECOCASH_CALLBACK_SECRET") or "").strip(),
+        integration_id=(os.getenv("ECOCASH_INTEGRATION_ID") or merchant_id).strip(),
+        api_key=(os.getenv("ECOCASH_API_KEY") or "").strip(),
+        return_url=(os.getenv("ECOCASH_RETURN_URL") or "").strip(),
+        result_url=(os.getenv("ECOCASH_RESULT_URL") or "").strip(),
+        sandbox_adapter=_read_adapter("ECOCASH_SANDBOX_ADAPTER"),
+        timeout_seconds=_read_timeout("ECOCASH_TIMEOUT_SECONDS"),
         provider_id="ecocash",
         payment_method="ecocash",
     )
@@ -146,16 +194,24 @@ def get_payment_config() -> PaymentProviderConfig:
 def get_card_payment_config() -> PaymentProviderConfig:
     """Read card-gateway configuration from the environment (never requests).
 
-    The values identify the operator's authorised gateway account only; the
-    future live adapter will call that gateway's own hosted-checkout API.
-    Nothing here invents an endpoint: ``base_url`` stays empty until an
-    authorised gateway contract supplies it.
+    The values identify the operator's authorised sandbox gateway account
+    only; a future live adapter will call that gateway's own verified
+    hosted-checkout API. Nothing here invents an endpoint: ``base_url`` stays
+    empty until an authorised gateway contract supplies it, and card details
+    are never accepted by Chattrader.
     """
+    merchant_id = (os.getenv("CARD_GATEWAY_MERCHANT_ID") or "").strip()
     return PaymentProviderConfig(
         mode=_read_mode("CARD_GATEWAY_MODE"),
         base_url=(os.getenv("CARD_GATEWAY_BASE_URL") or "").strip(),
-        merchant_id=(os.getenv("CARD_GATEWAY_MERCHANT_ID") or "").strip(),
+        merchant_id=merchant_id,
         callback_secret=(os.getenv("CARD_GATEWAY_CALLBACK_SECRET") or "").strip(),
+        integration_id=(os.getenv("CARD_GATEWAY_INTEGRATION_ID") or merchant_id).strip(),
+        api_key=(os.getenv("CARD_GATEWAY_API_KEY") or "").strip(),
+        return_url=(os.getenv("CARD_GATEWAY_RETURN_URL") or "").strip(),
+        result_url=(os.getenv("CARD_GATEWAY_RESULT_URL") or "").strip(),
+        sandbox_adapter=_read_adapter("CARD_GATEWAY_SANDBOX_ADAPTER"),
+        timeout_seconds=_read_timeout("CARD_GATEWAY_TIMEOUT_SECONDS"),
         provider_id="card_gateway",
         payment_method="card",
     )
@@ -191,6 +247,8 @@ def payments_capabilities_response() -> dict[str, Any]:
             entry["mode"] = config.mode
             entry["configured"] = config.configured
             entry["sandbox_enabled"] = config.sandbox_enabled
+            entry["sandbox_adapter"] = config.sandbox_adapter
+            entry["provider_client_ready"] = config.provider_client_ready
             entry["live_processing_enabled"] = False
             entry["callback_verification"] = "hmac_sha256"
             if config.sandbox_enabled:
@@ -204,9 +262,12 @@ def payments_capabilities_response() -> dict[str, Any]:
         "providers": providers,
         "mode": ecocash_config.mode,
         "sandbox_enabled": ecocash_config.sandbox_enabled,
+        "sandbox_adapter": ecocash_config.sandbox_adapter,
+        "provider_client_ready": ecocash_config.provider_client_ready,
         "card_mode": card_config.mode,
         "card_sandbox_enabled": card_config.sandbox_enabled,
         "card_configured": card_config.configured,
+        "card_provider_client_ready": card_config.provider_client_ready,
         "live_processing_enabled": False,
         # Paper trading is a simulation. This block states, in machine-readable
         # form, that its balances are virtual and can never be funded from or
@@ -246,6 +307,8 @@ def _profile_option(
             "configured" if config.configured else "requires_configuration"
         ),
         "sandbox_enabled": config.sandbox_enabled,
+        "sandbox_adapter": config.sandbox_adapter,
+        "provider_client_ready": config.provider_client_ready,
         "live_processing_enabled": False,
         "display_label": display_label,
         "note": (

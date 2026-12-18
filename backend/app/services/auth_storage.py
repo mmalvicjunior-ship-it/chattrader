@@ -895,6 +895,24 @@ class AuthStore:
             "created_at": str(row["created_at"]),
         }
 
+    def find_user_by_email(self, email: str) -> dict[str, Any] | None:
+        """Find one account by normalised email for server-side owner checks.
+
+        Only public identity fields are returned; no password hash, session or
+        secret is exposed to callers.
+        """
+        normalized = normalize_email(email)
+        if not normalized:
+            return None
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT id, email FROM users WHERE email = ?",
+                (normalized,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"id": int(row["id"]), "email": str(row["email"])}
+
     def count_users(self) -> int:
         with self._connection() as connection:
             row = connection.execute(

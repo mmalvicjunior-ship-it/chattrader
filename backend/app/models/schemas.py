@@ -466,6 +466,8 @@ class PaymentOptionStatus(BaseModel):
     availability: str
     configuration_status: str
     sandbox_enabled: bool
+    sandbox_adapter: str
+    provider_client_ready: bool
     live_processing_enabled: bool
     display_label: str
     note: str

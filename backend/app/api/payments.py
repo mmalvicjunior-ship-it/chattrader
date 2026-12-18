@@ -18,15 +18,21 @@ mode only, through one shared owner-scoped ledger:
 * ``GET /api/payments/transactions`` / ``GET .../{reference}`` — the signed-in
   user's own ledger history across both methods (owner-scoped; other users'
   rows look absent), optionally filtered by ``payment_method``.
+* ``POST .../{reference}/initiate`` and ``.../check-status`` — opt-in sandbox
+  provider operations. Initiation returns only the public hosted-checkout URL;
+  the signed poll URL stays server-side. Status polls are authenticated with
+  the provider's own signature and amount/reference checks; timeouts,
+  failures and malformed replies are typed errors, never invented successes.
 * ``POST .../{reference}/cancel`` and ``POST .../{reference}/mock-confirm``
   (sandbox only) — enforced state transitions on the caller's own rows.
 * ``POST .../{reference}/refund-request`` and ``.../mock-confirm-refund``
   (sandbox cards only) — refund status tracked separately from payment status.
-* ``POST /api/payments/callbacks/ecocash`` and ``.../callbacks/card`` —
-  unauthenticated provider webhooks. They change state only after
-  HMAC-SHA256 signature verification over the raw body with a freshness
-  window; without the provider's configured callback secret they fail
-  closed (503) and change nothing. Frontend success messages are never trusted.
+* ``POST /api/payments/callbacks/ecocash``, ``.../callbacks/card`` and
+  ``.../callbacks/paynow`` — unauthenticated provider webhooks. JSON callbacks
+  require HMAC-SHA256 verification over ``timestamp + "." + raw_body`` with a
+  freshness window; Paynow-style form status updates require the documented
+  SHA-512 hash over the decoded values. Without configured provider secrets
+  they fail closed (503) and change nothing. Browser messages are never trusted.
 
 No endpoint here reads or writes a paper-trading account: simulated balances
 are virtual-only and can never be funded from, or paid out to, a payment
@@ -42,18 +48,21 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from app.auth import AuthUser, get_current_user
 from app.integrations.payments import payments_capabilities_response
+from app.services.payment_profiles import resolve_owner_user_id
 from app.services.payment_transactions import (
     PaymentError,
+    apply_paynow_status_update,
     apply_provider_callback,
     cancel_payment_transaction,
+    check_sandbox_transaction_status,
     confirm_sandbox_refund,
     confirm_sandbox_transaction,
     create_payment_transaction,
     get_payment_transaction,
+    initiate_sandbox_transaction,
     list_payment_transactions,
     request_payment_refund,
 )
-
 router = APIRouter(tags=["payments"])
 
 _ALLOWED_CREATE_FIELDS = {
@@ -132,6 +141,9 @@ def create_transaction_endpoint(
             client_reference=body.get("client_reference"),
             provider_id=body.get("provider_id"),
             payment_method=body.get("payment_method"),
+            # Server-derived merchant association: customers cannot choose or
+            # see the owner profile, and no customer or paper account is used.
+            merchant_owner_user_id=resolve_owner_user_id(),
         )
     except PaymentError as error:
         raise _raise_payment_error(error) from error
@@ -180,6 +192,34 @@ def get_transaction_endpoint(
             },
         )
     return transaction
+
+
+@router.post("/api/payments/transactions/{reference}/initiate")
+def initiate_transaction_endpoint(
+    reference: str,
+    user: AuthUser = Depends(get_current_user),
+) -> dict:
+    """Start the caller's sandbox checkout; never exposes the poll URL."""
+    try:
+        return initiate_sandbox_transaction(user_id=user.id, reference=reference)
+    except PaymentError as error:
+        raise _raise_payment_error(error) from error
+    except (sqlite3.Error, OSError, RuntimeError) as error:
+        raise _storage_error() from error
+
+
+@router.post("/api/payments/transactions/{reference}/check-status")
+def check_transaction_status_endpoint(
+    reference: str,
+    user: AuthUser = Depends(get_current_user),
+) -> dict:
+    """Refresh one sandbox transaction from its authenticated provider."""
+    try:
+        return check_sandbox_transaction_status(user_id=user.id, reference=reference)
+    except PaymentError as error:
+        raise _raise_payment_error(error) from error
+    except (sqlite3.Error, OSError, RuntimeError) as error:
+        raise _storage_error() from error
 
 
 @router.post("/api/payments/transactions/{reference}/cancel")
@@ -288,3 +328,22 @@ async def card_callback_endpoint(request: Request) -> dict:
     a card transaction out of ``pending`` — a browser return message cannot.
     """
     return await _handle_provider_callback(request, "card_gateway")
+
+
+@router.post("/api/payments/callbacks/paynow")
+async def paynow_status_update_endpoint(request: Request) -> dict:
+    """Paynow-style signed form status update — fail-closed and idempotent.
+
+    Trust comes solely from the SHA-512 hash over the decoded form values,
+    verified with the operator's server-side integration key. The reference
+    prefix scopes the update to EcoCash or the card gateway; neither the key
+    nor the signed poll URL is ever returned in the response.
+    """
+    raw_body = await request.body()
+    try:
+        transaction = apply_paynow_status_update(raw_body)
+    except PaymentError as error:
+        raise _raise_payment_error(error) from error
+    except (sqlite3.Error, OSError, RuntimeError) as error:
+        raise _storage_error() from error
+    return {"status": "processed", "transaction": transaction}

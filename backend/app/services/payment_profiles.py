@@ -31,7 +31,11 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from app.auth import AuthUser
-from app.services.auth_storage import normalize_email, resolve_auth_db_path
+from app.services.auth_storage import (
+    get_auth_store,
+    normalize_email,
+    resolve_auth_db_path,
+)
 from app.services.database import (
     SchemaInitializer,
     connect_postgres,
@@ -84,6 +88,18 @@ def is_owner(user: AuthUser) -> bool:
     """True only for the configured owner account, never for customers."""
     owner = configured_owner_email()
     return bool(owner) and normalize_email(user.email) == owner
+
+
+def resolve_owner_user_id() -> int | None:
+    """Return the authorised owner's user id when that account exists.
+
+    Payment rows record this id at initiation so a customer transaction is
+    tied to the exact merchant profile selected by server configuration.
+    Customers cannot influence the value, and an owner who has not registered
+    yet leaves it unset (payments still stay unavailable until sandbox mode).
+    """
+    account = get_auth_store().find_user_by_email(configured_owner_email())
+    return int(account["id"]) if account else None
 
 
 def normalize_ecocash_number(value: Any) -> str | None:

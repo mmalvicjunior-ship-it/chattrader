@@ -12,8 +12,10 @@ import {
   getAccountConnections,
   getDerivIntegrationStatus,
   cancelPaymentTransaction,
+  checkPaymentTransactionStatus,
   createPaymentTransaction,
   getPaymentCapabilities,
+  initiatePaymentTransaction,
   getPaymentTransactions,
   mockConfirmPaymentRefund,
   mockConfirmPaymentTransaction,
@@ -1105,9 +1107,10 @@ async function refreshAccountConnections(feedbackText = "") {
 // cannot (signed out, offline, or an older backend). Checkout collects only a
 // method, amount and currency — card details belong to the gateway's hosted
 // checkout and EcoCash approval to EcoCash's own flow, never to this page.
-// A transaction counts as successful only after a verified provider
-// callback; sandbox buttons below exist only when the backend itself
-// reports sandbox mode, and they move ledger test entries — never balances.
+// A transaction counts as successful only after a verified provider callback
+// or an authenticated status check, never from a browser message. Sandbox
+// buttons below exist only when the backend itself reports sandbox mode, and
+// they move ledger test entries — never balances.
 const PAYMENT_STATUS_LABELS = {
   pending: "Pending",
   successful: "Successful",
@@ -1118,6 +1121,13 @@ const PAYMENT_STATUS_LABELS = {
 const PAYMENT_METHOD_LABELS = {
   ecocash: "EcoCash",
   card: "Visa / Mastercard",
+};
+
+const PAYMENT_INITIATION_LABELS = {
+  not_initiated: "Not started",
+  initiated: "Checkout started",
+  checked: "Status checked",
+  failed: "Provider unavailable",
 };
 
 const paymentProviderByMethod = {};
@@ -1217,9 +1227,26 @@ async function startPaymentCheckout() {
       { payment_method: method, kind: "deposit", amount_cents: amountCents, currency },
       { timeoutMs: 8000 }
     );
+    const initiated = await initiatePaymentTransaction(transaction.reference, { timeoutMs: 8000 });
+    const hostedUrl =
+      typeof initiated?.checkout_url === "string" && /^https:\/\//i.test(initiated.checkout_url)
+        ? initiated.checkout_url
+        : "";
+    const initiationLabel =
+      PAYMENT_INITIATION_LABELS[initiated?.initiation_status] || "Provider not contacted";
     setPaymentCheckoutFeedback(
-      `${label} sandbox checkout created (${transaction.reference}) — pending confirmation. No real payment was taken, and no card details or EcoCash credentials were entered here.`
+      hostedUrl
+        ? `${label} sandbox checkout started (${transaction.reference}) — pending. Continue only in the provider's hosted page; Chattrader never collects card details or EcoCash credentials. No real payment has been taken.`
+        : `${label} sandbox checkout started (${transaction.reference}) — pending. ${initiationLabel}: no provider was contacted and no real payment was taken. Use the status controls in your history to change this test entry.`
     );
+    if (hostedUrl) {
+      addLink(
+        document.getElementById("payment-checkout-feedback"),
+        "Open sandbox hosted checkout",
+        hostedUrl,
+        "text-link payment-checkout-link"
+      );
+    }
     await refreshPaymentHistory();
   } catch (error) {
     setPaymentCheckoutFeedback(
@@ -1282,6 +1309,11 @@ function renderPaymentTransactions(transactions) {
       formatPaymentAmount(transaction),
     ];
     if (transaction?.mode === "sandbox") detailParts.push("Sandbox mock");
+    if (PAYMENT_INITIATION_LABELS[transaction?.initiation_status]) {
+      detailParts.push(PAYMENT_INITIATION_LABELS[transaction.initiation_status]);
+    }
+    const providerStatus = String(transaction?.last_provider_status || "");
+    if (providerStatus) detailParts.push(`Provider: ${providerStatus}`);
     if (transaction?.refund_status && transaction.refund_status !== "none") {
       detailParts.push(`Refund: ${transaction.refund_status}`);
     }
@@ -1311,6 +1343,19 @@ function renderPaymentTransactions(transactions) {
         )
       );
       if (sandboxAvailable) {
+        const initiated =
+          transaction?.initiation_status === "initiated" ||
+          transaction?.initiation_status === "checked";
+        if (initiated) {
+          actions.append(
+            paymentActionButton("Check status", () =>
+              runPaymentAction(
+                () => checkPaymentTransactionStatus(reference, { timeoutMs: 8000 }),
+                `${reference} status refreshed from the sandbox provider. This check moved no money.`
+              )
+            )
+          );
+        }
         actions.append(
           paymentActionButton("Sandbox: succeed", () =>
             runPaymentAction(

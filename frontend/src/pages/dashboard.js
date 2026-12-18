@@ -26,6 +26,7 @@ import {
   updateChatMessage,
 } from "../components/ui.js";
 import { updateOnboardingCompletionSummaries } from "./onboarding.js";
+import { refreshPaymentProfiles } from "./payment_profile.js";
 
 const ACCOUNT_TICK_REFRESH_MS = 5000;
 const PROVIDER_STATUS_REFRESH_MS = 30000;
@@ -4075,6 +4076,12 @@ function showView(view, scrollToTop = false) {
   }
   if (["overview", "paper", "history"].includes(target)) refreshBotStatus();
   if (["paper", "history"].includes(target)) refreshDemoStatus();
+  // Settings is the only private surface that presents the owner merchant
+  // profile. Refresh on entry so a newly signed-in owner is recognised and a
+  // non-owner never receives those fields.
+  if (target === "settings" && !window.CHATTRADER_PREVIEW) {
+    void refreshPaymentProfiles();
+  }
   if (target === "overview") {
     requestProviderStatusRefresh();
     requestOverviewIntelligenceRefresh();

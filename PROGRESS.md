@@ -49,20 +49,35 @@ Changes:
 - `frontend/src/pages/connections.js`: `Not tested (live feed)` with existing semantics preserved.
 - `frontend/tests/overview_command_center.test.mjs`: regression for the label separation.
 
+### 4. Owner Payment Profile and customer payment experience
+
+Implemented additively on the existing authentication and payment registry:
+
+- `backend/app/services/payment_profiles.py`: additive `owner_payment_profiles` table (SQLite/PostgreSQL) keyed by the authenticated owner id; stores a normalised EcoCash phone number only and returns a masked suffix. `CHATTRADER_OWNER_EMAIL` overrides the default authorised owner identity, and no customer or trading data is read or written here.
+- `backend/app/api/payment_profiles.py`: `GET /api/payment-profiles/me` returns the signed-in customer's own account, payment options and ledger history; `GET`/`POST /api/payment-profiles/owner` are 403 for every non-owner, require existing session/CSRF protection, and reject credential-shaped fields.
+- `backend/app/integrations/payments.py`: credential-free payment option rows report availability, configuration status, sandbox status and `live_processing_enabled: false` for EcoCash, Visa and Mastercard.
+- `backend/app/models/schemas.py`, `backend/app/main.py`: response models, startup table initialisation, router wiring and no-store/Vary cache headers for per-user profile responses.
+- `frontend/index.html`, `frontend/src/pages/payment_profile.js`: Settings cards for the customer's own profile/history and a hidden owner card that appears only after the backend authorises the account. The owner can save, replace and remove an EcoCash number; only the masked suffix is displayed.
+- `frontend/src/services/api.js`, `frontend/src/main.js`, `frontend/src/pages/dashboard.js`, `frontend/src/styles/main.css`: API wrappers, profile clearing on sign-out, refresh on Settings entry, and additive styles.
+- `backend/tests/test_payment_profiles.py`, `frontend/tests/payment_merchant_profile.test.mjs`: regressions for owner gating, CSRF, owner/customer isolation, masked display, credential rejection, persistence, additive preservation, sandbox/configuration labels and no browser storage.
+
+Payments remain sandbox/mock-only. No paper balance, trade, refund, withdrawal, payout or real payment is connected to this profile. No PIN, OTP, password, card number, expiry, CVV or provider credential is accepted or stored.
+
 ## Test results
 
 Executed in `C:\Users\jrmal\Downloads\chattrader-git`:
 
 - Focused backend regressions: **70 passed, 1 warning** (`test_bot_schema_readiness`, `test_schema_initialization_concurrency`, `test_market_movement_regressions`, `test_market_intelligence`, `test_kraken_integration`).
-- Full backend suite: **644 passed, 26 skipped, 1 warning in 297.28s**; 0 failures.
-- Full frontend suite: **162 passed, 0 failed, 0 skipped**.
+- Focused payment-profile backend suite: **7 passed, 1 warning** (`test_payment_profiles`).
+- Full backend suite: **651 passed, 26 skipped, 1 warning in 267.68s**; 0 failures.
+- Full frontend suite: **167 passed, 0 failed, 0 skipped**.
 - Original extracted worktree final verification before transfer: backend **644 passed, 26 skipped**; frontend **162 passed**; focused verification **10 passed**; WebSocket repeat verification **10 passed**.
 - The only warning is the existing Starlette/httpx `TestClient` deprecation warning.
 
 ## Data preservation
 
 - No production database, environment variable, account, balance, paper trade, transaction, or payment record was modified.
-- No database was reset, dropped, recreated, or migrated destructively.
+- No database was reset, dropped, recreated, or migrated destructively. The new `owner_payment_profiles` table is additive `CREATE TABLE IF NOT EXISTS` on the auth database and was exercised only in temporary SQLite databases.
 - Local SQLite files in the extracted worktree retained their pre-test timestamps (`2026-12-17 19:14`).
 - Destructive or schema tests used temporary/in-memory databases only.
 - Real trading, withdrawals, charges, refunds, and payouts remain disabled.

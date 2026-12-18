@@ -223,3 +223,50 @@ def payments_capabilities_response() -> dict[str, Any]:
             ),
         },
     }
+
+
+def _profile_option(
+    *, option_id: str, label: str, config: PaymentProviderConfig
+) -> dict[str, Any]:
+    """Build one credential-free profile status row from config booleans only."""
+    if config.sandbox_enabled:
+        availability = "sandbox"
+        display_label = "Sandbox — test only"
+    elif config.mode == "live":
+        availability = "unavailable"
+        display_label = "Unavailable"
+    else:
+        availability = "coming_soon"
+        display_label = "Coming soon"
+    return {
+        "id": option_id,
+        "label": label,
+        "availability": availability,
+        "configuration_status": (
+            "configured" if config.configured else "requires_configuration"
+        ),
+        "sandbox_enabled": config.sandbox_enabled,
+        "live_processing_enabled": False,
+        "display_label": display_label,
+        "note": (
+            "Sandbox uses mock ledger entries only; no real payment is taken."
+            if config.sandbox_enabled
+            else "Real payment collection is disabled. No card details, CVVs or EcoCash PINs are collected here."
+        ),
+    }
+
+
+def payment_profile_options() -> list[dict[str, Any]]:
+    """Payment options with honest availability/configuration/sandbox labels.
+
+    Visa and Mastercard both use the same card-gateway configuration: the
+    network rows expose identical machine-readable status so the owner UI can
+    name each network without implying two separate integrations exist.
+    """
+    ecocash = get_payment_config()
+    card = get_card_payment_config()
+    return [
+        _profile_option(option_id="ecocash", label="EcoCash", config=ecocash),
+        _profile_option(option_id="visa", label="Visa", config=card),
+        _profile_option(option_id="mastercard", label="Mastercard", config=card),
+    ]

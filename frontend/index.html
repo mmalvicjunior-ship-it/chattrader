@@ -1692,10 +1692,55 @@
                 <p class="eyebrow">Preferences</p>
                 <h2>Settings</h2>
               </div>
-              <span class="mini-badge">Saved locally</span>
+              <span class="mini-badge">Preferences &amp; account</span>
             </div>
 
             <div class="settings-grid">
+              <article class="panel settings-card payment-profile-card customer-payment-card" id="customer-payment-profile-card">
+                <div class="settings-icon" aria-hidden="true">◎</div>
+                <div>
+                  <h3>Customer payment profile</h3>
+                  <p class="muted">Your own account and payment history only. Other customers, owner settings, paper balances and trades are never shown here.</p>
+                  <dl class="profile-summary">
+                    <div><dt>Account</dt><dd id="customer-profile-email">—</dd></div>
+                    <div><dt>User ID</dt><dd id="customer-profile-id">—</dd></div>
+                    <div><dt>My transactions</dt><dd id="customer-profile-history-count">—</dd></div>
+                    <div><dt>Payment options</dt><dd id="customer-profile-options">Not available yet</dd></div>
+                  </dl>
+                  <p id="customer-profile-feedback" class="muted fine-print" role="status"></p>
+                  <button type="button" id="customer-profile-refresh" class="button button-ghost">Refresh my profile</button>
+                </div>
+              </article>
+
+              <article class="panel settings-card payment-profile-card owner-payment-card" id="owner-payment-profile-card" hidden>
+                <div class="settings-icon" aria-hidden="true">◇</div>
+                <div>
+                  <h3>Payment &amp; Merchant Profile</h3>
+                  <p class="muted">Owner access only. This stores an EcoCash phone number for configuration display; it never stores a PIN, OTP, password, card detail or provider credential, and no real money can be collected here.</p>
+                  <p class="fine-print"><strong id="merchant-profile-access">Hidden</strong></p>
+                  <dl class="profile-summary">
+                    <div><dt>Saved EcoCash number</dt><dd id="merchant-ecocash-number">No EcoCash number saved</dd></div>
+                  </dl>
+                  <div class="merchant-profile-fields">
+                    <label class="payment-checkout-field" for="merchant-ecocash-phone">
+                      <span>EcoCash phone number</span>
+                      <input id="merchant-ecocash-phone" type="tel" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="Enter an EcoCash number">
+                    </label>
+                    <div class="merchant-profile-actions">
+                      <button type="button" id="merchant-ecocash-save" class="button button-ghost">Save number</button>
+                      <button type="button" id="merchant-ecocash-remove" class="button button-ghost">Remove number</button>
+                      <button type="button" id="merchant-profile-refresh" class="button button-ghost">Refresh status</button>
+                    </div>
+                  </div>
+                  <div class="merchant-status-list" aria-label="Payment method status">
+                    <p><strong>EcoCash</strong> <span id="merchant-ecocash-state">Not available yet</span></p>
+                    <p><strong>Visa</strong> <span id="merchant-visa-state">Not available yet</span></p>
+                    <p><strong>Mastercard</strong> <span id="merchant-mastercard-state">Not available yet</span></p>
+                  </div>
+                  <p id="merchant-profile-feedback" class="muted fine-print" role="status"></p>
+                </div>
+              </article>
+
               <article class="panel settings-card">
                 <div class="settings-icon" aria-hidden="true">◐</div>
                 <div>

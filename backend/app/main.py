@@ -34,11 +34,13 @@ from app.api import live as live_api
 from app.api import market as market_api
 from app.api import onboarding as onboarding_api
 from app.api import paper as paper_api
+from app.api import payment_profiles as payment_profiles_api
 from app.api import payments as payments_api
 from app.services.bot_trading import bot as legacy_bot
 from app.services.database import using_postgres
 from app.services.demo_simulation import demo_simulation as legacy_demo_simulation
 from app.services.paper_storage import ensure_schema_initialized
+from app.services.payment_profiles import get_owner_payment_profile_store
 from app.services.provider_connections import get_provider_connection_store
 from app.services.user_onboarding import get_user_onboarding_store
 from app.services.user_services import (
@@ -60,6 +62,8 @@ async def lifespan(_app: FastAPI):
     get_provider_connection_store().initialize()
     # Additive onboarding choices; existing auth data is preserved.
     get_user_onboarding_store().initialize()
+    # Additive owner-only merchant profile; customers and trading data stay separate.
+    get_owner_payment_profile_store().initialize()
     try:
         yield
     finally:
@@ -132,7 +136,11 @@ async def _auth_response_no_store(request: Request, call_next):
     """
     response = await call_next(request)
     path = request.url.path
-    if path.startswith("/api/auth/") or path.startswith("/api/onboarding"):
+    if (
+        path.startswith("/api/auth/")
+        or path.startswith("/api/onboarding")
+        or path.startswith("/api/payment-profiles")
+    ):
         response.headers["Cache-Control"] = "private, no-store"
         vary_parts = [
             part.strip()
@@ -158,6 +166,7 @@ app.include_router(auth_api.router)
 app.include_router(onboarding_api.router)
 app.include_router(account_connections_api.router)
 app.include_router(payments_api.router)
+app.include_router(payment_profiles_api.router)
 app.include_router(integrations_api.router)
 app.include_router(live_api.router)
 app.include_router(market_api.router)

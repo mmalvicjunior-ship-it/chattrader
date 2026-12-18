@@ -1,6 +1,10 @@
 import { initDashboard } from "./pages/dashboard.js";
 import { initConnections } from "./pages/connections.js";
 import {
+  initPaymentProfiles,
+  resetPaymentProfiles,
+} from "./pages/payment_profile.js";
+import {
   initOnboarding,
   maybeShowOnboardingAfterSignIn,
   resetOnboarding,
@@ -169,6 +173,9 @@ function showAuthGate(message = "") {
   setAuthMode("login");
   // Clear the previous identity from the shell without reloading the page.
   clearProfile();
+  // Owner/customer profile data is server-authorised and session-scoped; it
+  // must never linger for the next account that signs in at this tab.
+  resetPaymentProfiles();
   const password = element("auth-password");
   if (password) password.value = "";
   resetPasswordVisibility();
@@ -212,6 +219,7 @@ async function startApp() {
   try {
     await initDashboard();
     initConnections();
+    initPaymentProfiles();
   } catch (error) {
     // Keep the signed-in shell usable even if one panel fails to initialise.
     console.error("Chattrader failed to initialise:", error);

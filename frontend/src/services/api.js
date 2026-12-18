@@ -384,6 +384,25 @@ export function mockConfirmPaymentRefund(reference, outcome, options = {}) {
   );
 }
 
+// Owner payment/merchant profile and customer profile summary. The owner
+// routes are server-authorised: non-owners receive 403 and the frontend never
+// renders their fields. Only a masked phone suffix ever crosses the wire.
+export function getCustomerPaymentProfile(options = {}) {
+  return requestJson("/api/payment-profiles/me", options);
+}
+
+export function getOwnerPaymentProfile(options = {}) {
+  return requestJson("/api/payment-profiles/owner", options);
+}
+
+export function saveOwnerPaymentProfile(payload, options = {}) {
+  return requestJson("/api/payment-profiles/owner", {
+    ...options,
+    method: "POST",
+    body: payload,
+  });
+}
+
 export function sendChatMessage(payload, options = {}) {
   return requestJson("/api/chat", {
     method: "POST",

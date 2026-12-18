@@ -458,6 +458,55 @@ class OnboardingConnectResponse(BaseModel):
     onboarding: OnboardingStatusResponse
 
 
+class PaymentOptionStatus(BaseModel):
+    """Credential-free availability/configuration state for one option."""
+
+    id: str
+    label: str
+    availability: str
+    configuration_status: str
+    sandbox_enabled: bool
+    live_processing_enabled: bool
+    display_label: str
+    note: str
+
+
+class PaymentProfileAccount(BaseModel):
+    """The signed-in customer's own identity, taken from the session only."""
+
+    id: int
+    email: str
+
+
+class CustomerPaymentProfileResponse(BaseModel):
+    """A customer's own profile, options and payment ledger rows only."""
+
+    account: PaymentProfileAccount
+    payment_options: list[PaymentOptionStatus]
+    payment_history: list[dict[str, Any]]
+    history_count: int
+    note: str
+
+
+class OwnerPaymentProfileRequest(BaseModel):
+    """Owner-only EcoCash number update. No credential-shaped field exists."""
+
+    model_config = {"extra": "forbid"}
+
+    ecocash_phone_number: str | None = Field(default=None, max_length=64)
+
+
+class OwnerPaymentProfileResponse(BaseModel):
+    """Owner-only masked merchant profile plus card network readiness."""
+
+    ecocash_number_masked: str | None
+    has_ecocash_number: bool
+    payment_options: list[PaymentOptionStatus]
+    created_at: str | None
+    updated_at: str | None
+    note: str
+
+
 class MarketCatalogItem(BaseModel):
     """One registered, curated instrument from one implemented provider."""
 

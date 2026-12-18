@@ -10,7 +10,7 @@ Updated: 2026-12-18
 - Base commit before this work: `73c40d704f6eb1b6d01ac8ee81d0c462564cf4f2`
 - Latest verified code commit: `58211edbcd38890a874ff4fb99e8db507eb6ad28`
 - Commit message: `Fix bot schema readiness, market movement validation and provider status labels`
-- Push status: **blocked** — Git credential manager opened an authentication prompt; no stored GitHub credential, token, or GitHub CLI session is available locally.
+- Push status: **blocked** — the completed push attempt reported `Missing or invalid credentials.` from Git credential manager, then `fatal: unable to access ... Could not resolve host: github.com` after the hung credential process was stopped. The DNS failure was transient: a subsequent read-only `git ls-remote --heads origin staging` succeeded and still shows remote `staging` at `73c40d704f6eb1b6d01ac8ee81d0c462564cf4f2`. No stored GitHub credential, token, or GitHub CLI session is available locally.
 - Deployment status: **not deployed**. No production push, Vercel deployment, or branch promotion was performed.
 
 The originally active extracted project at `C:\Users\jrmal\Downloads\chattrader-main\chattrader-main` has no `.git` directory. To perform Git work safely, `staging` was cloned into a separate directory and only the verified source, test, and documentation files were transferred explicitly. No local files were overwritten or deleted.

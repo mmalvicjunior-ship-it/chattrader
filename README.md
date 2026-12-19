@@ -533,6 +533,53 @@ launcher is `backend/run_production.py`. Nothing connects to a broker or places 
 The opt-in PostgreSQL backend removes the *durable local disk* requirement, but hosting is still not
 validated. See the hosting limitations below before treating any host as production-ready.
 
+### Staging hosting Blueprint (Render + Neon + Vercel)
+
+`render.yaml` is a **staging-only** Blueprint. It deploys the `staging` branch to a free Render web
+service named `chattrader-backend-staging`, with `rootDir: backend`, build command
+`pip install -r requirements.txt -r requirements-postgres.txt`, start command
+`python run_production.py`, and health check `/api/health`. The PostgreSQL driver is installed
+explicitly because `backend/requirements.txt` alone does not contain it.
+
+Required backend environment variable **names** (no values are stored in Git):
+
+| Name | Purpose |
+| --- | --- |
+| `APP_ENV` | Enables the repository's existing fail-closed production validation. It does not enable live money or real trading. |
+| `DATABASE_URL` | Isolated Neon PostgreSQL/branch DSN with `sslmode=require` (or stronger). Marked `sync: false`; enter it only in the Render Dashboard. |
+| `AUTH_SECRET` | Strong, unique server-side secret (at least 32 characters). Marked `sync: false`; enter it only in the Render Dashboard. |
+| `CORS_ORIGINS` | Exact HTTPS Vercel frontend origin(s), comma-separated, no wildcards. Marked `sync: false`. |
+| `AUTH_COOKIE_SECURE` | `true`; session cookies are HTTPS-only. |
+| `AUTH_COOKIE_SAMESITE` | `none`; required for cross-site Vercel → Render cookies, and valid only with `AUTH_COOKIE_SECURE=true`. |
+| `AUTH_RENDER_PROXY_MODE` | `true`; the single explicit proxy-trust mode for Render ingress. |
+| `PAYMENTS_MODE` | `sandbox`; keeps the EcoCash adapter mock/sandbox-only. `CARD_GATEWAY_MODE` is left unset, so cards stay `unavailable`. |
+
+Optional and **not** in the Blueprint: `TRUSTED_PROXY_IPS` (must not be combined with
+`AUTH_RENDER_PROXY_MODE`) and `DATABASE_SCHEMA` (an isolated schema inside the staging database).
+Never set wildcard CORS or proxy trust. No connection string, API key, password, or secret belongs
+in `render.yaml`; values marked `sync: false` are prompted for in the Render Dashboard.
+
+Vercel integration is unchanged by this Blueprint. The existing root `vercel.json` serves the static
+frontend and rewrites `/api/*` to the bundled FastAPI function for same-origin deployments. For a
+separate Vercel frontend and Render backend:
+
+- The frontend API base is `window.CHART_APP_API_BASE_URL`, read from the
+  `meta[name="chattrader-api-base"]` tag in `frontend/index.html`. Set that tag's content to the
+  exact HTTPS Render origin before deploying the frontend. Setting `CHART_APP_API_BASE_URL` as a
+  Vercel environment variable alone does **not** rewrite the static HTML; it is consumed by the
+  local `frontend/server.mjs` development server.
+- `CORS_ORIGINS` on Render must include the exact HTTPS Vercel origin. Requests use
+  `credentials: "include"`, and the backend enables credentialed CORS. Cross-site cookies require
+  `AUTH_COOKIE_SECURE=true` with `AUTH_COOKIE_SAMESITE=none`.
+- CSRF protection is cookie-based: the frontend reads the host-only `chattrader_csrf` cookie and
+  sends it as `X-CSRF-Token` on non-GET/HEAD/OPTIONS requests. Do not block third-party cookies in
+  the browser for the Vercel origin.
+- Keep `/api/health` reachable on Render. Vercel rewrites do not proxy WebSocket upgrades, so
+  `/api/live/ticks` must target the Render origin directly if live ticks are needed.
+
+No Vercel setting is changed by this repository work. A Neon staging project/branch must be
+confirmed separately; no project ID, branch ID, or DSN is fabricated or committed here.
+
 ## Production preparation checklist
 
 1. Select an always-on Python host, durable mounted storage, a TLS-terminating reverse proxy, and

@@ -1,25 +1,31 @@
+# Staging-only Render Blueprint for the existing FastAPI backend.
+# Secrets are intentionally omitted: Render prompts for them in the Dashboard
+# when this Blueprint is applied. Never put DSNs, API keys, or secrets here.
 services:
   - type: web
-    name: chattrader-backend
-    env: python
+    name: chattrader-backend-staging
+    runtime: python
+    branch: staging
     plan: free
     rootDir: backend
-    buildCommand: "pip install -r requirements.txt"
-    startCommand: "uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+    buildCommand: "pip install -r requirements.txt -r requirements-postgres.txt"
+    startCommand: "python run_production.py"
     healthCheckPath: "/api/health"
-    autoDeploy: true
-    env:
+    autoDeployTrigger: commit
+    envVars:
+      - key: APP_ENV
+        value: production
       - key: DATABASE_URL
-        value: ""  # Neon PostgreSQL DSN with sslmode=require; set in Render Dashboard
+        sync: false
       - key: AUTH_SECRET
-        value: ""  # Random >=32 char secret; set in Render Dashboard
-      - key: AUTH_COOKIE_SECURE
-        value: "true"  # Must be true in production
+        sync: false
       - key: CORS_ORIGINS
-        value: ""  # Comma‑separated HTTPS origins; set in Render Dashboard
-      - key: TRUSTED_PROXY_IPS
-        value: ""  # Space‑separated IPs; leave empty for direct Render ingress
+        sync: false
+      - key: AUTH_COOKIE_SECURE
+        value: "true"
+      - key: AUTH_COOKIE_SAMESITE
+        value: "none"
       - key: AUTH_RENDER_PROXY_MODE
-        value: "true"  # Opt‑in Render proxy mode (recommended on Render)
+        value: "true"
       - key: PAYMENTS_MODE
-        value: "sandbox"  # Keep payment integrations sandbox/mock‑only
+        value: "sandbox"

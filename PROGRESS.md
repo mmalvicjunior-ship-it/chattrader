@@ -128,3 +128,36 @@ Executed in `C:\Users\jrmal\Downloads\chattrader-git`:
 ## Next recommended task
 
 Run the isolated Neon PostgreSQL suite, then verify the opt-in Paynow adapter against the authorised test integration using local environment variables only. No production deployment or live payment activation should occur without separate explicit approval.
+
+## Staging hosting completion (2026-12-19)
+
+Starting state was verified from the repository itself: clean `staging` branch at `1936acdefdbbc6844d53533ff6104b725c52f5f0`, tracking `origin/staging`.
+
+### Corrections actually made
+
+- `render.yaml`: replaced the invalid Blueprint keys with the documented schema (`runtime`, `envVars`, `autoDeployTrigger`) and made the service explicitly staging-only (`branch: staging`, service name `chattrader-backend-staging`, free plan, `rootDir: backend`).
+- `render.yaml`: build command now installs both `requirements.txt` and `requirements-postgres.txt`; `backend/requirements.txt` does not contain the `psycopg` driver required when `DATABASE_URL` is set.
+- `render.yaml`: start command now uses the repository's existing fail-closed launcher `python run_production.py` instead of raw Uvicorn, so Render proxy handling is applied.
+- `render.yaml`: added `APP_ENV=production` to enforce the existing security validation, `AUTH_COOKIE_SAMESITE=none` for cross-site Vercel → Render cookies (with `AUTH_COOKIE_SECURE=true`), and kept `AUTH_RENDER_PROXY_MODE=true` as the single proxy-trust mode. `PAYMENTS_MODE=sandbox` remains; cards are left unavailable.
+- `render.yaml`: `DATABASE_URL`, `AUTH_SECRET`, and `CORS_ORIGINS` are `sync: false` with no committed values; Render prompts for them in the Dashboard.
+- `README.md`: documented the staging Blueprint, all required environment variable names, Vercel integration requirements (`CHART_APP_API_BASE_URL` meta tag, exact HTTPS `CORS_ORIGINS`, `credentials: include`, `X-CSRF-Token`, Secure/SameSite cookies, `/api/health`, WebSocket caveat), and the fact that setting a Vercel env var alone does not rewrite the static HTML.
+- No Vercel configuration, production environment variable, database, account, balance, trade, session, or payment record was changed.
+
+### Verification results
+
+- Render Blueprint structural validation: PASS (parsed with PyYAML; expected service fields and env-var names/types asserted; no legacy `env`/`autoDeploy` keys).
+- `git diff --check`: PASS (only the benign CRLF normalization warning).
+- Added-line secret scan: PASS (0 DSNs, password assignments, API-key assignments, secret assignments, bearer tokens, or provider keys in the diff).
+- Targeted backend suites: **196 passed, 26 skipped, 1 warning** (`test_auth`, `test_api`, `test_account_isolation`, `test_onboarding`, `test_paper_trading`, `test_paper_persistence`, `test_demo_simulation`, `test_payment_profiles`, `test_payments_paynow`, `test_payments_ecocash`, `test_payments_cards`, `test_payments_capabilities`, `test_postgres_backend`, `test_startup_contract`). PostgreSQL-specific tests skipped because no isolated `TEST_DATABASE_URL` is configured.
+- Full backend suite: **664 passed, 26 skipped, 1 warning**. The only warning is the existing Starlette/httpx `TestClient` deprecation notice.
+- Full frontend suite: **171 passed, 0 failed, 0 skipped**.
+- Health endpoint: `/api/health` is `/api/health` in the Blueprint and returns status/service/version only; no external dependency.
+- Persistence audit: all account, session, user profile/onboarding, paper, demo, payment-profile, payment-ledger, and provider-connection stores use the shared PostgreSQL path when `DATABASE_URL` is configured; SQLite paths remain only as local fallbacks. Schema initialization is idempotent/additive. No data was reset, dropped or migrated.
+
+### Neon status
+
+BLOCKED. No Neon CLI, API key, profile, config directory, `.neon` context file, or `DATABASE_URL` is available in this environment. No project ID, branch ID, or database identity was fabricated. The user must confirm the isolated `chattrader-staging` project/branch/database in Neon Console and enter its DSN only in the Render Dashboard; never paste it into chat or Git.
+
+### Remaining manual action
+
+Create the Render web service from this Blueprint after confirming the isolated Neon staging database, set the three `sync: false` values in the Render Dashboard, and then set the frontend API base/meta tag and `CORS_ORIGINS` to the matching HTTPS origins. No deployment is performed by this commit.

@@ -50,6 +50,7 @@ class AuthUserPayload(BaseModel):
 
 class AuthSessionResponse(BaseModel):
     user: AuthUserPayload
+    csrf_token: str = ""
 
 
 class LogoutResponse(BaseModel):
@@ -174,7 +175,8 @@ def _issue_session(response: Response, user: dict[str, object]) -> AuthSessionRe
         max_age=session.max_age,
     )
     return AuthSessionResponse(
-        user=AuthUserPayload(id=int(user["id"]), email=str(user["email"]))
+        user=AuthUserPayload(id=int(user["id"]), email=str(user["email"])),
+        csrf_token=session.csrf_token,
     )
 
 
@@ -239,9 +241,16 @@ def login(
 
 @router.get("/me", response_model=AuthSessionResponse)
 def me(user: AuthUser = Depends(get_current_user)) -> AuthSessionResponse:
-    """Return the signed-in account. Requires a valid session or bearer token."""
+    """Return the signed-in account and its CSRF token for cookie sessions.
+
+    A cross-origin browser cannot read the API-scoped ``chattrader_csrf``
+    cookie from ``document.cookie``, so the authenticated session response
+    returns the exact validated token for the double-submit header. No session
+    token is ever returned; bearer clients receive no CSRF token.
+    """
     return AuthSessionResponse(
-        user=AuthUserPayload(id=user.id, email=user.email)
+        user=AuthUserPayload(id=user.id, email=user.email),
+        csrf_token=user.csrf_token,
     )
 
 

@@ -118,6 +118,7 @@ def test_register_signs_in_and_creates_a_private_paper_account(client):
     assert "token" not in body
     assert "password" not in body
     assert "password_hash" not in str(body)
+    assert body["csrf_token"] == client.cookies.get(csrf_cookie_name())
 
     set_cookies = response.headers.get_list("set-cookie")
     session_cookie = next(c for c in set_cookies if c.startswith(f"{session_cookie_name()}="))
@@ -130,6 +131,7 @@ def test_register_signs_in_and_creates_a_private_paper_account(client):
     me = client.get("/api/auth/me")
     assert me.status_code == 200
     assert me.json()["user"]["email"] == "alice@example.com"
+    assert me.json()["csrf_token"] == client.cookies.get(csrf_cookie_name())
 
     account = client.get("/api/paper/account")
     assert account.status_code == 200
@@ -233,6 +235,7 @@ def test_login_and_logout_flow(client):
     )
     assert login.status_code == 200
     assert login.json()["user"]["email"] == "alice@example.com"
+    assert login.json()["csrf_token"] == client.cookies.get(csrf_cookie_name())
     assert client.get("/api/auth/me").status_code == 200
 
     # Logout is idempotent and never requires a CSRF header.
@@ -363,6 +366,7 @@ def test_bearer_tokens_work_without_csrf_and_are_not_returned_in_json(client):
     me = client.get("/api/auth/me", headers=bearer)
     assert me.status_code == 200
     assert me.json()["user"]["email"] == "api@example.com"
+    assert me.json()["csrf_token"] == ""
 
     trade = client.post(
         "/api/paper/trade",

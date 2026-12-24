@@ -4,6 +4,24 @@ export const backendBaseUrl =
   (typeof window !== "undefined" && window.CHART_APP_API_BASE_URL) ||
   "http://127.0.0.1:8000";
 
+// In cross-origin deployments (for example Vercel Preview -> Render), the
+// CSRF cookie belongs to the API origin and is invisible to document.cookie.
+// The authenticated session response carries the exact server-validated token
+// so writes can keep sending the double-submit X-CSRF-Token header without
+// weakening CSRF or cookie security.
+let rememberedCsrfToken = "";
+
+function rememberCsrfToken(payload) {
+  const token = payload?.csrf_token;
+  if (typeof token === "string" && token) {
+    rememberedCsrfToken = token;
+  }
+}
+
+function clearCsrfToken() {
+  rememberedCsrfToken = "";
+}
+
 export const API_TIMEOUT_MS = 8000;
 // Explorer and comparison requests can fetch several independent public
 // snapshots. They need a longer budget than a single chart request.
@@ -71,7 +89,7 @@ async function requestJson(path, options = {}) {
     const csrfToken =
       method === "GET" || method === "HEAD" || method === "OPTIONS"
         ? ""
-        : readCookie("chattrader_csrf");
+        : rememberedCsrfToken || readCookie("chattrader_csrf");
     response = await fetch(`${backendBaseUrl}${path}`, {
       ...rest,
       credentials: "include",
@@ -114,16 +132,19 @@ async function requestJson(path, options = {}) {
     );
     error.status = response.status;
     error.payload = payload;
-    if (
-      response.status === 401 &&
-      typeof window !== "undefined" &&
-      typeof window.dispatchEvent === "function" &&
-      !path.startsWith("/api/auth/")
-    ) {
-      window.dispatchEvent(new CustomEvent("chattrader:unauthorized"));
+    if (response.status === 401) {
+      clearCsrfToken();
+      if (
+        typeof window !== "undefined" &&
+        typeof window.dispatchEvent === "function" &&
+        !path.startsWith("/api/auth/")
+      ) {
+        window.dispatchEvent(new CustomEvent("chattrader:unauthorized"));
+      }
     }
     throw error;
   }
+  rememberCsrfToken(payload);
   return payload;
 }
 
@@ -504,8 +525,9 @@ export function resetDemo(options = {}) {
   return requestJson("/api/demo/reset", { method: "POST", ...options });
 }
 
-// Authentication. The backend sets an HttpOnly session cookie and a readable
-// CSRF cookie; no session token is ever returned in JSON.
+// Authentication. The backend sets an HttpOnly session cookie and an API-scoped
+// CSRF cookie; no session token is ever returned in JSON. Authenticated session
+// responses include only the CSRF token for cross-origin browser writes.
 export function getCurrentUser(options = {}) {
   return requestJson("/api/auth/me", options);
 }
@@ -527,5 +549,10 @@ export function loginAccount(credentials, options = {}) {
 }
 
 export function logoutAccount(options = {}) {
-  return requestJson("/api/auth/logout", { ...options, method: "POST" });
+  return requestJson("/api/auth/logout", { ...options, method: "POST" }).then(
+    (payload) => {
+      clearCsrfToken();
+      return payload;
+    }
+  );
 }

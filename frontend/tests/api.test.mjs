@@ -228,6 +228,59 @@ test("auth requests include cookies and CSRF on writes without exposing session 
   }
 });
 
+test("cross-origin sessions use the API CSRF token for onboarding writes", async () => {
+  const originalFetch = global.fetch;
+  const originalDocument = global.document;
+  delete global.document;
+  const calls = [];
+  global.fetch = async (url, init) => {
+    calls.push({ url, init });
+    if (url.endsWith("/api/auth/logout")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ status: "signed_out" }) };
+    }
+    if (url.endsWith("/api/auth/login")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ user: { id: 1, email: "alice@example.com" }, csrf_token: "login-csrf" }) };
+    }
+    if (url.endsWith("/api/auth/me")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ user: { id: 1, email: "alice@example.com" }, csrf_token: "me-csrf" }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ connected: true }) };
+  };
+
+  const lastCallTo = (path) => [...calls].reverse().find(({ url }) => url.endsWith(path));
+
+  try {
+    // Clear any remembered token left by earlier tests, then simulate a
+    // cross-origin browser whose document.cookie cannot see the API cookie.
+    await api.logoutAccount();
+    calls.length = 0;
+
+    await api.loginAccount({ email: "alice@example.com", password: "passphrase" });
+    await api.connectOnboardingPlatform("deriv");
+    let connect = lastCallTo("/api/onboarding/connect");
+    assert.equal(connect.init.credentials, "include");
+    assert.equal(connect.init.method, "POST");
+    assert.equal(connect.init.headers["X-CSRF-Token"], "login-csrf");
+    assert.equal(JSON.parse(connect.init.body).provider_id, "deriv");
+
+    await api.logoutAccount();
+    await api.getCurrentUser();
+    assert.equal(lastCallTo("/api/auth/me").init.headers["X-CSRF-Token"], undefined);
+    await api.connectOnboardingPlatform("kraken");
+    connect = lastCallTo("/api/onboarding/connect");
+    assert.equal(connect.init.headers["X-CSRF-Token"], "me-csrf");
+    assert.equal(JSON.parse(connect.init.body).provider_id, "kraken");
+
+    await api.logoutAccount();
+    await api.skipOnboarding();
+    assert.equal(lastCallTo("/api/onboarding/skip").init.headers["X-CSRF-Token"], undefined);
+  } finally {
+    global.fetch = originalFetch;
+    if (originalDocument === undefined) delete global.document;
+    else global.document = originalDocument;
+  }
+});
+
 test("startBot surfaces provider validation detail for the bot feedback area", async () => {
   const originalFetch = global.fetch;
   global.fetch = async (url, init) => {

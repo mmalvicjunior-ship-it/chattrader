@@ -32,6 +32,11 @@ class AuthUser:
 
     id: int
     email: str
+    # Only populated for cookie-authenticated requests whose CSRF cookie
+    # matches the server-side session hash. Cross-origin browser frontends
+    # cannot read an API-scoped document.cookie, so the authenticated session
+    # response returns this exact token for the double-submit header.
+    csrf_token: str = ""
 
 
 def session_cookie_name() -> str:
@@ -162,6 +167,11 @@ def get_current_user(request: Request, response: Response) -> AuthUser:
         if source == "cookie":
             clear_session_cookies(response)
         raise _unauthorized("Your session has expired. Please sign in again.")
+    csrf_token = ""
+    if source == "cookie":
+        candidate = request.cookies.get(csrf_cookie_name()) or ""
+        if candidate and get_auth_store().verify_csrf(session, candidate):
+            csrf_token = candidate
     if source == "cookie" and request.method.upper() not in SAFE_METHODS:
         _validate_csrf(request, session)
     if source == "cookie" and session.get("renewed"):
@@ -170,15 +180,18 @@ def get_current_user(request: Request, response: Response) -> AuthUser:
         # the caller's existing CSRF cookie value when it still matches the
         # stored CSRF hash, so the browser copy cannot expire earlier than
         # the session it references. Bearer clients need no cookie rewrite.
-        csrf_token = request.cookies.get(csrf_cookie_name()) or ""
-        if csrf_token and get_auth_store().verify_csrf(session, csrf_token):
+        if csrf_token:
             set_session_cookies(
                 response,
                 token=token,
                 csrf_token=csrf_token,
                 max_age=int(session.get("max_age") or 0),
             )
-    return AuthUser(id=int(session["user_id"]), email=str(session["email"]))
+    return AuthUser(
+        id=int(session["user_id"]),
+        email=str(session["email"]),
+        csrf_token=csrf_token,
+    )
 
 
 def get_optional_user(request: Request) -> AuthUser | None:

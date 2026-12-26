@@ -47,8 +47,8 @@ import sqlite3
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from app.auth import AuthUser, get_current_user
-from app.integrations.payments import payments_capabilities_response
-from app.services.payment_profiles import resolve_owner_user_id
+from app.integrations.payments import paynow_readiness, payments_capabilities_response
+from app.services.payment_profiles import is_owner, resolve_owner_user_id
 from app.services.payment_transactions import (
     PaymentError,
     apply_paynow_status_update,
@@ -61,13 +61,15 @@ from app.services.payment_transactions import (
     get_payment_transaction,
     initiate_sandbox_transaction,
     list_payment_transactions,
+    owner_payment_dashboard,
     request_payment_refund,
+    set_payment_settlement_status,
 )
 router = APIRouter(tags=["payments"])
 
 _ALLOWED_CREATE_FIELDS = {
     "kind", "amount_cents", "currency", "client_reference",
-    "payment_method", "provider_id",
+    "payment_method", "provider_id", "selected_method",
 }
 _ALLOWED_CONFIRM_FIELDS = {"outcome"}
 
@@ -125,6 +127,51 @@ def get_payment_capabilities(
     return payments_capabilities_response()
 
 
+@router.get("/api/payments/owner-dashboard")
+def get_owner_payment_dashboard(
+    limit: int = Query(default=200, ge=1, le=500),
+    user: AuthUser = Depends(get_current_user),
+) -> dict:
+    """Owner-only totals, method breakdown, verification and settlement status."""
+    if not is_owner(user):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "owner_access_required",
+                "message": "Payment settlement data is available only to the authorised owner account.",
+            },
+        )
+    payload = owner_payment_dashboard(limit=limit)
+    payload["paynow_readiness"] = paynow_readiness()
+    return payload
+
+
+@router.post("/api/payments/owner-dashboard/settlement")
+def post_owner_settlement_status(
+    payload: dict = Body(...),
+    user: AuthUser = Depends(get_current_user),
+) -> dict:
+    """Record Paynow settlement status on a provider-verified transaction."""
+    if not is_owner(user):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "owner_access_required",
+                "message": "Only the authorised owner account can record settlement.",
+            },
+        )
+    body = _reject_unknown_fields(payload, {"reference", "settlement_status"})
+    try:
+        return set_payment_settlement_status(
+            reference=str(body.get("reference") or ""),
+            settlement_status=body.get("settlement_status"),
+        )
+    except PaymentError as error:
+        raise _raise_payment_error(error) from error
+    except (sqlite3.Error, OSError, RuntimeError) as error:
+        raise _storage_error() from error
+
+
 @router.post("/api/payments/transactions", status_code=201)
 def create_transaction_endpoint(
     payload: dict = Body(default_factory=dict),
@@ -141,9 +188,11 @@ def create_transaction_endpoint(
             client_reference=body.get("client_reference"),
             provider_id=body.get("provider_id"),
             payment_method=body.get("payment_method"),
-            # Server-derived merchant association: customers cannot choose or
-            # see the owner profile, and no customer or paper account is used.
+            # Server-derived merchant association and identity: customers
+            # cannot choose the owner profile, email or another user's records.
             merchant_owner_user_id=resolve_owner_user_id(),
+            selected_method=body.get("selected_method"),
+            customer_email=user.email,
         )
     except PaymentError as error:
         raise _raise_payment_error(error) from error

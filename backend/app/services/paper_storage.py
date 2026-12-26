@@ -26,7 +26,7 @@ from app.services.database import (
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _BACKEND_DIR / "data" / "paper_trading.sqlite3"
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 _SCHEMA_SQL = (
     """
@@ -211,6 +211,50 @@ _PAYMENT_PROVIDER_MIGRATION = (
     "ALTER TABLE payment_transactions ADD COLUMN last_provider_status TEXT",
     "ALTER TABLE payment_transactions ADD COLUMN last_status_check_at TEXT",
 )
+# Verified MetaTrader 5 automation records live in their own additive tables.
+# They never share balances, positions, trades or cash with paper accounts.
+_MT5_TRADING_MIGRATION = (
+    "CREATE TABLE IF NOT EXISTS mt5_trading_state ("
+    "user_id INTEGER PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS mt5_signals ("
+    "signal_key TEXT PRIMARY KEY, user_id INTEGER NOT NULL, symbol TEXT NOT NULL, "
+    "timeframe TEXT NOT NULL, direction TEXT NOT NULL, candle_time TEXT NOT NULL, "
+    "reason TEXT NOT NULL, indicators_json TEXT NOT NULL, mode TEXT NOT NULL, "
+    "created_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS mt5_executions ("
+    "client_order_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, mode TEXT NOT NULL, "
+    "symbol TEXT NOT NULL, side TEXT NOT NULL, volume REAL NOT NULL, price REAL NOT NULL, "
+    "sl REAL NOT NULL, tp REAL NOT NULL, order_ticket INTEGER NOT NULL, "
+    "deal_ticket INTEGER NOT NULL, position_ticket INTEGER, broker_login INTEGER NOT NULL, "
+    "broker_server TEXT NOT NULL, signal_key TEXT NOT NULL, status TEXT NOT NULL, "
+    "created_at TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_signals_user ON mt5_signals(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_executions_user ON mt5_executions(user_id, created_at)",
+)
+# Additive payment settlement reporting and withdrawal-management ledger.
+# Withdrawal rows are separate from both broker balances and paper accounts.
+_WITHDRAWALS_MIGRATION = (
+    "ALTER TABLE payment_transactions ADD COLUMN selected_method TEXT",
+    "ALTER TABLE payment_transactions ADD COLUMN settlement_status TEXT NOT NULL DEFAULT 'unsettled'",
+    "ALTER TABLE payment_transactions ADD COLUMN customer_email TEXT",
+    "CREATE TABLE IF NOT EXISTS withdrawal_destinations ("
+    "user_id INTEGER NOT NULL, method TEXT NOT NULL, destination_masked TEXT NOT NULL, "
+    "verified INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, "
+    "PRIMARY KEY (user_id, method))",
+    "CREATE TABLE IF NOT EXISTS withdrawal_requests ("
+    "request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, client_request_id TEXT NOT NULL, "
+    "method TEXT NOT NULL, destination_masked TEXT NOT NULL, amount_cents INTEGER NOT NULL, "
+    "currency TEXT NOT NULL, status TEXT NOT NULL, broker_login INTEGER, "
+    "broker_server TEXT, verified_balance_cents INTEGER, provider_reference TEXT, "
+    "failure_code TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+    "UNIQUE (user_id, client_request_id))",
+    "CREATE TABLE IF NOT EXISTS withdrawal_events ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, "
+    "from_status TEXT, to_status TEXT NOT NULL, actor TEXT NOT NULL, "
+    "note TEXT NOT NULL, provider_event_id TEXT, created_at TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_user ON withdrawal_requests(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_withdrawal_events_request ON withdrawal_events(request_id, id)",
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_SQL,
     2: (_ACCOUNT_EPOCH_MIGRATION,),
@@ -220,6 +264,8 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     6: _PAYMENTS_MIGRATION,
     7: _PAYMENT_METHODS_MIGRATION,
     8: _PAYMENT_PROVIDER_MIGRATION,
+    9: _MT5_TRADING_MIGRATION,
+    10: _WITHDRAWALS_MIGRATION,
 }
 
 # PostgreSQL schema. A single account row per (user_id, namespace); the SQLite
@@ -352,6 +398,99 @@ _PG_SCHEMA_SQL = (
     "ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS owner_id TEXT",
     "ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS lease_expires_at TEXT",
     "ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS state_version INTEGER NOT NULL DEFAULT 0",
+    # Verified MT5 trading state, signals and executions; separate from paper.
+    """
+    CREATE TABLE IF NOT EXISTS mt5_trading_state (
+        user_id INTEGER PRIMARY KEY,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mt5_signals (
+        signal_key TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        symbol TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        candle_time TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        indicators_json TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mt5_executions (
+        client_order_id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        mode TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        volume DOUBLE PRECISION NOT NULL,
+        price DOUBLE PRECISION NOT NULL,
+        sl DOUBLE PRECISION NOT NULL,
+        tp DOUBLE PRECISION NOT NULL,
+        order_ticket BIGINT NOT NULL,
+        deal_ticket BIGINT NOT NULL,
+        position_ticket BIGINT,
+        broker_login INTEGER NOT NULL,
+        broker_server TEXT NOT NULL,
+        signal_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mt5_signals_user ON mt5_signals(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_executions_user ON mt5_executions(user_id, created_at)",
+    # Additive settlement reporting columns and withdrawal ledger (Postgres).
+    "ALTER TABLE payment_transactions ADD COLUMN IF NOT EXISTS selected_method TEXT",
+    "ALTER TABLE payment_transactions ADD COLUMN IF NOT EXISTS settlement_status TEXT NOT NULL DEFAULT 'unsettled'",
+    "ALTER TABLE payment_transactions ADD COLUMN IF NOT EXISTS customer_email TEXT",
+    """
+    CREATE TABLE IF NOT EXISTS withdrawal_destinations (
+        user_id INTEGER NOT NULL,
+        method TEXT NOT NULL,
+        destination_masked TEXT NOT NULL,
+        verified INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, method)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS withdrawal_requests (
+        request_id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        client_request_id TEXT NOT NULL,
+        method TEXT NOT NULL,
+        destination_masked TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+        currency TEXT NOT NULL,
+        status TEXT NOT NULL,
+        broker_login INTEGER,
+        broker_server TEXT,
+        verified_balance_cents INTEGER,
+        provider_reference TEXT,
+        failure_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (user_id, client_request_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS withdrawal_events (
+        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        from_status TEXT,
+        to_status TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        note TEXT NOT NULL,
+        provider_event_id TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_user ON withdrawal_requests(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_withdrawal_events_request ON withdrawal_events(request_id, id)",
 )
 
 _paper_schema = SchemaInitializer("paper")

@@ -29,3 +29,69 @@ services:
         value: "true"
       - key: PAYMENTS_MODE
         value: "sandbox"
+      - key: ECOCASH_MERCHANT_ID
+        sync: false
+      - key: ECOCASH_BASE_URL
+        sync: false
+      - key: ECOCASH_CALLBACK_SECRET
+        sync: false
+      - key: ECOCASH_API_KEY
+        sync: false
+      - key: ECOCASH_RETURN_URL
+        sync: false
+      - key: ECOCASH_RESULT_URL
+        sync: false
+      - key: ECOCASH_SANDBOX_ADAPTER
+        value: "mock"
+      - key: ECOCASH_TIMEOUT_SECONDS
+        value: "5"
+      - key: CARD_GATEWAY_MERCHANT_ID
+        sync: false
+      - key: CARD_GATEWAY_BASE_URL
+        sync: false
+      - key: CARD_GATEWAY_CALLBACK_SECRET
+        sync: false
+      - key: CARD_GATEWAY_API_KEY
+        sync: false
+      - key: CARD_GATEWAY_RETURN_URL
+        sync: false
+      - key: CARD_GATEWAY_RESULT_URL
+        sync: false
+      - key: CARD_GATEWAY_SANDBOX_ADAPTER
+        value: "mock"
+      - key: CARD_GATEWAY_TIMEOUT_SECONDS
+        value: "5"
+      - key: PAYNOW_INTEGRATION_ID
+        sync: false
+      - key: PAYNOW_INTEGRATION_KEY
+        sync: false
+      - key: PAYNOW_CALLBACK_SECRET
+        sync: false
+      - key: PAYNOW_BASE_URL
+        sync: false
+      - key: PAYNOW_RETURN_URL
+        sync: false
+      - key: PAYNOW_RESULT_URL
+        sync: false
+      - key: PAYNOW_MODE
+        value: "unavailable"
+      - key: PAYNOW_TIMEOUT_SECONDS
+        value: "5"
+      - key: PAYNOW_SANDBOX_ADAPTER
+        value: "mock"
+      - key: PAYNOW_LIVE_APPROVED
+        value: "false"
+      - key: WITHDRAWALS_LIVE_ENABLED
+        value: "false"
+      - key: BANK_WITHDRAWALS_ENABLED
+        value: "false"
+      - key: WITHDRAWAL_WEBHOOK_SECRET
+        sync: false
+      - key: WITHDRAWAL_DESTINATIONS_JSON
+        sync: false
+      - key: MT5_EXPECTED_LOGIN
+        sync: false
+      - key: MT5_EXPECTED_SERVER
+        sync: false
+      - key: MT5_MAGIC
+        value: "20261224"

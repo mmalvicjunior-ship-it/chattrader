@@ -8,8 +8,10 @@
 
 import {
   getCustomerPaymentProfile,
+  getOwnerPaymentDashboard,
   getOwnerPaymentProfile,
   saveOwnerPaymentProfile,
+  setOwnerPaymentSettlement,
 } from "../services/api.js";
 
 let bound = false;
@@ -70,9 +72,11 @@ function renderOwnerProfile(payload) {
     hasNumber ? payload.ecocash_number_masked || "****" : "No EcoCash number saved"
   );
   const options = optionsById(payload);
-  setText("merchant-ecocash-state", optionLabel(options.ecocash));
-  setText("merchant-visa-state", optionLabel(options.visa));
-  setText("merchant-mastercard-state", optionLabel(options.mastercard));
+  for (const id of [
+    "ecocash", "visa", "mastercard", "onemoney", "telecash", "paynow"
+  ]) {
+    setText(`merchant-${id}-state`, optionLabel(options[id]));
+  }
   setText("merchant-profile-access", "Owner access verified");
   setText(
     "merchant-profile-feedback",
@@ -87,18 +91,144 @@ function renderOwnerProfile(payload) {
 function showOwnerCard(visible) {
   const card = element("owner-payment-profile-card");
   if (card) card.hidden = !visible;
+  const dashboard = element("owner-payment-dashboard-card");
+  if (dashboard) dashboard.hidden = !visible;
 }
 
 function clearOwnerCard() {
   showOwnerCard(false);
   setText("merchant-profile-access", "Hidden");
   setText("merchant-ecocash-number", "No EcoCash number saved");
-  setText("merchant-ecocash-state", "Not available yet");
-  setText("merchant-visa-state", "Not available yet");
-  setText("merchant-mastercard-state", "Not available yet");
+  for (const id of [
+    "ecocash", "visa", "mastercard", "onemoney", "telecash", "paynow"
+  ]) {
+    setText(`merchant-${id}-state`, "Not available yet");
+  }
   setText("merchant-profile-feedback", "");
+  setText("owner-dashboard-deposited", "—");
+  setText("owner-dashboard-settled", "—");
+  setText("owner-dashboard-paynow-ready", "Not ready");
+  setText("owner-dashboard-feedback", "");
+  const container = element("owner-dashboard-transactions");
+  if (container) container.replaceChildren();
   const input = element("merchant-ecocash-phone");
   if (input) input.value = "";
+}
+
+function formatCents(value, currency = "") {
+  const amount = Number(value);
+  const text = Number.isFinite(amount) ? (amount / 100).toFixed(2) : "0.00";
+  return currency ? `${currency} ${text}` : text;
+}
+
+function renderOwnerDashboard(payload) {
+  const totals = payload?.totals_by_currency || {};
+  const summaries = Object.entries(totals).map(
+    ([currency, bucket]) =>
+      `${formatCents(bucket.deposited_cents, currency)} (${bucket.deposit_count})`
+  );
+  const settled = Object.entries(totals).map(
+    ([currency, bucket]) => formatCents(bucket.settled_cents, currency)
+  );
+  setText(
+    "owner-dashboard-deposited",
+    summaries.length ? summaries.join("; ") : "0.00"
+  );
+  setText(
+    "owner-dashboard-settled",
+    settled.length ? settled.join("; ") : "0.00"
+  );
+  const ready = payload?.paynow_readiness?.live_processing_ready === true;
+  setText(
+    "owner-dashboard-paynow-ready",
+    ready ? "Approved & configured" : "Not ready — live collection stays off"
+  );
+  const container = element("owner-dashboard-transactions");
+  if (!container) return;
+  container.replaceChildren();
+  const rows = Array.isArray(payload?.transactions) ? payload.transactions : [];
+  if (!rows.length) {
+    const note = document.createElement("p");
+    note.className = "muted fine-print";
+    note.textContent = "No provider-verified settlement rows yet.";
+    container.append(note);
+    return;
+  }
+  for (const row of rows.slice(0, 50)) {
+    const item = document.createElement("div");
+    item.className = "ecocash-transaction-row";
+    const reference = document.createElement("span");
+    reference.className = "ecocash-transaction-reference";
+    reference.textContent = String(row.reference || "—");
+    const detail = document.createElement("span");
+    detail.textContent = [
+      row.customer_email || "—",
+      row.selected_method || row.kind || "—",
+      formatCents(row.amount_cents, row.currency),
+      `Provider: ${row.provider_verification_status || "awaiting_provider_verification"}`,
+      `Settlement: ${row.settlement_status || "unsettled"}`,
+      String(row.created_at || "").slice(0, 10),
+    ].join(" · ");
+    item.append(reference, detail);
+    if (
+      row.status === "successful" &&
+      row.settlement_status !== "settled" &&
+      row.settlement_status !== "rejected"
+    ) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "button button-ghost payment-action";
+      button.textContent = "Mark settled";
+      button.addEventListener("click", () => {
+        void markOwnerSettlement(row.reference, "settled");
+      });
+      const reject = document.createElement("button");
+      reject.type = "button";
+      reject.className = "button button-ghost payment-action";
+      reject.textContent = "Mark rejected";
+      reject.addEventListener("click", () => {
+        void markOwnerSettlement(row.reference, "rejected");
+      });
+      item.append(button, reject);
+    }
+    container.append(item);
+  }
+}
+
+async function loadOwnerDashboard() {
+  try {
+    renderOwnerDashboard(await getOwnerPaymentDashboard());
+  } catch (error) {
+    if (error?.status === 401 || error?.status === 403) {
+      clearOwnerCard();
+      return;
+    }
+    setText(
+      "owner-dashboard-feedback",
+      `${error?.message || "Could not load the settlement dashboard."} No data changed.`
+    );
+  }
+}
+
+async function markOwnerSettlement(reference, settlementStatus) {
+  setText("owner-dashboard-feedback", "Working…");
+  try {
+    await setOwnerPaymentSettlement({
+      reference,
+      settlement_status: settlementStatus,
+    });
+    setText(
+      "owner-dashboard-feedback",
+      `${reference} marked ${settlementStatus}. Only the owner can record settlement.`
+    );
+    await loadOwnerDashboard();
+  } catch (error) {
+    if (error?.status === 401 || error?.status === 403) return;
+    setText(
+      "owner-dashboard-feedback",
+      `${error?.message || "Settlement was not updated."} No data changed.`
+    );
+  }
 }
 
 async function loadCustomerProfile() {
@@ -135,6 +265,9 @@ export function refreshPaymentProfiles() {
   const task = (async () => {
     await loadCustomerProfile();
     await loadOwnerProfile();
+    if (!element("owner-payment-dashboard-card")?.hidden) {
+      await loadOwnerDashboard();
+    }
   })();
   inFlight = task;
   void task.finally(() => {
@@ -204,6 +337,9 @@ export function initPaymentProfiles() {
   });
   element("merchant-ecocash-remove")?.addEventListener("click", () => {
     void removeOwnerNumber();
+  });
+  element("owner-dashboard-refresh")?.addEventListener("click", () => {
+    void loadOwnerDashboard();
   });
   clearOwnerCard();
 }

@@ -53,6 +53,7 @@ def two_users(tmp_path, monkeypatch):
         "ENVIRONMENT",
         "DATABASE_URL",
         "PAYMENTS_MODE",
+        "PAYNOW_MODE",
         "ECOCASH_BASE_URL",
         "ECOCASH_MERCHANT_ID",
         "ECOCASH_CALLBACK_SECRET",
@@ -107,6 +108,7 @@ def _save(owner: TestClient, body: dict):
 
 def _enable_sandbox(monkeypatch):
     monkeypatch.setenv("PAYMENTS_MODE", "sandbox")
+    monkeypatch.setenv("PAYNOW_MODE", "sandbox")
     monkeypatch.setenv("ECOCASH_BASE_URL", "https://sandbox.invalid/ecocash")
     monkeypatch.setenv("ECOCASH_MERCHANT_ID", "profile-test-merchant")
     monkeypatch.setenv("ECOCASH_CALLBACK_SECRET", CALLBACK_SECRET)
@@ -114,6 +116,9 @@ def _enable_sandbox(monkeypatch):
     monkeypatch.setenv("CARD_GATEWAY_BASE_URL", "https://sandbox.invalid/card")
     monkeypatch.setenv("CARD_GATEWAY_MERCHANT_ID", "profile-test-card-merchant")
     monkeypatch.setenv("CARD_GATEWAY_CALLBACK_SECRET", CALLBACK_SECRET)
+    monkeypatch.setenv("PAYNOW_BASE_URL", "https://sandbox.invalid/paynow")
+    monkeypatch.setenv("PAYNOW_INTEGRATION_ID", "profile-test-paynow")
+    monkeypatch.setenv("PAYNOW_CALLBACK_SECRET", CALLBACK_SECRET)
 
 
 def _owner_rows(tmp_path):
@@ -292,7 +297,9 @@ def test_payment_options_report_configuration_and_sandbox_state(
 
     payload = owner.get("/api/payment-profiles/owner").json()
     options = {item["id"]: item for item in payload["payment_options"]}
-    assert set(options) == {"ecocash", "visa", "mastercard"}
+    assert set(options) == {
+        "ecocash", "visa", "mastercard", "onemoney", "telecash", "paynow"
+    }
     for option in options.values():
         assert option["availability"] == "sandbox"
         assert option["configuration_status"] == "configured"
@@ -302,14 +309,22 @@ def test_payment_options_report_configuration_and_sandbox_state(
 
     monkeypatch.setenv("PAYMENTS_MODE", "live")
     monkeypatch.setenv("CARD_GATEWAY_MODE", "unavailable")
+    monkeypatch.setenv("PAYNOW_MODE", "unavailable")
     monkeypatch.delenv("ECOCASH_MERCHANT_ID", raising=False)
     monkeypatch.delenv("CARD_GATEWAY_MERCHANT_ID", raising=False)
+    monkeypatch.delenv("PAYNOW_INTEGRATION_ID", raising=False)
+    monkeypatch.delenv("PAYNOW_CALLBACK_SECRET", raising=False)
+    monkeypatch.delenv("PAYNOW_BASE_URL", raising=False)
     payload = owner.get("/api/payment-profiles/owner").json()
     options = {item["id"]: item for item in payload["payment_options"]}
     assert options["ecocash"]["availability"] == "unavailable"
     assert options["ecocash"]["configuration_status"] == "requires_configuration"
     assert options["ecocash"]["sandbox_enabled"] is False
-    for option_id in ("visa", "mastercard"):
+    for option_id in ("onemoney", "telecash"):
+        assert options[option_id]["availability"] == "unavailable"
+        assert options[option_id]["configuration_status"] == "requires_configuration"
+        assert options[option_id]["sandbox_enabled"] is False
+    for option_id in ("visa", "mastercard", "paynow"):
         assert options[option_id]["availability"] == "coming_soon"
         assert options[option_id]["configuration_status"] == "requires_configuration"
         assert options[option_id]["sandbox_enabled"] is False

@@ -714,7 +714,7 @@ def test_v6_database_upgrades_preserving_rows(tmp_path):
             "SELECT payment_method, refund_status, amount_cents FROM payment_transactions "
             "WHERE reference = 'ECO-legacy1'"
         ).fetchone()
-    assert version == "8"
+    assert int(version) >= 8
     assert tuple(row) == ("ecocash", "none", 1234)
 
     fetched = get_payment_transaction(

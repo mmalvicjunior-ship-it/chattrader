@@ -2454,7 +2454,8 @@ body[data-active-view="paper"] .floating-trade-button {
   font-weight: 600;
 }
 
-.payment-checkout-field input {
+.payment-checkout-field input,
+.payment-checkout-field select {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);

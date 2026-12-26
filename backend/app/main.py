@@ -32,10 +32,12 @@ from app.api import health as health_api
 from app.api import integrations as integrations_api
 from app.api import live as live_api
 from app.api import market as market_api
+from app.api import mt5_trading as mt5_trading_api
 from app.api import onboarding as onboarding_api
 from app.api import paper as paper_api
 from app.api import payment_profiles as payment_profiles_api
 from app.api import payments as payments_api
+from app.api import withdrawals as withdrawals_api
 from app.services.bot_trading import bot as legacy_bot
 from app.services.database import using_postgres
 from app.services.demo_simulation import demo_simulation as legacy_demo_simulation
@@ -140,6 +142,8 @@ async def _auth_response_no_store(request: Request, call_next):
         path.startswith("/api/auth/")
         or path.startswith("/api/onboarding")
         or path.startswith("/api/payment-profiles")
+        or path.startswith("/api/mt5-trading")
+        or path.startswith("/api/withdrawals")
     ):
         response.headers["Cache-Control"] = "private, no-store"
         vary_parts = [
@@ -176,6 +180,8 @@ app.include_router(chat_api.router)
 app.include_router(paper_api.router)
 app.include_router(bot_api.router)
 app.include_router(demo_api.router)
+app.include_router(mt5_trading_api.router)
+app.include_router(withdrawals_api.router)
 
 
 @app.get("/", tags=["meta"])

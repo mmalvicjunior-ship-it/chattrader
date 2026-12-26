@@ -574,5 +574,5 @@ def test_v7_database_upgrades_to_v8_preserving_rows(tmp_path):
             "SELECT amount_cents, initiation_status, merchant_owner_user_id "
             "FROM payment_transactions WHERE reference = 'ECO-legacy7'"
         ).fetchone()
-    assert version == "8"
+    assert int(version) >= 8
     assert tuple(row) == (1234, "not_initiated", None)

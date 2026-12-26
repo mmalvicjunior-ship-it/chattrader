@@ -15,11 +15,25 @@ import {
   checkPaymentTransactionStatus,
   createPaymentTransaction,
   getPaymentCapabilities,
+  getCustomerPaymentProfile,
   initiatePaymentTransaction,
   getPaymentTransactions,
   mockConfirmPaymentRefund,
   mockConfirmPaymentTransaction,
   requestPaymentRefund,
+  getWithdrawalCapabilities,
+  getWithdrawableBalance,
+  getWithdrawalRequests,
+  createWithdrawalRequest,
+  getWithdrawalAudit,
+  setOwnerWithdrawalStatus,
+  getMt5TradingStatus,
+  getMt5TradingHistory,
+  updateMt5TradingSettings,
+  runMt5TradingCycle,
+  authorizeMt5LiveTrading,
+  emergencyStopMt5Trading,
+  reconnectMt5Trading,
   getProviderDirectory,
   getProviderStatus,
   testDerivIntegration,
@@ -1120,7 +1134,22 @@ const PAYMENT_STATUS_LABELS = {
 
 const PAYMENT_METHOD_LABELS = {
   ecocash: "EcoCash",
+  visa: "Visa",
+  mastercard: "Mastercard",
+  onemoney: "OneMoney",
+  telecash: "Telecash",
+  paynow: "Paynow hosted checkout",
   card: "Visa / Mastercard",
+};
+
+const PAYMENT_METHOD_PROVIDERS = {
+  ecocash: "ecocash",
+  onemoney: "ecocash",
+  telecash: "ecocash",
+  paynow: "ecocash",
+  visa: "card_gateway",
+  mastercard: "card_gateway",
+  card: "card_gateway",
 };
 
 const PAYMENT_INITIATION_LABELS = {
@@ -1131,10 +1160,17 @@ const PAYMENT_INITIATION_LABELS = {
 };
 
 const paymentProviderByMethod = {};
+const paymentOptionByMethod = {};
 let paymentTransactionsCache = [];
 
 function paymentMethodOfProvider(provider) {
   if (provider?.payment_method === "card" || provider?.id === "card_gateway") return "card";
+  if (provider?.id === "paynow") return "paynow";
+  return "ecocash";
+}
+
+function legacyMethodOfSelected(method) {
+  if (method === "visa" || method === "mastercard" || method === "card") return "card";
   return "ecocash";
 }
 
@@ -1159,9 +1195,9 @@ function updatePaymentCheckoutAvailability() {
   const button = document.getElementById("payment-checkout-start");
   if (!button) return;
   const method = selectedPaymentMethod();
-  const provider = paymentProviderByMethod[method];
+  const option = paymentOptionByMethod[method] || paymentProviderByMethod[legacyMethodOfSelected(method)];
   const label = PAYMENT_METHOD_LABELS[method];
-  if (provider?.sandbox_enabled === true) {
+  if (option?.sandbox_enabled === true) {
     button.disabled = false;
     button.textContent = "Start sandbox test payment";
     setPaymentCheckoutFeedback(
@@ -1171,7 +1207,7 @@ function updatePaymentCheckoutAvailability() {
     button.disabled = true;
     button.textContent = "Continue to secure checkout";
     setPaymentCheckoutFeedback(
-      provider?.configured === true
+      option?.configuration_status === "configured"
         ? `${label} live processing is not activated yet, so no payment can start. Paper-trading balances are simulated and are never funded by payments.`
         : `Payments are unavailable until an authorised ${label} provider is configured. No payment can start here today.`
     );
@@ -1194,9 +1230,9 @@ async function runPaymentAction(action, successText) {
 
 async function startPaymentCheckout() {
   const method = selectedPaymentMethod();
-  const provider = paymentProviderByMethod[method];
+  const option = paymentOptionByMethod[method] || paymentProviderByMethod[legacyMethodOfSelected(method)];
   const label = PAYMENT_METHOD_LABELS[method];
-  if (provider?.sandbox_enabled !== true) {
+  if (option?.sandbox_enabled !== true) {
     updatePaymentCheckoutAvailability();
     return;
   }
@@ -1224,7 +1260,13 @@ async function startPaymentCheckout() {
   setPaymentCheckoutFeedback(`Creating your pending ${label} test transaction…`);
   try {
     const transaction = await createPaymentTransaction(
-      { payment_method: method, kind: "deposit", amount_cents: amountCents, currency },
+      {
+        provider_id: PAYMENT_METHOD_PROVIDERS[method],
+        selected_method: method,
+        kind: "deposit",
+        amount_cents: amountCents,
+        currency,
+      },
       { timeoutMs: 8000 }
     );
     const initiated = await initiatePaymentTransaction(transaction.reference, { timeoutMs: 8000 });
@@ -1294,13 +1336,15 @@ function renderPaymentTransactions(transactions) {
   }
   items.forEach((transaction) => {
     const status = PAYMENT_STATUS_LABELS[transaction?.status] ? transaction.status : "pending";
-    const method = PAYMENT_METHOD_LABELS[transaction?.payment_method]
-      ? transaction.payment_method
+    const rawMethod = transaction?.selected_method || transaction?.payment_method;
+    const method = PAYMENT_METHOD_LABELS[rawMethod]
+      ? rawMethod
       : transaction?.provider === "card_gateway"
         ? "card"
         : "ecocash";
-    const provider = paymentProviderByMethod[method];
-    const sandboxAvailable = provider?.sandbox_enabled === true && transaction?.mode === "sandbox";
+    const option = paymentOptionByMethod[method] || paymentProviderByMethod[legacyMethodOfSelected(method)];
+    const sandboxAvailable = option?.sandbox_enabled === true && transaction?.mode === "sandbox";
+    const cardMethod = method === "card" || method === "visa" || method === "mastercard";
     const declined = status === "failed" && transaction?.failure_code === "card_declined";
     const row = make("div", "ecocash-transaction-row payment-transaction-row");
     const detailParts = [
@@ -1363,12 +1407,12 @@ function renderPaymentTransactions(transactions) {
               `${reference} marked successful (sandbox mock only).`
             )
           ),
-          paymentActionButton(method === "card" ? "Sandbox: decline" : "Sandbox: fail", () =>
+          paymentActionButton(cardMethod ? "Sandbox: decline" : "Sandbox: fail", () =>
             runPaymentAction(
               () =>
                 mockConfirmPaymentTransaction(
                   reference,
-                  method === "card" ? "declined" : "failed",
+                  cardMethod ? "declined" : "failed",
                   { timeoutMs: 8000 }
                 ),
               `${reference} marked failed (sandbox mock only).`
@@ -1526,6 +1570,345 @@ async function refreshPaymentCapabilities() {
   } catch {
     // Keep the static coming-soon copy; a signed-out or offline panel must
     // look exactly as unavailable as a signed-in one.
+  }
+}
+
+function setStatusNode(id, text) {
+  const node = document.getElementById(id);
+  if (node) node.textContent = text;
+}
+
+// ---------------------------------------------------------------------------
+// Withdrawal management: verified broker balance, operator-verified masked
+// destinations, duplicate-protected requests, owner review and audit.
+// No credential-shaped field is ever collected or sent.
+// ---------------------------------------------------------------------------
+
+const WITHDRAWAL_STATUS_LABELS = {
+  requested: "Requested",
+  pending: "Pending",
+  approved: "Approved",
+  processing: "Processing",
+  completed: "Completed",
+  rejected: "Rejected",
+  failed: "Failed",
+};
+
+const WITHDRAWAL_METHOD_LABELS = {
+  ecocash: "EcoCash",
+  bank: "Bank transfer",
+  visa: "Visa",
+  mastercard: "Mastercard",
+};
+
+let withdrawalState = { capabilities: null, balance: null, requests: [] };
+
+async function refreshWithdrawals() {
+  try {
+    const caps = await getWithdrawalCapabilities({ timeoutMs: 8000 });
+    const balance = await getWithdrawableBalance({ timeoutMs: 8000 });
+    const list = await getWithdrawalRequests({ timeoutMs: 8000 });
+    withdrawalState = {
+      capabilities: caps,
+      balance: balance,
+      requests: Array.isArray(list?.requests) ? list.requests : [],
+    };
+    applyWithdrawalCapabilityState(caps);
+    applyWithdrawalBalance(balance);
+    renderWithdrawalRequests(withdrawalState.requests);
+  } catch {
+    // Signed out or offline: keep the static honest "coming soon" copy.
+  }
+}
+
+function applyWithdrawalCapabilityState(caps) {
+  const methods = caps?.methods || {};
+  for (const [method, info] of Object.entries(methods)) {
+    const label = WITHDRAWAL_METHOD_LABELS[method] || method;
+    const state = document.getElementById(`withdrawal-${method}-capability-state`) ||
+      document.getElementById(`${method}-method-state`);
+    if (state) state.textContent = info?.enabled ? "Available" : "Coming soon";
+  }
+}
+
+function applyWithdrawalBalance(balance) {
+  if (!balance) return;
+  setStatusNode("withdrawal-broker-balance", formatCents(balance.balance_cents, balance.currency));
+  setStatusNode("withdrawal-equity", formatCents(balance.equity_cents, balance.currency));
+  setStatusNode("withdrawal-reserved", formatCents(balance.reserved_cents, balance.currency));
+  setStatusNode("withdrawal-available", formatCents(balance.withdrawable_cents, balance.currency));
+  const note = document.getElementById("withdrawal-balance-note");
+  if (note) {
+    note.textContent = balance.verified
+      ? "Withdrawable funds derive only from the verified broker settled balance minus reserved requests."
+      : "No verified real broker account is connected. Withdrawable balance is 0.";
+  }
+  const methodSelect = document.getElementById("withdrawal-method");
+  if (methodSelect && (balance.destinations || []).length) {
+    for (const destination of balance.destinations) {
+      if (!Array.from(methodSelect.options).some((option) => option.value === destination.method)) {
+        const option = document.createElement("option");
+        option.value = destination.method;
+        option.textContent = WITHDRAWAL_METHOD_LABELS[destination.method] || destination.method;
+        methodSelect.append(option);
+      }
+    }
+  }
+  const destinationSelect = document.getElementById("withdrawal-destination");
+  if (destinationSelect) {
+    destinationSelect.replaceChildren();
+    for (const destination of balance.destinations || []) {
+      const option = document.createElement("option");
+      option.value = destination.method;
+      option.textContent = destination.destination_masked;
+      destinationSelect.append(option);
+    }
+  }
+}
+
+function formatCents(cents, currency) {
+  const value = Number(cents || 0);
+  const amount = Number.isFinite(value) ? (value / 100).toFixed(2) : "0.00";
+  return currency ? `${currency} ${amount}` : amount;
+}
+
+async function submitWithdrawalRequest() {
+  const form = document.getElementById("withdrawal-request-form");
+  if (!form || form.dataset.bound === "true") return;
+  form.dataset.bound = "true";
+  const payload = {
+    method: document.getElementById("withdrawal-method")?.value,
+    amount_cents: Number(document.getElementById("withdrawal-amount")?.value || 0),
+    client_request_id: `wd-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+  };
+  setStatusNode("withdrawal-feedback", "Working…");
+  try {
+    await createWithdrawalRequest(payload, { timeoutMs: 8000 });
+    setStatusNode("withdrawal-feedback", `${payload.method} withdrawal requested. It is pending provider approval and no payout was sent.`);
+    await refreshWithdrawals();
+  } catch (error) {
+    setStatusNode("withdrawal-feedback", `${error?.message || "The withdrawal request failed."} No payout was sent.`);
+  }
+}
+
+function renderWithdrawalRequests(requests) {
+  const container = document.getElementById("withdrawal-requests");
+  if (!container) return;
+  container.replaceChildren();
+  if (!requests || !requests.length) {
+    const note = document.createElement("p");
+    note.className = "muted fine-print";
+    note.textContent = "No withdrawal requests yet. Withdrawals are available only against a verified broker balance and a verified destination.";
+    container.append(note);
+    return;
+  }
+  for (const request of requests) {
+    const row = document.createElement("div");
+    row.className = "ecocash-transaction-row";
+    const reference = document.createElement("span");
+    reference.className = "ecochattrader-placeholder";
+    reference.className = "ecocash-transaction-reference";
+    reference.textContent = String(request.request_id || "—");
+    const label = WITHDRAWAL_STATUS_LABELS[request.status] || request.status;
+    const detail = document.createElement("span");
+    detail.textContent = [
+      WITHDRAWAL_METHOD_LABELS[request.method] || request.method,
+      request.amount_cents != null ? formatCents(request.amount_cents, request.currency || "") : "—",
+      label,
+      request.destination_masked || "—",
+    ].join(" · ");
+    const status = document.createElement("span");
+    status.className = `payment-status payment-status-${String(request.status || "pending")}`;
+    status.textContent = label;
+    row.append(reference, detail, status);
+    if (request.status === "completed" || request.status === "rejected" || request.status === "failed") {
+      const auditButton = document.createElement("button");
+      auditButton.type = "button";
+      auditButton.className = "button button-ghost payment-action";
+      auditButton.textContent = "Audit";
+      auditButton.addEventListener("click", () => {
+        void loadWithdrawalAudit(request.request_id);
+      });
+      row.append(auditButton);
+    }
+    container.append(row);
+  }
+}
+
+async function loadWithdrawalAudit(requestId) {
+  try {
+    const audit = await getWithdrawalAudit(requestId, { timeoutMs: 8000 });
+    const container = document.getElementById("withdrawal-requests");
+    if (!container) return;
+    const note = document.createElement("p");
+    note.className = "muted fine-print";
+    note.textContent = `Audit for ${requestId}: ` + audit.events.map((event) => `${event.from_status || "created"} → ${event.to_status} (${event.actor})`).join(", ");
+    container.append(note);
+  } catch (error) {
+    // Audit failures stay silent; the request list remains honest.
+  }
+}
+
+function bindWithdrawals() {
+  const form = document.getElementById("withdrawal-request-form");
+  if (form && form.dataset.bound !== "true") {
+    form.dataset.bound = "true";
+    document.getElementById("withdrawal-submit")?.addEventListener("click", () => void submitWithdrawalRequest());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Automated MetaTrader 5 trading panel. Hosted deployments honestly report
+// unavailable; only a locally running terminal via the official Python
+// package can verify account, quotes, symbols, settings, cycles and history.
+// ---------------------------------------------------------------------------
+
+const MT5_SETTING_DEFAULTS = {
+  mode: "demo",
+  symbol: "EURUSD",
+  timeframe: "M15",
+  risk_percent: 1,
+  max_daily_loss_percent: 3,
+  max_open_positions: 3,
+  max_drawdown_percent: 10,
+  min_rr: 1.2,
+  sl_atr_multiplier: 1.5,
+  tp_atr_multiplier: 1.5,
+  max_lot: 0.1,
+  magic: "mt5-automation",
+  expected_login: "",
+  expected_server: "",
+  emergency_stop: false,
+  auto_enabled: false,
+};
+
+function applyMt5Status(status) {
+  if (!status) return;
+  setStatusNode("mt5-mode-state", String(status.settings?.mode || "DEMO"));
+  setStatusNode("mt5-account-state", status.connection === "connected" ? "Verified" : "Not verified");
+  setStatusNode("mt5-live-state", status.settings?.live_authorized ? "Authorized" : "Not authorized");
+  setStatusNode("mt5-executions-count", String(status.execution_count ?? 0));
+  const detail = document.getElementById("mt5-status-detail");
+  if (detail) {
+    detail.textContent = status.detail ||
+      (status.connection === "connected"
+        ? "Verified against the locally running MetaTrader 5 terminal."
+        : "No verified local MetaTrader 5 terminal.");
+  }
+  if (status.connection !== "connected") {
+    setStatusNode("mt5-connection-badge", "Unavailable");
+  }
+}
+
+function renderMt5History(history) {
+  const container = document.getElementById("mt5-history");
+  if (!container) return;
+  container.replaceChildren();
+  const items = Array.isArray(history?.signals) ? history.signals : [];
+  if (!items.length) {
+    const note = document.createElement("p");
+    note.className = "muted fine-print";
+    note.textContent = "No completed-candle signals or executions recorded yet.";
+    container.append(note);
+    return;
+  }
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "ecocash-transaction-row";
+    const reference = document.createElement("span");
+    reference.className = "ecocash-transaction-reference";
+    reference.textContent = String(item.signal_key || item.request_id || "—");
+    const detail = document.createElement("span");
+    detail.textContent = item.reason || item.status || "Signal";
+    row.append(reference, detail);
+    container.append(row);
+  }
+}
+
+async function refreshMt5() {
+  try {
+    const status = await getMt5TradingStatus({ timeoutMs: 8000 });
+    applyMt5Status(status);
+    const history = await getMt5TradingHistory(50, { timeoutMs: 8000 });
+    renderMt5History(history);
+  } catch {
+    // Hosted deployments honestly report unavailable.
+  }
+}
+
+function bindMt5Controls() {
+  const save = document.getElementById("mt5-save-settings");
+  if (save) {
+    save.addEventListener("click", () => void updateMt5Settings());
+  }
+  const cycle = document.getElementById("mt5-run-cycle");
+  if (cycle) {
+    cycle.addEventListener("click", () => void runMt5CycleAction());
+  }
+  for (const id of ["mt5-symbol", "mt5-risk-percent", "mt5-max-daily-loss", "mt5-max-positions", "mt5-max-drawdown"]) {
+    const input = document.getElementById(id);
+    if (input) input.addEventListener("change", () => void updateMt5Settings());
+  }
+  for (const id of ["mt5-timeframe"]) {
+    const select = document.getElementById(id);
+    if (select) select.addEventListener("change", () => void updateMt5Settings());
+  }
+  const reconnect = document.getElementById("mt5-reconnect");
+  if (reconnect) reconnect.addEventListener("click", () => void reconnectMt5());
+  const stop = document.getElementById("mt5-emergency-stop");
+  if (stop) stop.addEventListener("click", () => void emergencyStopMt5());
+}
+
+async function updateMt5Settings() {
+  const status = await getMt5TradingStatus({ timeoutMs: 8000 });
+  const defaults = status?.settings || MT5_SETTING_DEFAULTS;
+  const payload = {
+    symbol: document.getElementById("mt5-symbol")?.value || defaults.symbol,
+    timeframe: document.getElementById("mt5-timeframe")?.value || defaults.timeframe,
+    risk_percent: Number(document.getElementById("mt5-risk-percent")?.value ?? defaults.risk_percent),
+    max_daily_loss_percent: Number(document.getElementById("mt5-max-daily-loss")?.value ?? defaults.max_daily_loss_percent),
+    max_open_positions: Number(document.getElementById("mt5-max-positions")?.value ?? defaults.max_open_positions),
+    max_drawdown_percent: Number(document.getElementById("mt5-max-drawdown")?.value ?? defaults.max_drawdown_percent),
+  };
+  setStatusNode("mt5-feedback", "Saving MT5 settings…");
+  try {
+    await updateMt5TradingSettings(payload, { timeoutMs: 8000 });
+    setStatusNode("mt5-feedback", "MT5 settings saved. Demo mode never sends orders.");
+    await refreshMt5();
+  } catch (error) {
+    setStatusNode("mt5-feedback", `${error?.message || "The settings were not saved."} No orders were placed.`);
+  }
+}
+
+async function runMt5CycleAction() {
+  setStatusNode("mt5-feedback", "Running one trading cycle…");
+  try {
+    await runMt5TradingCycle({ timeoutMs: 8000 });
+    setStatusNode("mt5-feedback", "Cycle finished. Demo mode never sends real orders.");
+    await refreshMt5();
+  } catch (error) {
+    setStatusNode("mt5-feedback", `${error?.message || "The cycle failed."} No order was placed.`);
+  }
+}
+
+async function reconnectMt5() {
+  setStatusNode("mt5-feedback", "Reconnecting the local terminal…");
+  try {
+    await reconnectMt5Trading({ timeoutMs: 8000 });
+    setStatusNode("mt5-feedback", "Reconnect requested.");
+    await refreshMt5();
+  } catch (error) {
+    setStatusNode("mt5-feedback", `${error?.message || "The reconnect failed."}`);
+  }
+}
+
+async function emergencyStopMt5() {
+  try {
+    await emergencyStopMt5Trading({ timeoutMs: 8000 });
+    setStatusNode("mt5-feedback", "Emergency stop active. Trading halted immediately.");
+    await refreshMt5();
+  } catch (error) {
+    setStatusNode("mt5-feedback", `${error?.message || "The emergency stop failed."}`);
   }
 }
 
@@ -2164,6 +2547,10 @@ export function initConnections() {
   refreshAccountConnections();
   bindPaymentCheckout();
   refreshPaymentCapabilities();
+  bindWithdrawals();
+  refreshWithdrawals();
+  bindMt5Controls();
+  refreshMt5();
   ["provider-select", "overview-provider-select", "workspace-provider-select"].forEach((id) => {
     document.getElementById(id)?.addEventListener("change", refreshProviderAccountHint);
   });

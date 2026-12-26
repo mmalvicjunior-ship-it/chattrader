@@ -438,6 +438,95 @@ export function saveOwnerPaymentProfile(payload, options = {}) {
   });
 }
 
+// Owner-only settlement overview and verified settlement annotation. Provider
+// verification is never inferred from a browser redirect.
+export function getOwnerPaymentDashboard(options = {}) {
+  return requestJson("/api/payments/owner-dashboard", options);
+}
+
+export function setOwnerPaymentSettlement(payload, options = {}) {
+  return requestJson("/api/payments/owner-dashboard/settlement", {
+    ...options,
+    method: "POST",
+    body: payload,
+  });
+}
+
+// Withdrawal management: verified broker balance, operator-verified masked
+// destinations, duplicate-protected requests, owner review and audit history.
+export function getWithdrawalCapabilities(options = {}) {
+  return requestJson("/api/withdrawals/capabilities", options);
+}
+
+export function getWithdrawableBalance(options = {}) {
+  return requestJson("/api/withdrawals/balance", options);
+}
+
+export function getWithdrawalRequests(options = {}) {
+  return requestJson("/api/withdrawals/requests", options);
+}
+
+export function createWithdrawalRequest(payload, options = {}) {
+  return requestJson("/api/withdrawals/requests", {
+    ...options,
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function getWithdrawalAudit(requestId, options = {}) {
+  return requestJson(
+    `/api/withdrawals/requests/${encodeURIComponent(requestId)}/audit`,
+    options
+  );
+}
+
+export function setOwnerWithdrawalStatus(requestId, payload, options = {}) {
+  return requestJson(`/api/withdrawals/owner/${encodeURIComponent(requestId)}/status`, {
+    ...options,
+    method: "POST",
+    body: payload,
+  });
+}
+
+// Verified MetaTrader 5 automated trading controls. Local terminal execution
+// only; hosted deployments honestly report unavailable.
+export function getMt5TradingStatus(options = {}) {
+  return requestJson("/api/mt5-trading/status", options);
+}
+
+export function getMt5TradingHistory(limit = 50, options = {}) {
+  return requestJson(`/api/mt5-trading/history?limit=${encodeURIComponent(limit)}`, options);
+}
+
+export function updateMt5TradingSettings(payload, options = {}) {
+  return requestJson("/api/mt5-trading/settings", {
+    ...options,
+    method: "PUT",
+    body: payload,
+  });
+}
+
+export function runMt5TradingCycle(options = {}) {
+  return requestJson("/api/mt5-trading/cycle", { ...options, method: "POST" });
+}
+
+export function authorizeMt5LiveTrading(payload, options = {}) {
+  return requestJson("/api/mt5-trading/authorize-live", {
+    ...options,
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function emergencyStopMt5Trading(options = {}) {
+  return requestJson("/api/mt5-trading/emergency-stop", { ...options, method: "POST" });
+}
+
+export function reconnectMt5Trading(options = {}) {
+  return requestJson("/api/mt5-trading/reconnect", { ...options, method: "POST" });
+}
+
 export function sendChatMessage(payload, options = {}) {
   return requestJson("/api/chat", {
     method: "POST",

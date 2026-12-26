@@ -71,7 +71,19 @@ KINDS = {"deposit", "withdrawal"}
 STATUSES = {"pending", "successful", "failed", "cancelled"}
 TERMINAL_STATUSES = {"successful", "failed", "cancelled"}
 REFUND_STATUSES = {"none", "pending", "successful", "failed"}
+SETTLEMENT_STATUSES = {"unsettled", "settled", "rejected"}
 CALLBACK_TOLERANCE_SECONDS = 300
+SELECTED_METHODS = frozenset(
+    {"ecocash", "visa", "mastercard", "onemoney", "telecash", "paynow"}
+)
+SELECTED_METHOD_PROVIDERS = {
+    "ecocash": ECOCASH_PROVIDER_ID,
+    "onemoney": ECOCASH_PROVIDER_ID,
+    "telecash": ECOCASH_PROVIDER_ID,
+    "paynow": ECOCASH_PROVIDER_ID,
+    "visa": CARD_PROVIDER_ID,
+    "mastercard": CARD_PROVIDER_ID,
+}
 
 _COLUMNS = (
     "provider", "payment_method", "reference", "user_id", "kind", "amount_cents",
@@ -79,15 +91,18 @@ _COLUMNS = (
     "failure_code", "refund_status", "merchant_owner_user_id",
     "provider_payment_id", "browser_url", "poll_url", "initiation_status",
     "last_provider_status", "last_status_check_at", "created_at", "updated_at",
+    "selected_method", "settlement_status", "customer_email",
 )
-# The poll URL and merchant owner id are deliberately private server-side
-# state: customers see only their own row's safe hosted browser URL and
-# initiation/status labels, never the owner's merchant association.
+# The poll URL, customer email and merchant owner id are deliberately private
+# server-side state: customers see only their own row's safe hosted browser URL
+# and initiation/status labels, never another user's data or the owner's
+# merchant association.
 _PUBLIC_FIELDS = (
-    "provider", "payment_method", "reference", "kind", "amount_cents", "currency",
-    "status", "refund_status", "mode", "client_reference", "failure_code",
-    "provider_payment_id", "initiation_status",
-    "last_provider_status", "last_status_check_at", "created_at", "updated_at",
+    "provider", "payment_method", "selected_method", "reference", "kind",
+    "amount_cents", "currency", "status", "refund_status", "mode",
+    "client_reference", "failure_code", "provider_payment_id",
+    "initiation_status", "last_provider_status", "last_status_check_at",
+    "settlement_status", "created_at", "updated_at",
 )
 
 
@@ -382,17 +397,31 @@ def _validate_create(
     return provider_text, method_text, str(kind), int(amount_cents), currency_text, client_text
 
 
+def _validate_selected_method(selected_method: Any, provider_text: str) -> str | None:
+    if selected_method is None or selected_method == "":
+        return None
+    text = str(selected_method).strip().lower()
+    if text not in SELECTED_METHODS:
+        raise _validation("Unsupported selected payment method.")
+    if SELECTED_METHOD_PROVIDERS[text] != provider_text:
+        raise _validation("Selected payment method does not match the payment provider.")
+    return text
+
+
 def _create_pending(
     *, config: PaymentProviderConfig, user_id: int, kind: str, amount_cents: int,
     currency: str, client_reference: str | None,
     provider_id: Any = None, payment_method: Any = None,
     merchant_owner_user_id: int | None = None,
+    selected_method: Any = None, customer_email: Any = None,
     db_path: Any = None, postgres: bool | None = None,
 ) -> dict[str, Any]:
     provider_text, method_text = _normalize_provider_method(
         provider_id if provider_id is not None else config.provider_id,
         payment_method if payment_method is not None else config.payment_method,
     )
+    selected_text = _validate_selected_method(selected_method, provider_text)
+    email_text = str(customer_email or "").strip()[:254] or None
     prefix = REFERENCE_PREFIXES[provider_text]
     with connect(db_path, postgres=postgres) as connection:
         if client_reference:
@@ -440,6 +469,9 @@ def _create_pending(
                 "last_status_check_at": None,
                 "created_at": stamp,
                 "updated_at": stamp,
+                "selected_method": selected_text,
+                "settlement_status": "unsettled",
+                "customer_email": email_text,
             }
             columns = ", ".join(_COLUMNS)
             placeholders = ", ".join("?" for _ in _COLUMNS)
@@ -475,6 +507,7 @@ def create_payment_transaction(
     client_reference: Any = None, config: PaymentProviderConfig | None = None,
     provider_id: Any = None, payment_method: Any = None,
     merchant_owner_user_id: int | None = None,
+    selected_method: Any = None, customer_email: Any = None,
     db_path: Any = None, postgres: bool | None = None,
 ) -> dict[str, Any]:
     """Create a pending transaction through the selected provider.
@@ -495,8 +528,121 @@ def create_payment_transaction(
         currency=currency_text, client_reference=client_text,
         provider_id=provider_text, payment_method=method_text,
         merchant_owner_user_id=merchant_owner_user_id,
+        selected_method=selected_method, customer_email=customer_email,
         db_path=db_path, postgres=postgres,
     )
+
+
+def owner_payment_dashboard(
+    *, limit: int = 200, db_path: Any = None, postgres: bool | None = None
+) -> dict[str, Any]:
+    """Owner-only settlement report over the shared payment ledger.
+
+    Exposes safe business fields only (reference, customer email, date, amount,
+    currency, selected method, provider verification status, settlement status).
+    Never reads paper-trading balances or any provider secret, poll URL or token.
+    """
+    bounded = max(1, min(500, int(limit)))
+    with connect(db_path, postgres=postgres) as connection:
+        rows = connection.execute(
+            "SELECT * FROM payment_transactions "
+            "ORDER BY created_at DESC, reference DESC LIMIT ?",
+            (bounded,),
+        ).fetchall()
+    items = [_to_dict(row) or {} for row in (rows or [])]
+    totals_by_currency: dict[str, dict[str, int]] = {}
+    totals_by_status: dict[str, int] = {}
+    by_method: dict[str, dict[str, int]] = {}
+    for item in items:
+        currency = str(item.get("currency") or "USD")
+        status = str(item.get("status") or "pending")
+        method = str(item.get("selected_method") or item.get("payment_method") or "unknown")
+        amount = int(item.get("amount_cents") or 0)
+        if item.get("kind") == "deposit" and status == "successful":
+            bucket = totals_by_currency.setdefault(
+                currency, {"deposited_cents": 0, "deposit_count": 0, "settled_cents": 0}
+            )
+            bucket["deposited_cents"] += amount
+            bucket["deposit_count"] += 1
+            if item.get("settlement_status") == "settled":
+                bucket["settled_cents"] += amount
+        totals_by_status[status] = totals_by_status.get(status, 0) + 1
+        method_bucket = by_method.setdefault(method, {"count": 0, "verified_cents": 0})
+        method_bucket["count"] += 1
+        if status == "successful":
+            method_bucket["verified_cents"] += amount
+    transactions = [
+        {
+            "reference": item.get("reference"),
+            "customer_email": item.get("customer_email"),
+            "customer_user_id": item.get("user_id"),
+            "kind": item.get("kind"),
+            "selected_method": item.get("selected_method") or item.get("payment_method"),
+            "amount_cents": item.get("amount_cents"),
+            "currency": item.get("currency"),
+            "status": item.get("status"),
+            "provider_verification_status": (
+                "verified_by_provider_callback"
+                if item.get("status") in {"successful", "failed", "cancelled"}
+                and item.get("provider_event_id")
+                else "awaiting_provider_verification"
+            ),
+            "settlement_status": item.get("settlement_status") or "unsettled",
+            "created_at": item.get("created_at"),
+            "updated_at": item.get("updated_at"),
+        }
+        for item in items
+    ]
+    return {
+        "totals_by_currency": totals_by_currency,
+        "totals_by_status": totals_by_status,
+        "by_method": by_method,
+        "transactions": transactions,
+        "note": (
+            "Provider verification comes only from signed server-side callbacks; "
+            "browser redirects never mark a payment successful. Settlement is "
+            "recorded only after the operator confirms Paynow settlement into "
+            "the registered receiving account."
+        ),
+    }
+
+
+def set_payment_settlement_status(
+    *, reference: str, settlement_status: Any, db_path: Any = None,
+    postgres: bool | None = None,
+) -> dict[str, Any]:
+    """Owner-only settlement annotation on an already provider-verified deposit."""
+    status = str(settlement_status or "").strip().lower()
+    if status not in SETTLEMENT_STATUSES:
+        raise _validation("Unsupported settlement status.")
+    with connect(db_path, postgres=postgres) as connection:
+        row = connection.execute(
+            "SELECT * FROM payment_transactions WHERE reference = ?", (str(reference),)
+        ).fetchone()
+        item = _to_dict(row)
+        if item is None:
+            raise _not_found()
+        if item.get("status") != "successful":
+            raise PaymentError(
+                409, "not_provider_verified",
+                "Only provider-verified successful payments can be marked settled.",
+            )
+        with connection:
+            connection.execute(
+                "UPDATE payment_transactions SET settlement_status = ?, updated_at = ? "
+                "WHERE reference = ?",
+                (status, utc_now(), str(reference)),
+            )
+            _audit(
+                connection, reference=str(reference), event_type="settlement_updated",
+                from_status=str(item.get("settlement_status") or "unsettled"),
+                to_status=status, actor="owner",
+                provider=str(item.get("provider") or ECOCASH_PROVIDER_ID),
+            )
+        updated = connection.execute(
+            "SELECT * FROM payment_transactions WHERE reference = ?", (str(reference),)
+        ).fetchone()
+    return _public(_to_dict(updated) or {})
 
 
 def list_payment_transactions(

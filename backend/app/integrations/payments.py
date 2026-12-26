@@ -172,50 +172,135 @@ def _read_timeout(env_name: str) -> float:
     return min(30.0, max(1.0, value))
 
 
+def _first_env(*names: str, default: str = "") -> str:
+    """Return the first non-empty operator-supplied environment value."""
+    for name in names:
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return value
+    return default
+
+
+def _first_mode(*names: str) -> str:
+    mode = _first_env(*names, default="unavailable").lower()
+    return mode if mode in {"sandbox", "live"} else "unavailable"
+
+
+def _first_adapter(*names: str) -> str:
+    adapter = _first_env(*names, default="mock").lower()
+    return adapter if adapter in {"mock", "paynow"} else "mock"
+
+
 def get_payment_config() -> PaymentProviderConfig:
-    """Read EcoCash configuration from the environment (never from requests)."""
-    merchant_id = (os.getenv("ECOCASH_MERCHANT_ID") or "").strip()
+    """Read EcoCash configuration, defaulting to the unified Paynow gateway.
+
+    EcoCash-specific variables take precedence so a direct EcoCash merchant API
+    integration can be added later; otherwise the operator's Paynow credentials
+    are reused for mobile-money (EcoCash, OneMoney, Telecash) hosted checkout.
+    """
+    merchant_id = _first_env("ECOCASH_MERCHANT_ID", "PAYNOW_INTEGRATION_ID")
     return PaymentProviderConfig(
-        mode=_read_mode("PAYMENTS_MODE"),
-        base_url=(os.getenv("ECOCASH_BASE_URL") or "").strip(),
+        mode=_first_mode("PAYMENTS_MODE", "PAYNOW_MODE"),
+        base_url=_first_env("ECOCASH_BASE_URL", "PAYNOW_BASE_URL"),
         merchant_id=merchant_id,
-        callback_secret=(os.getenv("ECOCASH_CALLBACK_SECRET") or "").strip(),
-        integration_id=(os.getenv("ECOCASH_INTEGRATION_ID") or merchant_id).strip(),
-        api_key=(os.getenv("ECOCASH_API_KEY") or "").strip(),
-        return_url=(os.getenv("ECOCASH_RETURN_URL") or "").strip(),
-        result_url=(os.getenv("ECOCASH_RESULT_URL") or "").strip(),
-        sandbox_adapter=_read_adapter("ECOCASH_SANDBOX_ADAPTER"),
-        timeout_seconds=_read_timeout("ECOCASH_TIMEOUT_SECONDS"),
+        callback_secret=_first_env("ECOCASH_CALLBACK_SECRET", "PAYNOW_CALLBACK_SECRET"),
+        integration_id=_first_env(
+            "ECOCASH_INTEGRATION_ID", "ECOCASH_MERCHANT_ID", "PAYNOW_INTEGRATION_ID"
+        ),
+        api_key=_first_env("ECOCASH_API_KEY", "PAYNOW_INTEGRATION_KEY"),
+        return_url=_first_env("ECOCASH_RETURN_URL", "PAYNOW_RETURN_URL"),
+        result_url=_first_env("ECOCASH_RESULT_URL", "PAYNOW_RESULT_URL"),
+        sandbox_adapter=_first_adapter("ECOCASH_SANDBOX_ADAPTER", "PAYNOW_SANDBOX_ADAPTER"),
+        timeout_seconds=(
+            _read_timeout("ECOCASH_TIMEOUT_SECONDS")
+            if (os.getenv("ECOCASH_TIMEOUT_SECONDS") or "").strip()
+            else _read_timeout("PAYNOW_TIMEOUT_SECONDS")
+        ),
         provider_id="ecocash",
         payment_method="ecocash",
     )
 
 
 def get_card_payment_config() -> PaymentProviderConfig:
-    """Read card-gateway configuration from the environment (never requests).
+    """Read card-gateway configuration, defaulting to the unified Paynow gateway.
 
-    The values identify the operator's authorised sandbox gateway account
-    only; a future live adapter will call that gateway's own verified
-    hosted-checkout API. Nothing here invents an endpoint: ``base_url`` stays
-    empty until an authorised gateway contract supplies it, and card details
-    are never accepted by Chattrader.
+    Card-specific variables take precedence for a separately authorised hosted
+    gateway; otherwise Paynow supplies Visa/Mastercard hosted checkout. No card
+    number, expiry or CVV is ever accepted by Chattrader.
     """
-    merchant_id = (os.getenv("CARD_GATEWAY_MERCHANT_ID") or "").strip()
+    merchant_id = _first_env("CARD_GATEWAY_MERCHANT_ID", "PAYNOW_INTEGRATION_ID")
     return PaymentProviderConfig(
-        mode=_read_mode("CARD_GATEWAY_MODE"),
-        base_url=(os.getenv("CARD_GATEWAY_BASE_URL") or "").strip(),
+        mode=_first_mode("CARD_GATEWAY_MODE", "PAYMENTS_MODE", "PAYNOW_MODE"),
+        base_url=_first_env("CARD_GATEWAY_BASE_URL", "PAYNOW_BASE_URL"),
         merchant_id=merchant_id,
-        callback_secret=(os.getenv("CARD_GATEWAY_CALLBACK_SECRET") or "").strip(),
-        integration_id=(os.getenv("CARD_GATEWAY_INTEGRATION_ID") or merchant_id).strip(),
-        api_key=(os.getenv("CARD_GATEWAY_API_KEY") or "").strip(),
-        return_url=(os.getenv("CARD_GATEWAY_RETURN_URL") or "").strip(),
-        result_url=(os.getenv("CARD_GATEWAY_RESULT_URL") or "").strip(),
-        sandbox_adapter=_read_adapter("CARD_GATEWAY_SANDBOX_ADAPTER"),
-        timeout_seconds=_read_timeout("CARD_GATEWAY_TIMEOUT_SECONDS"),
+        callback_secret=_first_env(
+            "CARD_GATEWAY_CALLBACK_SECRET", "PAYNOW_CALLBACK_SECRET"
+        ),
+        integration_id=_first_env(
+            "CARD_GATEWAY_INTEGRATION_ID",
+            "CARD_GATEWAY_MERCHANT_ID",
+            "PAYNOW_INTEGRATION_ID",
+        ),
+        api_key=_first_env("CARD_GATEWAY_API_KEY", "PAYNOW_INTEGRATION_KEY"),
+        return_url=_first_env("CARD_GATEWAY_RETURN_URL", "PAYNOW_RETURN_URL"),
+        result_url=_first_env("CARD_GATEWAY_RESULT_URL", "PAYNOW_RESULT_URL"),
+        sandbox_adapter=_first_adapter(
+            "CARD_GATEWAY_SANDBOX_ADAPTER", "PAYNOW_SANDBOX_ADAPTER"
+        ),
+        timeout_seconds=(
+            _read_timeout("CARD_GATEWAY_TIMEOUT_SECONDS")
+            if (os.getenv("CARD_GATEWAY_TIMEOUT_SECONDS") or "").strip()
+            else _read_timeout("PAYNOW_TIMEOUT_SECONDS")
+        ),
         provider_id="card_gateway",
         payment_method="card",
     )
 
+
+def get_paynow_payment_config() -> PaymentProviderConfig:
+    """Read Paynow configuration from the environment (never requests).
+
+    Paynow is the operator's preferred unified gateway for EcoCash, cards
+    (Visa/Mastercard) and other supported Zimbabwean methods. A live Paynow
+    merchant account must be registered and approved separately; this reader
+    only loads operator-supplied configuration and never invents credentials.
+    """
+    merchant_id = (os.getenv("PAYNOW_INTEGRATION_ID") or "").strip()
+    return PaymentProviderConfig(
+        mode=_read_mode("PAYNOW_MODE"),
+        base_url=(os.getenv("PAYNOW_BASE_URL") or "").strip(),
+        merchant_id=merchant_id,
+        callback_secret=(os.getenv("PAYNOW_CALLBACK_SECRET") or "").strip(),
+        integration_id=(os.getenv("PAYNOW_INTEGRATION_ID") or merchant_id).strip(),
+        api_key=(os.getenv("PAYNOW_INTEGRATION_KEY") or "").strip(),
+        return_url=(os.getenv("PAYNOW_RETURN_URL") or "").strip(),
+        result_url=(os.getenv("PAYNOW_RESULT_URL") or "").strip(),
+        sandbox_adapter=_read_adapter("PAYNOW_SANDBOX_ADAPTER"),
+        timeout_seconds=_read_timeout("PAYNOW_TIMEOUT_SECONDS"),
+        provider_id="paynow",
+        payment_method="paynow",
+    )
+
+
+PAYNOW_CAPABILITY = PaymentProviderCapability(
+    id="paynow",
+    name="Paynow",
+    status="coming_soon",
+    deposits_enabled=False,
+    withdrawals_enabled=False,
+    credential_collection="none",
+    requires_authorized_integration=True,
+    payment_method="paynow",
+    checkout_flow="hosted_checkout",
+    refunds_tracked=True,
+    note=(
+        "Coming soon. Paynow-hosted checkout is unavailable until a Paynow "
+        "merchant account is registered, approved and configured. Card numbers, "
+        "CVVs, EcoCash PINs and OTPs are entered only on the Paynow page — "
+        "Chattrader never collects them. Paper-trading profits are virtual and "
+        "cannot be withdrawn."
+    ),
+)
 
 # The registry is intentionally a plain list: future providers are added here
 # with deposits/withdrawals still disabled until each one is authorised and
@@ -223,6 +308,7 @@ def get_card_payment_config() -> PaymentProviderConfig:
 PAYMENT_PROVIDERS: tuple[PaymentProviderCapability, ...] = (
     ECOCASH_CAPABILITY,
     CARD_GATEWAY_CAPABILITY,
+    PAYNOW_CAPABILITY,
 )
 
 
@@ -236,6 +322,7 @@ def payments_capabilities_response() -> dict[str, Any]:
     configs = {
         "ecocash": get_payment_config(),
         "card_gateway": get_card_payment_config(),
+        "paynow": get_paynow_payment_config(),
     }
     providers: list[dict[str, Any]] = []
     for item in list_payment_capabilities():
@@ -319,17 +406,56 @@ def _profile_option(
     }
 
 
+def paynow_readiness() -> dict[str, Any]:
+    """Report live Paynow readiness without exposing any credential value.
+
+    Live collection remains fail-closed until the operator has registered and
+    been approved by Paynow, supplied every required environment value, and
+    explicitly acknowledged approval with ``PAYNOW_LIVE_APPROVED=true``.
+    """
+    config = get_paynow_payment_config()
+    required = (
+        "PAYNOW_INTEGRATION_ID",
+        "PAYNOW_INTEGRATION_KEY",
+        "PAYNOW_CALLBACK_SECRET",
+        "PAYNOW_BASE_URL",
+        "PAYNOW_RETURN_URL",
+        "PAYNOW_RESULT_URL",
+    )
+    missing = [name for name in required if not (os.getenv(name) or "").strip()]
+    approval = (os.getenv("PAYNOW_LIVE_APPROVED") or "").strip().lower() == "true"
+    ready = config.mode == "live" and approval and not missing
+    return {
+        "mode": config.mode,
+        "operator_approval_acknowledged": approval,
+        "missing_environment_variables": missing,
+        "live_processing_ready": ready,
+        "live_processing_enabled": False,
+        "note": (
+            "Live Paynow settlement requires an approved Paynow merchant account, "
+            "verified signed status-update webhook, and all required Render secrets. "
+            "This API never claims live processing is active."
+        ),
+    }
+
+
 def payment_profile_options() -> list[dict[str, Any]]:
     """Payment options with honest availability/configuration/sandbox labels.
 
-    Visa and Mastercard both use the same card-gateway configuration: the
-    network rows expose identical machine-readable status so the owner UI can
-    name each network without implying two separate integrations exist.
+    EcoCash, OneMoney, Telecash and Paynow mobile money share the mobile-money
+    gateway configuration (direct EcoCash credentials can override it later).
+    Visa and Mastercard share the card-gateway configuration; each network row
+    exposes identical machine-readable status without implying two separate
+    integrations exist. No option claims live processing is active.
     """
-    ecocash = get_payment_config()
+    mobile = get_payment_config()
     card = get_card_payment_config()
+    paynow = get_paynow_payment_config()
     return [
-        _profile_option(option_id="ecocash", label="EcoCash", config=ecocash),
+        _profile_option(option_id="ecocash", label="EcoCash", config=mobile),
         _profile_option(option_id="visa", label="Visa", config=card),
         _profile_option(option_id="mastercard", label="Mastercard", config=card),
+        _profile_option(option_id="onemoney", label="OneMoney", config=mobile),
+        _profile_option(option_id="telecash", label="Telecash", config=mobile),
+        _profile_option(option_id="paynow", label="Paynow", config=paynow),
     ]

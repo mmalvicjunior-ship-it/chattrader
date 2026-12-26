@@ -1,0 +1,57 @@
+# Chattrader local Windows MT5 execution agent
+
+Hosted Render cannot reach a MetaTrader 5 terminal running on your computer. This
+agent runs on the same Windows PC as the terminal, keeps your MT5 password out of
+Chattrader entirely, and connects outbound over HTTPS to the staging backend.
+Without this agent running and configured, the MT5 panel honestly reports
+`unavailable` and never claims broker fills or profits.
+
+## Prerequisites (one-time setup, real money stays at your broker)
+
+1. Install MetaTrader 5 from your broker and log in inside the terminal
+   (`File > Login to Trade Account`). Start with a **DEMO** account.
+2. Install 64-bit Python 3.11+ on Windows, then in a terminal in this folder run:
+   ```bat
+   python -m pip install -r requirements.txt
+   ```
+3. In the private Render dashboard for the staging backend
+   (`chattrader-backend-staging-nyim`), set `MT5_AGENT_TOKEN` to a newly generated
+   random secret of at least 24 characters. Optionally set `MT5_EXPECTED_LOGIN`,
+   `MT5_EXPECTED_SERVER` and `MT5_MAGIC` to bind orders to one exact account.
+   Do **not** put this token in `render.yaml` or commit it.
+4. Copy `.env.example` to `.env` in this folder and set `MT5_AGENT_TOKEN` to the
+   **exact same** value. `.env` is gitignored. Optionally set
+   `MT5_EXPECTED_LOGIN` / `MT5_EXPECTED_SERVER` / `MT5_MAGIC` to the same values.
+   `CHATTRADER_API_URL` defaults to the staging Render backend.
+
+## Start / stop
+
+- **Check terminal first:** `python mt5_local_agent.py --check` (read-only; prints
+  broker login, server, DEMO/LIVE type, balance and equity; sends no orders).
+- **Start:** double-click `start_agent.bat` (or run `python mt5_local_agent.py`
+  in this folder). Keep both the MT5 terminal and the agent window running.
+- **Stop:** press `Ctrl+C` in the agent window, or double-click `stop_agent.bat`.
+
+The agent writes a local `agent.log` (gitignored). It never prints or stores the
+token, your MT5 password, PIN or OTP.
+
+## How trading decisions are authorized
+
+* `DEMO` is the default. The backend and the agent both verify the broker account
+  trade mode before any order; DEMO mode refuses to trade on a real-money account.
+* `LIVE` stays disabled until you explicitly submit the exact broker login and
+  server plus `ENABLE LIVE TRADING` in the Chattrader MT5 panel (only possible
+  when the terminal is logged in to a real-money account). Live authorization is
+  stored per user on the hosted backend, and auto-trading never starts itself.
+* Every order uses completed candles, validated symbol contract specs, fresh
+  quotes, equity-based fixed-fraction sizing, stop-loss/take-profit and broker
+  deal-history confirmation before it is recorded as executed.
+* **Emergency stop** in the panel immediately blocks new orders. Closing the agent
+  or terminal also stops execution (the backend then reports `unavailable`).
+
+## Separation of balances
+
+MT5 broker balance/equity/P/L, customer deposits, withdrawal requests and
+paper-trading cash live in separate tables and are never combined or displayed
+as one number. Customer deposits are never treated as owner broker profit, and
+unrealized profit is never withdrawable.

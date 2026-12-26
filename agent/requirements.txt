@@ -1,0 +1,5 @@
+# Install into the same Python environment used by start_agent.bat.
+# MetaTrader5 is MetaQuotes' official Python package and requires a 64-bit
+# Python installation on Windows plus a running MetaTrader 5 terminal.
+MetaTrader5>=5.0.45
+pandas>=2.0

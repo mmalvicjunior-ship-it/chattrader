@@ -26,7 +26,7 @@ from app.services.database import (
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _BACKEND_DIR / "data" / "paper_trading.sqlite3"
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 _SCHEMA_SQL = (
     """
@@ -255,6 +255,21 @@ _WITHDRAWALS_MIGRATION = (
     "CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_user ON withdrawal_requests(user_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_withdrawal_events_request ON withdrawal_events(request_id, id)",
 )
+# Additive queue for the operator-controlled local Windows MT5 execution agent.
+# The hosted backend never holds MT5 credentials or simulates fills; it dispatches
+# signed jobs to an agent that talks to the real terminal on the operator's PC.
+_MT5_AGENT_MIGRATION = (
+    "CREATE TABLE IF NOT EXISTS mt5_agent_heartbeats ("
+    "agent_id TEXT PRIMARY KEY, last_seen_at TEXT NOT NULL, "
+    "jobs_completed INTEGER NOT NULL DEFAULT 0, last_error TEXT)",
+    "CREATE TABLE IF NOT EXISTS mt5_agent_jobs ("
+    "job_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, "
+    "payload TEXT NOT NULL, status TEXT NOT NULL, result TEXT, "
+    "error_code TEXT, error_message TEXT, created_at TEXT NOT NULL, "
+    "claimed_at TEXT, completed_at TEXT)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_agent_jobs_status ON mt5_agent_jobs(status, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_agent_jobs_user ON mt5_agent_jobs(user_id, created_at)",
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_SQL,
     2: (_ACCOUNT_EPOCH_MIGRATION,),
@@ -266,6 +281,7 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     8: _PAYMENT_PROVIDER_MIGRATION,
     9: _MT5_TRADING_MIGRATION,
     10: _WITHDRAWALS_MIGRATION,
+    11: _MT5_AGENT_MIGRATION,
 }
 
 # PostgreSQL schema. A single account row per (user_id, namespace); the SQLite
@@ -491,6 +507,32 @@ _PG_SCHEMA_SQL = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_user ON withdrawal_requests(user_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_withdrawal_events_request ON withdrawal_events(request_id, id)",
+    # Additive local MT5 execution agent job queue (Postgres).
+    """
+    CREATE TABLE IF NOT EXISTS mt5_agent_heartbeats (
+        agent_id TEXT PRIMARY KEY,
+        last_seen_at TEXT NOT NULL,
+        jobs_completed INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mt5_agent_jobs (
+        job_id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        claimed_at TEXT,
+        completed_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mt5_agent_jobs_status ON mt5_agent_jobs(status, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_agent_jobs_user ON mt5_agent_jobs(user_id, created_at)",
 )
 
 _paper_schema = SchemaInitializer("paper")

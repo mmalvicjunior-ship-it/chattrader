@@ -1,0 +1,260 @@
+"""Local Windows MT5 execution agent tests (fake bridge, no real broker).
+
+Covers fail-closed authentication, signed job dispatch/result validation,
+automation delegation through the agent, broker-identity checks and complete
+separation from paper-trading cash. No terminal, order, payment or network
+endpoint is contacted.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.auth import csrf_cookie_name, reset_auth_state
+from app.main import app
+from app.services import mt5_agent, mt5_trading as trading
+from app.services.paper_storage import connect
+from app.services.paper_trading import PaperTradingAccount
+from app.services.user_services import clear_user_services
+from test_mt5_trading import FakeMT5, MAGIC, PASSWORD, SYMBOL
+
+pytestmark = pytest.mark.real_auth
+
+AGENT_TOKEN = "local-agent-test-secret-abcdefgh123456"
+LOCAL_ORIGIN = "http://localhost:5173"
+
+
+@pytest.fixture
+def agent_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.sqlite3"))
+    monkeypatch.setenv("USER_DATA_ROOT", str(tmp_path / "users"))
+    monkeypatch.setenv("AUTH_SECRET", "mt5-agent-test-secret-0123456789abcd")
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    monkeypatch.setenv("MT5_AGENT_TOKEN", AGENT_TOKEN)
+    for name in ("APP_ENV", "ENVIRONMENT", "DATABASE_URL", "MT5_EXPECTED_LOGIN", "MT5_EXPECTED_SERVER"):
+        monkeypatch.delenv(name, raising=False)
+    reset_auth_state()
+    clear_user_services()
+    PaperTradingAccount().snapshot()
+    with TestClient(app) as client:
+        yield client
+    reset_auth_state()
+    clear_user_services()
+
+
+def _register(client: TestClient) -> None:
+    response = client.post(
+        "/api/auth/register", json={"email": "agenttrader@example.com", "password": PASSWORD}
+    )
+    assert response.status_code == 201, response.text
+
+
+def _csrf(client: TestClient) -> dict[str, str]:
+    token = client.cookies.get(csrf_cookie_name())
+    return {"X-CSRF-Token": token} if token else {}
+
+
+class _FakeResponse:
+    """Minimal urlopen-compatible response for in-process agent tests."""
+
+    def __init__(self, content: bytes) -> None:
+        self._content = content
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._content
+
+
+def _signed(payload: dict) -> dict:
+    return {**payload, "signature": mt5_agent.signature_for(payload)}
+
+
+def _paper_cash() -> float:
+    with connect(None, postgres=False) as connection:
+        row = connection.execute("SELECT cash FROM account_state WHERE id = 1").fetchone()
+    return float(row["cash"]) if row else 0.0
+
+
+def test_agent_fail_closed_without_token(agent_client, monkeypatch):
+    monkeypatch.delenv("MT5_AGENT_TOKEN")
+    headers = {"X-MT5-Agent-Token": AGENT_TOKEN}
+    assert agent_client.post("/api/mt5-agent/poll", headers=headers).status_code == 503
+    assert agent_client.post("/api/mt5-agent/result", json={}, headers=headers).status_code == 503
+    _register(agent_client)
+    status = agent_client.get("/api/mt5-agent/status")
+    assert status.status_code == 200
+    assert status.json()["agent"]["configured"] is False
+    assert status.json()["agent"]["connected"] is False
+    mt5_status = agent_client.get("/api/mt5-trading/status")
+    assert mt5_status.status_code == 200
+    assert mt5_status.json()["connection"] == "unavailable"
+
+
+def test_agent_poll_result_and_signature(agent_client):
+    payload = {"settings": trading.TradingSettings().to_dict(), "runtime": {}}
+    job_id = mt5_agent.create_job(1, "inspect", payload)
+    good_headers = {"X-MT5-Agent-Token": AGENT_TOKEN}
+    bad_headers = {"X-MT5-Agent-Token": "wrong-token-that-is-long-enough-123456"}
+
+    assert agent_client.post("/api/mt5-agent/poll", headers=bad_headers).status_code == 401
+    poll = agent_client.post("/api/mt5-agent/poll", headers=good_headers)
+    assert poll.status_code == 200
+    assert poll.json()["job"]["job_id"] == job_id
+    assert poll.json()["job"]["kind"] == "inspect"
+    assert AGENT_TOKEN not in poll.text
+
+    signed = {
+        "job_id": job_id,
+        "status": "ok",
+        "result": {"connection": "connected", "account": {"login": 123456}},
+        "error_code": "",
+        "error_message": "",
+    }
+    assert agent_client.post(
+        "/api/mt5-agent/result", json={**signed, "signature": "0" * 64}, headers=good_headers
+    ).status_code == 401
+    accepted = agent_client.post(
+        "/api/mt5-agent/result", json=_signed(signed), headers=good_headers
+    )
+    assert accepted.status_code == 200
+    assert agent_client.post(
+        "/api/mt5-agent/result", json=_signed(signed), headers=good_headers
+    ).status_code == 409
+
+    with connect(None, postgres=False) as connection:
+        row = connection.execute(
+            "SELECT status, result FROM mt5_agent_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+    assert row["status"] == "completed"
+    assert json.loads(row["result"])["account"]["login"] == 123456
+    assert mt5_agent.agent_status(1)["jobs_completed"] >= 1
+
+
+def test_cors_preflight_allows_put(agent_client):
+    response = agent_client.options(
+        "/api/mt5-trading/settings",
+        headers={
+            "Origin": LOCAL_ORIGIN,
+            "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": "content-type,x-csrf-token",
+        },
+    )
+    assert response.status_code == 200
+    assert "PUT" in response.headers["access-control-allow-methods"]
+    assert response.headers["access-control-allow-credentials"] == "true"
+
+
+def test_agent_cycle_status_settings_and_paper_separation(agent_client, monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    _register(agent_client)
+    fake = FakeMT5()
+    settings, runtime = trading._load_state(1, postgres=False)
+    trading.save_state(
+        1,
+        trading.TradingSettings(
+            **{
+                **settings.to_dict(),
+                "symbol": SYMBOL,
+                "timeframe": "15m",
+                "magic": MAGIC,
+                "expected_login": fake.login,
+                "expected_server": fake.server,
+            }
+        ),
+        runtime,
+        postgres=False,
+    )
+
+    def _local_worker(user_id, kind, payload, *, timeout_seconds=45.0, **kwargs):
+        assert timeout_seconds > 0
+        mt5_agent.create_job(user_id, kind, payload)
+        job = mt5_agent.claim_next_job()
+        assert job is not None and job["kind"] == kind
+        assert job["user_id"] == user_id
+        answer = local_agent.execute_job(job, mt5=fake)
+        assert answer["status"] == "ok", answer
+        assert mt5_agent.complete_job(
+            job["job_id"],
+            status=answer["status"],
+            result=answer.get("result"),
+            error_code=answer.get("error_code", ""),
+            error_message=answer.get("error_message", ""),
+        )
+        return answer["result"]
+
+    monkeypatch.setattr(mt5_agent, "wait_for_job", _local_worker)
+    csrf = _csrf(agent_client)
+
+    status = agent_client.get("/api/mt5-trading/status")
+    assert status.status_code == 200
+    body = status.json()
+    assert body["connection"] == "connected"
+    assert body["bridge"].startswith("Local Windows MT5 execution agent")
+    assert body["account"]["login"] == fake.login
+    assert body["risk_gates"]["mode_verified"] is True
+    assert body["agent"]["configured"] is True
+
+    settings_response = agent_client.put(
+        "/api/mt5-trading/settings", json={"risk_percent": 1.2}, headers=csrf
+    )
+    assert settings_response.status_code == 200, settings_response.text
+    assert settings_response.json()["settings"]["risk_percent"] == 1.2
+
+    cycle = agent_client.post("/api/mt5-trading/cycle", headers=csrf)
+    assert cycle.status_code == 200, cycle.text
+    assert cycle.json()["status"] == "executed"
+    assert cycle.json()["broker_confirmed"] is True
+    assert cycle.json()["order_ticket"] > 0
+    history = agent_client.get("/api/mt5-trading/history").json()
+    assert len(history["executions"]) == 1
+    assert len(history["signals"]) == 1
+    assert _paper_cash() == 10000.0
+
+    # Emergency stop blocks any further cycle without touching verified results.
+    assert agent_client.post("/api/mt5-trading/emergency-stop", headers=csrf).status_code == 200
+    stopped = agent_client.post("/api/mt5-trading/cycle", headers=csrf)
+    assert stopped.status_code == 200
+    assert stopped.json()["status"] == "blocked"
+    assert stopped.json()["reason"] == "emergency_stop"
+
+
+def test_agent_poll_once_signed_roundtrip(agent_client):
+    import agent.mt5_local_agent as local_agent
+
+    job_id = mt5_agent.create_job(1, "inspect", {"settings": trading.TradingSettings().to_dict()})
+    api_url = "https://chattrader-backend-staging-nyim.onrender.com"
+
+    def _opener(request, timeout=30):
+        headers = {key: value for key, value in request.headers.items() if key.lower() != "host"}
+        response = agent_client.request(
+            request.get_method(),
+            request.full_url.replace(api_url, "", 1),
+            content=request.data,
+            headers=headers,
+        )
+        return _FakeResponse(response.content)
+
+    outcome = local_agent.poll_once(
+        api_url=api_url, token=AGENT_TOKEN, mt5=FakeMT5(), opener=_opener
+    )
+    assert outcome == {"job_id": job_id, "kind": "inspect", "status": "ok"}
+    with connect(None, postgres=False) as connection:
+        row = connection.execute(
+            "SELECT status, result, error_code FROM mt5_agent_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+    # Broker-observed data only; no fabricated account or balance.
+    assert row["status"] == "completed", row
+    assert json.loads(row["result"])["account"]["login"] == 123456

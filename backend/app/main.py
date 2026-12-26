@@ -32,6 +32,7 @@ from app.api import health as health_api
 from app.api import integrations as integrations_api
 from app.api import live as live_api
 from app.api import market as market_api
+from app.api import mt5_agent as mt5_agent_api
 from app.api import mt5_trading as mt5_trading_api
 from app.api import onboarding as onboarding_api
 from app.api import paper as paper_api
@@ -117,7 +118,7 @@ app.add_middleware(
     # Cookies are required for browser sessions. Origins stay explicit, so this
     # never becomes a wildcard-with-credentials configuration.
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
     allow_headers=["*"],
     expose_headers=["Retry-After", "Idempotency-Key"],
 )
@@ -143,6 +144,7 @@ async def _auth_response_no_store(request: Request, call_next):
         or path.startswith("/api/onboarding")
         or path.startswith("/api/payment-profiles")
         or path.startswith("/api/mt5-trading")
+        or path.startswith("/api/mt5-agent")
         or path.startswith("/api/withdrawals")
     ):
         response.headers["Cache-Control"] = "private, no-store"
@@ -181,6 +183,7 @@ app.include_router(paper_api.router)
 app.include_router(bot_api.router)
 app.include_router(demo_api.router)
 app.include_router(mt5_trading_api.router)
+app.include_router(mt5_agent_api.router)
 app.include_router(withdrawals_api.router)
 
 

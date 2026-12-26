@@ -36,4 +36,6 @@ Thumbs.db
 
 .vercel
 .env*
+!.env.example
+agent/agent.log
 QA-results/

@@ -1402,6 +1402,50 @@
                   <span class="payment-capability-label">Broker-confirmed executions</span>
                   <span class="payment-capability-state" id="mt5-executions-count">0</span>
                 </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Local agent</span>
+                  <span class="payment-capability-state" id="mt5-agent-state">Not connected</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Broker login / server</span>
+                  <span class="payment-capability-state" id="mt5-identity-state">—</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Account type</span>
+                  <span class="payment-capability-state" id="mt5-type-state">Not verified</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Broker balance</span>
+                  <span class="payment-capability-state" id="mt5-balance-state">—</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Broker equity</span>
+                  <span class="payment-capability-state" id="mt5-equity-state">—</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Free margin</span>
+                  <span class="payment-capability-state" id="mt5-margin-state">—</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Open broker positions</span>
+                  <span class="payment-capability-state" id="mt5-positions-state">0</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Strategy signals</span>
+                  <span class="payment-capability-state" id="mt5-signals-count">0</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Realised broker P/L</span>
+                  <span class="payment-capability-state" id="mt5-realized-pnl">—</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Unrealised broker P/L</span>
+                  <span class="payment-capability-state" id="mt5-unrealized-pnl">—</span>
+                </div>
+                <div class="payment-capability">
+                  <span class="payment-capability-label">Emergency stop</span>
+                  <span class="payment-capability-state" id="mt5-stop-state">Off</span>
+                </div>
               </div>
               <p id="mt5-status-detail" class="muted fine-print" role="status">
                 MetaTrader 5 terminal status has not been checked yet.
@@ -1415,11 +1459,13 @@
                   <label class="payment-checkout-field">
                     <span>Timeframe</span>
                     <select id="mt5-timeframe">
-                      <option value="M5">M5</option>
-                      <option value="M15" selected>M15</option>
-                      <option value="M30">M30</option>
-                      <option value="H1">H1</option>
-                      <option value="H4">H4</option>
+                      <option value="1m">M1</option>
+                      <option value="5m">M5</option>
+                      <option value="15m" selected>M15</option>
+                      <option value="30m">M30</option>
+                      <option value="1h">H1</option>
+                      <option value="4h">H4</option>
+                      <option value="1d">D1</option>
                     </select>
                   </label>
                   <label class="payment-checkout-field">
@@ -1470,6 +1516,10 @@
               <p class="payment-transaction-actions">
                 <button type="button" class="button button-ghost" id="mt5-authorize-live">Authorize this LIVE account</button>
               </p>
+              <h4 class="ecocash-requirements-heading">Open broker positions</h4>
+              <div id="mt5-open-positions" class="ecocash-transactions" aria-live="polite">
+                <p class="muted fine-print">No verified broker positions.</p>
+              </div>
               <h4 class="ecocash-requirements-heading">Signals and broker-confirmed executions</h4>
               <div id="mt5-history" class="ecocash-transactions" aria-live="polite">
                 <p class="muted fine-print">No completed-candle signals or executions recorded yet.</p>

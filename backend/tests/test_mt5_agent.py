@@ -8,8 +8,10 @@ endpoint is contacted.
 
 from __future__ import annotations
 
+import io
 import json
 import sys
+import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -231,6 +233,55 @@ def test_agent_cycle_status_settings_and_paper_separation(agent_client, monkeypa
     assert stopped.json()["reason"] == "emergency_stop"
 
 
+def test_agent_main_retries_transient_503_and_stops_on_auth_or_config(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    monkeypatch.setattr(local_agent, "load_env_file", lambda: None)
+    monkeypatch.setattr(local_agent, "import_mt5", lambda: object())
+    monkeypatch.setenv("MT5_AGENT_TOKEN", AGENT_TOKEN)
+    monkeypatch.setattr(local_agent.time, "sleep", lambda _seconds: None)
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
+
+    def http_error(code, body=b"{}"):
+        return urllib.error.HTTPError(
+            "https://example.invalid/api/mt5-agent/poll",
+            code,
+            "error",
+            {},
+            io.BytesIO(body),
+        )
+
+    sequence = iter([
+        http_error(503, b'{"detail":"temporary deploy"}'),
+        http_error(502),
+        None,  # successful poll, then the test raises StopIteration to exit loop
+    ])
+
+    def poll_once(**kwargs):
+        result = next(sequence)
+        if result is not None:
+            raise result
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(local_agent, "poll_once", poll_once)
+    assert local_agent.main([]) == 0
+    assert any("temporary HTTP error 503" in m for m in messages)
+    assert any("temporary HTTP error 502" in m for m in messages)
+
+    for code, body, expected in [
+        (401, b"{}", "authentication rejected"),
+        (403, b"{}", "authentication rejected"),
+        (503, b'{"detail":{"code":"agent_not_configured"}}', "not configured"),
+    ]:
+        monkeypatch.setattr(
+            local_agent, "poll_once",
+            lambda *a, code=code, body=body, **kw: (_ for _ in ()).throw(http_error(code, body)),
+        )
+        assert local_agent.main([]) == 1
+        assert any(expected in m for m in messages)
+
+
 def test_agent_poll_once_signed_roundtrip(agent_client):
     import agent.mt5_local_agent as local_agent
 
@@ -331,3 +382,142 @@ def test_local_agent_cycle_blocks_duplicate_signal(agent_client):
     )
     assert second["status"] == "duplicate_signal"
     assert second["signal_key"] == first["signal"]["signal_key"]
+
+
+def test_reconnect_delegates_to_local_agent(agent_client, monkeypatch):
+    import agent.mt5_local_agent as local_agent
+    from app.services import mt5_automation
+
+    _register(agent_client)
+    fake = FakeMT5()
+    settings, runtime = trading._load_state(1, postgres=False)
+    trading.save_state(
+        1,
+        trading.TradingSettings(
+            **{
+                **settings.to_dict(),
+                "symbol": SYMBOL,
+                "magic": MAGIC,
+                "expected_login": fake.login,
+                "expected_server": fake.server,
+            }
+        ),
+        runtime,
+        postgres=False,
+    )
+
+    def _local_worker(user_id, kind, payload, *, timeout_seconds=45.0, **kwargs):
+        kinds.append(kind)
+        mt5_agent.create_job(user_id, kind, payload)
+        job = mt5_agent.claim_next_job()
+        assert job is not None
+        answer = local_agent.execute_job(job, mt5=fake)
+        assert answer["status"] == "ok", answer
+        assert mt5_agent.complete_job(
+            job["job_id"], status=answer["status"], result=answer.get("result"),
+            error_code=answer.get("error_code", ""), error_message=answer.get("error_message", ""),
+        )
+        return answer["result"]
+
+    kinds = []
+    monkeypatch.setattr(mt5_agent, "wait_for_job", _local_worker)
+    response = agent_client.post("/api/mt5-trading/reconnect", headers=_csrf(agent_client))
+    assert response.status_code == 200, response.text
+    assert kinds == ["reconnect"]
+    body = response.json()
+    assert body["connection"] == "connected"
+    assert body["bridge"].startswith("Local Windows MT5 execution agent")
+    assert body["account"]["login"] == fake.login
+    assert body["agent"]["configured"] is True
+    assert _paper_cash() == 10000.0
+
+
+def test_live_safeguards_and_agent_execution_validation(agent_client, monkeypatch):
+    import agent.mt5_local_agent as local_agent
+    from app.services import mt5_automation
+
+    _register(agent_client)
+    csrf = _csrf(agent_client)
+    fake = FakeMT5()
+
+    # Mode cannot switch to LIVE without explicit authorization.
+    blocked = agent_client.put(
+        "/api/mt5-trading/settings", json={"mode": "live"}, headers=csrf
+    )
+    assert blocked.status_code == 400
+    assert blocked.json()["detail"]["code"] == "live_authorization_required"
+
+    # Simulate an observed real LIVE terminal (test-only synthetic observation)
+    # to verify confirmation and exact login/server matching are enforced.
+    observed = {
+        "login": fake.login,
+        "server": fake.server,
+        "trade_mode": "live",
+        "is_demo": False,
+    }
+    monkeypatch.setattr(mt5_automation, "_agent_job", lambda *a, **kw: dict(observed))
+    for payload, expected in [
+        ({"login": fake.login, "server": fake.server, "confirmation_text": "no"}, "confirmation_required"),
+        ({"login": fake.login + 1, "server": fake.server, "confirmation_text": "ENABLE LIVE TRADING"}, "account_mismatch"),
+        ({"login": fake.login, "server": "Wrong-Server", "confirmation_text": "ENABLE LIVE TRADING"}, "account_mismatch"),
+    ]:
+        denied = agent_client.post("/api/mt5-trading/authorize-live", json=payload, headers=csrf)
+        assert denied.status_code == 400
+        assert denied.json()["detail"]["code"] == expected
+    observed["trade_mode"] = "demo"
+    observed["is_demo"] = True
+    demo_denied = agent_client.post(
+        "/api/mt5-trading/authorize-live",
+        json={"login": fake.login, "server": fake.server, "confirmation_text": "ENABLE LIVE TRADING"},
+        headers=csrf,
+    )
+    assert demo_denied.status_code == 400
+    assert demo_denied.json()["detail"]["code"] == "live_requires_real_account"
+    assert agent_client.get("/api/mt5-trading/status").json()["settings"]["live_authorized"] is False
+
+    # Even if settings claim LIVE authorization, a DEMO terminal cannot produce a LIVE fill.
+    settings, runtime = trading._load_state(1, postgres=False)
+    live_settings = trading.TradingSettings(
+        **{
+            **settings.to_dict(),
+            "mode": "live",
+            "live_authorized": True,
+            "symbol": SYMBOL,
+            "magic": MAGIC,
+            "expected_login": fake.login,
+            "expected_server": fake.server,
+        }
+    )
+    trading.save_state(1, live_settings, runtime, postgres=False)
+    with pytest.raises(trading.MT5TradingError) as demo_exc:
+        trading.verify_mode(trading.read_account(fake), live_settings)
+    assert demo_exc.value.code == "live_mode_requires_real_account"
+
+    # Obtain a genuine DEMO broker-confirmed result, then verify the server-side
+    # validator refuses relabelling it as LIVE or dropping broker confirmation.
+    demo_settings = trading.TradingSettings(
+        **{**live_settings.to_dict(), "mode": "demo", "live_authorized": False}
+    )
+    payload = {"settings": demo_settings.to_dict(), "runtime": {}, "last_candle_key": ""}
+    first = local_agent.run_cycle(payload, mt5=fake)
+    assert first["status"] == "executed", first
+    forged_live = {**first, "mode": "live"}
+    with pytest.raises(trading.MT5TradingError) as exc:
+        mt5_automation._validate_agent_execution(forged_live, live_settings)
+    assert exc.value.code == "live_authorization_required"
+    forged_real = {
+        **first,
+        "account": {**first["account"], "trade_mode": "live"},
+    }
+    with pytest.raises(trading.MT5TradingError) as exc_real:
+        mt5_automation._validate_agent_execution(forged_real, demo_settings)
+    assert exc_real.value.code == "demo_mode_requires_demo_account"
+    tampered = {
+        **first,
+        "confirmation": {**first["confirmation"], "confirmed": False},
+    }
+    with pytest.raises(trading.MT5TradingError) as exc2:
+        mt5_automation._validate_agent_execution(tampered, demo_settings)
+    assert exc2.value.code == "unconfirmed_order"
+    assert agent_client.post("/api/mt5-trading/emergency-stop", headers=csrf).status_code == 200
+    assert agent_client.post("/api/mt5-trading/cycle", headers=csrf).json()["reason"] == "emergency_stop"

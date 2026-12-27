@@ -1766,7 +1766,7 @@ function bindWithdrawals() {
 const MT5_SETTING_DEFAULTS = {
   mode: "demo",
   symbol: "EURUSD",
-  timeframe: "M15",
+  timeframe: "15m",
   risk_percent: 1,
   max_daily_loss_percent: 3,
   max_open_positions: 3,
@@ -1782,21 +1782,131 @@ const MT5_SETTING_DEFAULTS = {
   auto_enabled: false,
 };
 
+function formatBrokerValue(value, currency = "") {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "—";
+  const text = number.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return currency ? `${text} ${currency}` : text;
+}
+
 function applyMt5Status(status) {
   if (!status) return;
-  setStatusNode("mt5-mode-state", String(status.settings?.mode || "DEMO"));
-  setStatusNode("mt5-account-state", status.connection === "connected" ? "Verified" : "Not verified");
+  const connected = status.connection === "connected";
+  const account = connected && status.account ? status.account : null;
+  const agent = status.agent || null;
+  const performance = connected && status.performance ? status.performance : null;
+  const positions = connected && Array.isArray(status.open_positions) ? status.open_positions : [];
+  const currency = account?.currency || "";
+
+  setStatusNode("mt5-mode-state", String(status.settings?.mode || "DEMO").toUpperCase());
+  setStatusNode("mt5-account-state", account ? "Verified" : "Not verified");
   setStatusNode("mt5-live-state", status.settings?.live_authorized ? "Authorized" : "Not authorized");
   setStatusNode("mt5-executions-count", String(status.execution_count ?? 0));
+  setStatusNode("mt5-agent-state", agent
+    ? (agent.connected ? "Connected" : (agent.configured ? "Awaiting agent" : "Not configured"))
+    : (connected ? "Local terminal" : "Not connected"));
+  setStatusNode(
+    "mt5-identity-state",
+    account ? `${account.login} · ${account.server}` : "—"
+  );
+  setStatusNode(
+    "mt5-type-state",
+    account ? String(account.trade_mode || "").toUpperCase() : "Not verified"
+  );
+  setStatusNode("mt5-balance-state", account ? formatBrokerValue(account.balance, currency) : "—");
+  setStatusNode("mt5-equity-state", account ? formatBrokerValue(account.equity, currency) : "—");
+  setStatusNode("mt5-margin-state", account ? formatBrokerValue(account.free_margin, currency) : "—");
+  setStatusNode("mt5-positions-state", String(positions.length));
+  setStatusNode("mt5-signals-count", "0");
+  setStatusNode(
+    "mt5-realized-pnl",
+    performance ? formatBrokerValue(performance.net_realized_profit, performance.currency || currency) : "—"
+  );
+  const unrealized = positions.reduce(
+    (total, position) => total + Number(position.profit || 0) + Number(position.swap || 0),
+    0
+  );
+  setStatusNode("mt5-unrealized-pnl", positions.length ? formatBrokerValue(unrealized, currency) : "—");
+  setStatusNode("mt5-stop-state", status.settings?.emergency_stop ? "ACTIVE" : "Off");
+
+  const badge = document.getElementById("mt5-connection-badge");
+  if (badge) {
+    badge.textContent = connected ? "Connected" : "Unavailable";
+    badge.classList.toggle("payments-coming-soon-badge", !connected);
+  }
   const detail = document.getElementById("mt5-status-detail");
   if (detail) {
-    detail.textContent = status.detail ||
-      (status.connection === "connected"
-        ? "Verified against the locally running MetaTrader 5 terminal."
-        : "No verified local MetaTrader 5 terminal.");
+    const agentLine = agent
+      ? `Local agent: ${agent.connected ? "connected" : "not connected"}`
+      : "";
+    const identityLine = account
+      ? `Broker ${account.login} · ${account.server} · ${String(account.trade_mode).toUpperCase()}`
+      : "";
+    detail.textContent = [
+      status.detail ||
+        (connected
+          ? "Verified against the locally running MetaTrader 5 terminal."
+          : "No verified local MetaTrader 5 terminal."),
+      agentLine,
+      identityLine,
+      performance?.note || "",
+    ].filter(Boolean).join(" ");
   }
-  if (status.connection !== "connected") {
-    setStatusNode("mt5-connection-badge", "Unavailable");
+  renderMt5OpenPositions(positions, currency);
+
+  const symbol = document.getElementById("mt5-symbol");
+  if (symbol && status.settings?.symbol && document.activeElement !== symbol) {
+    symbol.value = status.settings.symbol;
+  }
+  const timeframe = document.getElementById("mt5-timeframe");
+  if (timeframe && status.settings?.timeframe && document.activeElement !== timeframe) {
+    timeframe.value = status.settings.timeframe;
+  }
+  const risks = [
+    ["mt5-risk-percent", status.settings?.risk_percent],
+    ["mt5-max-daily-loss", status.settings?.max_daily_loss_percent],
+    ["mt5-max-positions", status.settings?.max_open_positions],
+    ["mt5-max-drawdown", status.settings?.max_drawdown_percent],
+  ];
+  for (const [id, value] of risks) {
+    const input = document.getElementById(id);
+    if (input && value !== undefined && value !== null && document.activeElement !== input) {
+      input.value = String(value);
+    }
+  }
+}
+
+function renderMt5OpenPositions(positions, currency = "") {
+  const container = document.getElementById("mt5-open-positions");
+  if (!container) return;
+  container.replaceChildren();
+  if (!positions.length) {
+    const note = document.createElement("p");
+    note.className = "muted fine-print";
+    note.textContent = "No verified broker positions.";
+    container.append(note);
+    return;
+  }
+  for (const position of positions) {
+    const row = document.createElement("div");
+    row.className = "ecocash-transaction-row";
+    const reference = document.createElement("span");
+    reference.className = "ecocash-transaction-reference";
+    reference.textContent = `${position.symbol || "—"} ${String(position.type ?? "—")} #${position.ticket || "—"}`;
+    const detail = document.createElement("span");
+    const pnl = Number(position.profit || 0) + Number(position.swap || 0);
+    detail.textContent = [
+      `Volume ${position.volume ?? "—"}`,
+      `Open ${formatBrokerValue(position.price_open, currency)}`,
+      `SL ${formatBrokerValue(position.sl, currency)}`,
+      `TP ${formatBrokerValue(position.tp, currency)}`,
+      `Broker P/L ${formatBrokerValue(pnl, currency)}`,
+    ].join(" · ");
+    row.append(reference, detail);
+    container.append(row);
   }
 }
 
@@ -1804,22 +1914,48 @@ function renderMt5History(history) {
   const container = document.getElementById("mt5-history");
   if (!container) return;
   container.replaceChildren();
-  const items = Array.isArray(history?.signals) ? history.signals : [];
-  if (!items.length) {
+  const signals = Array.isArray(history?.signals) ? history.signals : [];
+  const executions = Array.isArray(history?.executions) ? history.executions : [];
+  if (!signals.length && !executions.length) {
     const note = document.createElement("p");
     note.className = "muted fine-print";
     note.textContent = "No completed-candle signals or executions recorded yet.";
     container.append(note);
     return;
   }
-  for (const item of items) {
+  for (const signal of signals) {
     const row = document.createElement("div");
     row.className = "ecocash-transaction-row";
     const reference = document.createElement("span");
     reference.className = "ecocash-transaction-reference";
-    reference.textContent = String(item.signal_key || item.request_id || "—");
+    reference.textContent = `SIGNAL ${String(signal.signal_key || "—")}`;
+    const indicators = signal.indicators || {};
+    const values = [
+      ["EMA9", "ema_fast"],
+      ["EMA21", "ema_slow"],
+      ["RSI14", "rsi"],
+      ["ATR14", "atr"],
+    ].map(([label, key]) => `${label} ${indicators[key] ?? "—"}`).join(" · ");
     const detail = document.createElement("span");
-    detail.textContent = item.reason || item.status || "Signal";
+    detail.textContent = `${signal.direction || "—"} ${signal.symbol || ""} ${signal.timeframe || ""} · ${signal.reason || "Signal"} · ${values}`;
+    row.append(reference, detail);
+    container.append(row);
+  }
+  for (const execution of executions) {
+    const row = document.createElement("div");
+    row.className = "ecocash-transaction-row";
+    const reference = document.createElement("span");
+    reference.className = "ecocash-transaction-reference";
+    reference.textContent = `BROKER DEAL #${execution.deal_ticket || "—"}`;
+    const detail = document.createElement("span");
+    detail.textContent = [
+      `${execution.symbol || "—"} ${execution.side || ""} ${execution.volume ?? "—"}`,
+      `Entry ${formatBrokerValue(execution.price)}`,
+      `SL ${formatBrokerValue(execution.sl)}`,
+      `TP ${formatBrokerValue(execution.tp)}`,
+      `Order #${execution.order_ticket || "—"}`,
+      `${execution.broker_login || ""}@${execution.broker_server || ""}`.trim(),
+    ].join(" · ");
     row.append(reference, detail);
     container.append(row);
   }
@@ -1827,10 +1963,11 @@ function renderMt5History(history) {
 
 async function refreshMt5() {
   try {
-    const status = await getMt5TradingStatus({ timeoutMs: 8000 });
+    const status = await getMt5TradingStatus();
     applyMt5Status(status);
-    const history = await getMt5TradingHistory(50, { timeoutMs: 8000 });
+    const history = await getMt5TradingHistory(50);
     renderMt5History(history);
+    setStatusNode("mt5-signals-count", String(Array.isArray(history?.signals) ? history.signals.length : 0));
   } catch {
     // Hosted deployments honestly report unavailable.
   }
@@ -1838,29 +1975,48 @@ async function refreshMt5() {
 
 function bindMt5Controls() {
   const save = document.getElementById("mt5-save-settings");
-  if (save) {
+  if (save && save.dataset.bound !== "true") {
+    save.dataset.bound = "true";
     save.addEventListener("click", () => void updateMt5Settings());
   }
   const cycle = document.getElementById("mt5-run-cycle");
-  if (cycle) {
+  if (cycle && cycle.dataset.bound !== "true") {
+    cycle.dataset.bound = "true";
     cycle.addEventListener("click", () => void runMt5CycleAction());
   }
   for (const id of ["mt5-symbol", "mt5-risk-percent", "mt5-max-daily-loss", "mt5-max-positions", "mt5-max-drawdown"]) {
     const input = document.getElementById(id);
-    if (input) input.addEventListener("change", () => void updateMt5Settings());
+    if (input && input.dataset.bound !== "true") {
+      input.dataset.bound = "true";
+      input.addEventListener("change", () => void updateMt5Settings());
+    }
   }
   for (const id of ["mt5-timeframe"]) {
     const select = document.getElementById(id);
-    if (select) select.addEventListener("change", () => void updateMt5Settings());
+    if (select && select.dataset.bound !== "true") {
+      select.dataset.bound = "true";
+      select.addEventListener("change", () => void updateMt5Settings());
+    }
   }
   const reconnect = document.getElementById("mt5-reconnect");
-  if (reconnect) reconnect.addEventListener("click", () => void reconnectMt5());
+  if (reconnect && reconnect.dataset.bound !== "true") {
+    reconnect.dataset.bound = "true";
+    reconnect.addEventListener("click", () => void reconnectMt5());
+  }
   const stop = document.getElementById("mt5-emergency-stop");
-  if (stop) stop.addEventListener("click", () => void emergencyStopMt5());
+  if (stop && stop.dataset.bound !== "true") {
+    stop.dataset.bound = "true";
+    stop.addEventListener("click", () => void emergencyStopMt5());
+  }
+  const authorize = document.getElementById("mt5-authorize-live");
+  if (authorize && authorize.dataset.bound !== "true") {
+    authorize.dataset.bound = "true";
+    authorize.addEventListener("click", () => void authorizeMt5LiveAction());
+  }
 }
 
 async function updateMt5Settings() {
-  const status = await getMt5TradingStatus({ timeoutMs: 8000 });
+  const status = await getMt5TradingStatus();
   const defaults = status?.settings || MT5_SETTING_DEFAULTS;
   const payload = {
     symbol: document.getElementById("mt5-symbol")?.value || defaults.symbol,
@@ -1872,8 +2028,8 @@ async function updateMt5Settings() {
   };
   setStatusNode("mt5-feedback", "Saving MT5 settings…");
   try {
-    await updateMt5TradingSettings(payload, { timeoutMs: 8000 });
-    setStatusNode("mt5-feedback", "MT5 settings saved. Demo mode never sends orders.");
+    await updateMt5TradingSettings(payload);
+    setStatusNode("mt5-feedback", "MT5 settings saved. Demo mode never sends real orders.");
     await refreshMt5();
   } catch (error) {
     setStatusNode("mt5-feedback", `${error?.message || "The settings were not saved."} No orders were placed.`);
@@ -1883,8 +2039,11 @@ async function updateMt5Settings() {
 async function runMt5CycleAction() {
   setStatusNode("mt5-feedback", "Running one trading cycle…");
   try {
-    await runMt5TradingCycle({ timeoutMs: 8000 });
-    setStatusNode("mt5-feedback", "Cycle finished. Demo mode never sends real orders.");
+    const result = await runMt5TradingCycle();
+    const message = result?.status === "executed"
+      ? `Broker-confirmed DEMO deal #${result.deal_ticket ?? "—"} recorded.`
+      : `Cycle finished: ${result?.status || "no_signal"}.`;
+    setStatusNode("mt5-feedback", `${message} Demo mode never sends real orders.`);
     await refreshMt5();
   } catch (error) {
     setStatusNode("mt5-feedback", `${error?.message || "The cycle failed."} No order was placed.`);
@@ -1894,8 +2053,9 @@ async function runMt5CycleAction() {
 async function reconnectMt5() {
   setStatusNode("mt5-feedback", "Reconnecting the local terminal…");
   try {
-    await reconnectMt5Trading({ timeoutMs: 8000 });
-    setStatusNode("mt5-feedback", "Reconnect requested.");
+    const status = await reconnectMt5Trading();
+    applyMt5Status(status);
+    setStatusNode("mt5-feedback", status?.connection === "connected" ? "Terminal reconnected and verified." : "Reconnect completed; terminal is not verified.");
     await refreshMt5();
   } catch (error) {
     setStatusNode("mt5-feedback", `${error?.message || "The reconnect failed."}`);
@@ -1904,11 +2064,25 @@ async function reconnectMt5() {
 
 async function emergencyStopMt5() {
   try {
-    await emergencyStopMt5Trading({ timeoutMs: 8000 });
+    await emergencyStopMt5Trading();
     setStatusNode("mt5-feedback", "Emergency stop active. Trading halted immediately.");
     await refreshMt5();
   } catch (error) {
     setStatusNode("mt5-feedback", `${error?.message || "The emergency stop failed."}`);
+  }
+}
+
+async function authorizeMt5LiveAction() {
+  const login = Number(document.getElementById("mt5-authorize-login")?.value || 0);
+  const server = document.getElementById("mt5-authorize-server")?.value || "";
+  const confirmation_text = document.getElementById("mt5-authorize-text")?.value || "";
+  setStatusNode("mt5-feedback", "Verifying explicit LIVE authorization…");
+  try {
+    await authorizeMt5LiveTrading({ login, server, confirmation_text });
+    setStatusNode("mt5-feedback", "LIVE account authorized for the exact verified broker login and server.");
+    await refreshMt5();
+  } catch (error) {
+    setStatusNode("mt5-feedback", `${error?.message || "LIVE authorization was refused."} DEMO mode remains active.`);
   }
 }
 

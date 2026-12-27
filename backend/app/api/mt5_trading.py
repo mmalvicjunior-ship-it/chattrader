@@ -124,8 +124,6 @@ def post_emergency_stop(user: AuthUser = Depends(get_current_user)) -> dict:
 def post_reconnect(user: AuthUser = Depends(get_current_user)) -> dict:
     """Reset a lost terminal session once, then re-verify broker state."""
     try:
-        module = trading._import_mt5()
-        trading.reset_connection(module)
-        return mt5_automation.get_status(user.id, mt5=module)
+        return mt5_automation.reconnect(user.id)
     except trading.MT5TradingError as error:
         raise _raise_trading_error(error) from error

@@ -547,6 +547,29 @@ def run_trading_cycle(
     }
 
 
+def reconnect(
+    user_id: int, *, mt5: Any = None, db_path: Any = None, postgres: bool | None = None
+) -> dict[str, Any]:
+    """Reset a lost terminal session through the local agent when configured."""
+    settings, runtime = _load_state(user_id, db_path=db_path, postgres=postgres)
+    if _using_agent(mt5):
+        try:
+            agent_result = _agent_job(user_id, "reconnect", settings, runtime, timeout_seconds=45.0)
+        except MT5TradingError as error:
+            status = _build_agent_status(
+                user_id, settings, runtime,
+                {"connection": "unavailable", "detail": error.message, "error_code": error.code},
+                db_path=db_path, postgres=postgres,
+            )
+            status["agent"] = mt5_agent.agent_status(user_id)
+            return status
+        return _build_agent_status(user_id, settings, runtime, agent_result, db_path=db_path, postgres=postgres)
+    if mt5 is None:
+        mt5 = _import_mt5()
+    trading.reset_connection(mt5)
+    return get_status(user_id, mt5=mt5, db_path=db_path, postgres=postgres)
+
+
 def get_history(
     user_id: int, *, limit: int = 50, db_path: Any = None, postgres: bool | None = None
 ) -> dict[str, Any]:

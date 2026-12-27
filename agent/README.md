@@ -10,10 +10,16 @@ Without this agent running and configured, the MT5 panel honestly reports
 
 1. Install MetaTrader 5 from your broker and log in inside the terminal
    (`File > Login to Trade Account`). Start with a **DEMO** account.
-2. Install 64-bit Python 3.11+ on Windows, then in a terminal in this folder run:
+2. Install **64-bit Python 3.11-3.13** on Windows (Python 3.12 is verified;
+   MetaQuotes' official `MetaTrader5` wheel does not support Python 3.15), then in
+   a terminal in this folder run:
    ```bat
-   python -m pip install -r requirements.txt
+   py -3.12 -m pip install -r requirements.txt
    ```
+   If the `py` launcher is unavailable, call the 64-bit Python 3.12 executable
+   directly: `"%LOCALAPPDATA%\Python\pythoncore-3.12-64\python.exe" -m pip install -r requirements.txt`.
+   `start_agent.bat` automatically picks the first 64-bit Python 3.11-3.13
+   interpreter that can import `MetaTrader5`.
 3. In the private Render dashboard for the staging backend
    (`chattrader-backend-staging-nyim`), add `MT5_AGENT_TOKEN` set to a newly
    generated random secret of at least 24 characters. Optionally add
@@ -30,10 +36,12 @@ Without this agent running and configured, the MT5 panel honestly reports
 
 ## Start / stop
 
-- **Check terminal first:** `python mt5_local_agent.py --check` (read-only; prints
-  broker login, server, DEMO/LIVE type, balance and equity; sends no orders).
-- **Start:** double-click `start_agent.bat` (or run `python mt5_local_agent.py`
-  in this folder). Keep both the MT5 terminal and the agent window running.
+- **Check terminal first:** `py -3.12 mt5_local_agent.py --check` (read-only; prints
+  broker login, server, DEMO/LIVE type, balance and equity; sends no orders). Use
+  the same 64-bit Python 3.11-3.13 interpreter where you installed the package.
+- **Start:** double-click `start_agent.bat` (which selects that interpreter, runs
+  `--check` first, then polls). Keep both the MT5 terminal and the agent window
+  running.
 - **Stop:** press `Ctrl+C` in the agent window, or double-click `stop_agent.bat`.
 
 The agent writes a local `agent.log` (gitignored). It never prints or stores the

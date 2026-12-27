@@ -118,9 +118,10 @@ def import_mt5() -> Any:
     except Exception as error:  # noqa: BLE001
         raise MT5TradingError(
             "package_missing",
-            "Install the official MetaTrader5 Python package with "
-            "'python -m pip install MetaTrader5' in the same Python environment "
-            "used to start this agent.",
+            "Install MetaQuotes' official MetaTrader5 package in a 64-bit Python "
+            "3.11-3.13 environment (Python 3.15 has no official wheel): "
+            "'python -m pip install -r requirements.txt' in the agent folder, "
+            "using the same Python that starts this agent.",
         ) from error
     return mt5
 
@@ -332,8 +333,11 @@ def main(argv: list[str] | None = None) -> int:
             poll_once(api_url=api_url, token=token, timeout=timeout)
             time.sleep(interval)
         except urllib.error.HTTPError as error:
-            if error.code in {401, 403, 503}:
-                log(f"authentication/configuration rejected (HTTP {error.code}); stopping")
+            if error.code in {401, 403}:
+                log(f"authentication rejected (HTTP {error.code}); stopping")
+                return 1
+            if error.code == 503 and "agent_not_configured" in error.read().decode("utf-8", "replace"):
+                log("MT5_AGENT_TOKEN is not configured on the backend; stopping")
                 return 1
             log(f"temporary HTTP error {error.code}; retrying")
             time.sleep(5.0)

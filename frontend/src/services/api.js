@@ -26,6 +26,10 @@ export const API_TIMEOUT_MS = 8000;
 // Explorer and comparison requests can fetch several independent public
 // snapshots. They need a longer budget than a single chart request.
 export const MARKET_INTELLIGENCE_TIMEOUT_MS = 60000;
+// Local MT5 agent requests wait for a signed broker observation from the
+// operator's Windows terminal (up to 45s for inspect/reconnect, 90s for a cycle).
+export const MT5_AGENT_TIMEOUT_MS = 60000;
+export const MT5_CYCLE_TIMEOUT_MS = 100000;
 
 function normalizeHeaders(headers) {
   if (!headers) return {};
@@ -492,15 +496,22 @@ export function setOwnerWithdrawalStatus(requestId, payload, options = {}) {
 // Verified MetaTrader 5 automated trading controls. Local terminal execution
 // only; hosted deployments honestly report unavailable.
 export function getMt5TradingStatus(options = {}) {
-  return requestJson("/api/mt5-trading/status", options);
+  return requestJson("/api/mt5-trading/status", {
+    timeoutMs: MT5_AGENT_TIMEOUT_MS,
+    ...options,
+  });
 }
 
 export function getMt5TradingHistory(limit = 50, options = {}) {
-  return requestJson(`/api/mt5-trading/history?limit=${encodeURIComponent(limit)}`, options);
+  return requestJson(`/api/mt5-trading/history?limit=${encodeURIComponent(limit)}`, {
+    timeoutMs: MT5_AGENT_TIMEOUT_MS,
+    ...options,
+  });
 }
 
 export function updateMt5TradingSettings(payload, options = {}) {
   return requestJson("/api/mt5-trading/settings", {
+    timeoutMs: MT5_AGENT_TIMEOUT_MS,
     ...options,
     method: "PUT",
     body: payload,
@@ -508,11 +519,16 @@ export function updateMt5TradingSettings(payload, options = {}) {
 }
 
 export function runMt5TradingCycle(options = {}) {
-  return requestJson("/api/mt5-trading/cycle", { ...options, method: "POST" });
+  return requestJson("/api/mt5-trading/cycle", {
+    timeoutMs: MT5_CYCLE_TIMEOUT_MS,
+    ...options,
+    method: "POST",
+  });
 }
 
 export function authorizeMt5LiveTrading(payload, options = {}) {
   return requestJson("/api/mt5-trading/authorize-live", {
+    timeoutMs: MT5_AGENT_TIMEOUT_MS,
     ...options,
     method: "POST",
     body: payload,
@@ -520,11 +536,19 @@ export function authorizeMt5LiveTrading(payload, options = {}) {
 }
 
 export function emergencyStopMt5Trading(options = {}) {
-  return requestJson("/api/mt5-trading/emergency-stop", { ...options, method: "POST" });
+  return requestJson("/api/mt5-trading/emergency-stop", {
+    timeoutMs: MT5_AGENT_TIMEOUT_MS,
+    ...options,
+    method: "POST",
+  });
 }
 
 export function reconnectMt5Trading(options = {}) {
-  return requestJson("/api/mt5-trading/reconnect", { ...options, method: "POST" });
+  return requestJson("/api/mt5-trading/reconnect", {
+    timeoutMs: MT5_AGENT_TIMEOUT_MS,
+    ...options,
+    method: "POST",
+  });
 }
 
 export function sendChatMessage(payload, options = {}) {

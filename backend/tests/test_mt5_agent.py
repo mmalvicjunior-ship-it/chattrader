@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 import sys
 import urllib.error
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -280,6 +282,104 @@ def test_agent_main_retries_transient_503_and_stops_on_auth_or_config(monkeypatc
         )
         assert local_agent.main([]) == 1
         assert any(expected in m for m in messages)
+
+
+def test_poll_once_recovers_from_transient_transport_errors(agent_client, monkeypatch):
+    import http.client
+    import agent.mt5_local_agent as local_agent
+
+    _register(agent_client)
+    job_id = mt5_agent.create_job(1, "inspect", {"settings": trading.TradingSettings().to_dict()})
+    api_url = "https://chattrader-backend-staging-nyim.onrender.com"
+    monkeypatch.setattr(local_agent.time, "sleep", lambda _seconds: None)
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
+
+    failures = iter([
+        urllib.error.URLError(socket.gaierror(-3, "Temporary name server failure")),
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+    ])
+    attempts = []
+
+    def _opener(request, timeout=30):
+        attempts.append((request.full_url, request.get_header("X-mt5-agent-token"), timeout))
+        failure = next(failures, None)
+        if failure is not None:
+            raise failure
+        headers = {key: value for key, value in request.headers.items() if key.lower() != "host"}
+        response = agent_client.request(
+            request.get_method(),
+            request.full_url.replace(api_url, "", 1),
+            content=request.data,
+            headers=headers,
+        )
+        return _FakeResponse(response.content)
+
+    outcome = local_agent.poll_once(
+        api_url=api_url, token=AGENT_TOKEN, mt5=FakeMT5(), opener=_opener
+    )
+    assert outcome == {"job_id": job_id, "kind": "inspect", "status": "ok"}
+    assert len(attempts) == 4  # 3 poll attempts + 1 signed result submission
+    assert all(token == AGENT_TOKEN for _url, token, _timeout in attempts)
+    assert all(timeout == 30 for _url, _token, timeout in attempts)
+    assert any("transient transport error" in m and AGENT_TOKEN not in m for m in messages)
+    assert _paper_cash() == 10000.0
+
+
+def test_open_http_request_retries_transient_502_and_timeout(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    monkeypatch.setattr(local_agent.time, "sleep", lambda _seconds: None)
+    calls = []
+
+    def _opener(_request, timeout=30):
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(
+                "https://example.invalid/api/mt5-agent/poll", 502, "Bad Gateway", {}, io.BytesIO(b"")
+            )
+        if len(calls) == 2:
+            raise TimeoutError("timed out")
+        return _FakeResponse(b'{"job":null}')
+
+    request = urllib.request.Request(
+        "https://example.invalid/api/mt5-agent/poll", data=b"{}", method="POST"
+    )
+    with local_agent._open_http_request(request, _opener, 30.0) as response:
+        assert json.loads(response.read().decode("utf-8")) == {"job": None}
+    assert calls == [30.0, 30.0, 30.0]
+
+
+def test_open_http_request_never_retries_auth_or_config_errors(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    monkeypatch.setattr(local_agent.time, "sleep", lambda _seconds: None)
+    calls = []
+
+    def _opener_factory(code, body):
+        def _opener(_request, timeout=30):
+            calls.append(code)
+            raise urllib.error.HTTPError(
+                "https://example.invalid/api/mt5-agent/poll",
+                code, "error", {}, io.BytesIO(body),
+            )
+        return _opener
+
+    for code, body in [
+        (401, b"{}"),
+        (403, b"{}"),
+        (503, b'{"detail":{"code":"agent_not_configured"}}'),
+    ]:
+        calls.clear()
+        request = urllib.request.Request(
+            "https://example.invalid/api/mt5-agent/poll", data=b"{}", method="POST"
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            local_agent._open_http_request(request, _opener_factory(code, body), 30)
+        assert exc.value.code == code
+        if code == 503:
+            assert "agent_not_configured" in exc.value.read().decode()
+        assert calls == [code]
 
 
 def test_agent_poll_once_signed_roundtrip(agent_client):

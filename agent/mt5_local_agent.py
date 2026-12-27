@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import sys
@@ -54,6 +55,9 @@ DEFAULT_API_URL = "https://chattrader-backend-staging-nyim.onrender.com"
 TOKEN_HEADER = "X-MT5-Agent-Token"
 SIGNATURE_HEADER = "X-MT5-Agent-Signature"
 MIN_TOKEN_LENGTH = 24
+HTTP_ATTEMPTS = 3
+HTTP_RETRY_BACKOFF_SECONDS = 0.75
+TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
 
 
 def load_env_file(path: Path = AGENT_DIR / ".env") -> None:
@@ -237,6 +241,47 @@ def execute_job(job: dict[str, Any], mt5: Any = None) -> dict[str, Any]:
         }
 
 
+def _restore_http_error(error: urllib.error.HTTPError, body: bytes) -> urllib.error.HTTPError:
+    """Preserve the response body so callers can still inspect the error detail."""
+    return urllib.error.HTTPError(
+        error.url, error.code, error.msg, error.headers, io.BytesIO(body)
+    )
+
+
+def _open_http_request(
+    request: urllib.request.Request,
+    urlopen: Any,
+    timeout: float,
+) -> Any:
+    """Open one HTTPS request, retrying only transient transport/edge faults.
+
+    Render's edge exposes multiple IPs and Windows DNS/TCP connections can drop
+    before an HTTP response is returned. ``urllib.request.urlopen`` makes one
+    attempt and raises ``URLError``, ``RemoteDisconnected`` or ``TimeoutError``.
+    Authentication rejections (401/403) and ``agent_not_configured`` (503) are
+    never retried; they are the caller's signal to stop with a clear error.
+    """
+    for attempt in range(1, HTTP_ATTEMPTS + 1):
+        try:
+            return urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            body = error.read()
+            if error.code not in TRANSIENT_HTTP_STATUSES or attempt >= HTTP_ATTEMPTS:
+                raise _restore_http_error(error, body) from error
+            if error.code == 503 and "agent_not_configured" in body.decode("utf-8", "replace"):
+                raise _restore_http_error(error, body) from error
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            if attempt >= HTTP_ATTEMPTS:
+                raise
+            reason = getattr(error, "reason", None)
+            log(
+                f"transient transport error ({type(error).__name__}/"
+                f"{type(reason).__name__}); retrying {attempt}/{HTTP_ATTEMPTS - 1}"
+            )
+        time.sleep(HTTP_RETRY_BACKOFF_SECONDS * attempt)
+    raise RuntimeError("unreachable")
+
+
 def poll_once(
     *,
     api_url: str,
@@ -258,7 +303,7 @@ def poll_once(
             TOKEN_HEADER: token,
         },
     )
-    with urlopen(poll_request, timeout=timeout) as response:
+    with _open_http_request(poll_request, urlopen, timeout) as response:
         poll_result = json.loads(response.read().decode("utf-8"))
     job = poll_result.get("job")
     if not job:
@@ -284,7 +329,7 @@ def poll_once(
             SIGNATURE_HEADER: signature,
         },
     )
-    with urlopen(result_request, timeout=timeout) as response:
+    with _open_http_request(result_request, urlopen, timeout) as response:
         json.loads(response.read().decode("utf-8"))
     return {"job_id": signed["job_id"], "kind": job.get("kind"), "status": signed["status"]}
 
@@ -364,7 +409,8 @@ def main(argv: list[str] | None = None) -> int:
             log(f"temporary HTTP error {error.code}; retrying")
             time.sleep(5.0)
         except (urllib.error.URLError, TimeoutError, OSError) as error:
-            log(f"network error ({type(error).__name__}); retrying")
+            reason = getattr(error, "reason", None)
+            log(f"network error ({type(error).__name__}/{type(reason).__name__}); retrying")
             time.sleep(5.0)
         except KeyboardInterrupt:
             log("agent stopped by operator")

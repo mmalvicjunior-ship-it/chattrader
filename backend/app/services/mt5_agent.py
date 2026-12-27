@@ -24,7 +24,7 @@ import json
 import os
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.services.mt5_trading import MT5TradingError
@@ -32,6 +32,10 @@ from app.services.paper_storage import connect, utc_now
 
 JOB_KINDS = frozenset({"inspect", "account", "cycle", "reconnect"})
 HEARTBEAT_FRESH_SECONDS = 120.0
+# Longest wait_for_job timeout is 90 seconds; a job older than that cannot have
+# a waiting request and must never be executed against stale settings.
+JOB_MAX_AGE_SECONDS = 90.0
+CLAIM_MAX_AGE_SECONDS = 90.0
 MIN_TOKEN_LENGTH = 24
 MAX_RESULT_BYTES = 256_000
 
@@ -139,8 +143,26 @@ def create_job(
     return job_id
 
 
+def expire_stale_jobs(*, db_path: Any = None, postgres: bool | None = None) -> int:
+    """Expire pending/claimed jobs abandoned by a disconnected request or crashed agent."""
+    now = datetime.now(timezone.utc)
+    pending_cutoff = (now - timedelta(seconds=JOB_MAX_AGE_SECONDS)).isoformat()
+    claimed_cutoff = (now - timedelta(seconds=CLAIM_MAX_AGE_SECONDS)).isoformat()
+    with connect(db_path, postgres=postgres) as connection:
+        with connection:
+            updated = connection.execute(
+                "UPDATE mt5_agent_jobs SET status = 'expired', error_code = 'agent_timeout', "
+                "error_message = 'The local agent did not answer before the job expired.', "
+                "completed_at = ? WHERE (status = 'pending' AND created_at < ?) "
+                "OR (status = 'claimed' AND claimed_at < ?)",
+                (now.isoformat(), pending_cutoff, claimed_cutoff),
+            )
+            return int(getattr(updated, "rowcount", 0))
+
+
 def claim_next_job(*, db_path: Any = None, postgres: bool | None = None) -> dict[str, Any] | None:
-    """Atomically claim the oldest pending job for the authenticated local agent."""
+    """Atomically claim the oldest fresh pending job for the authenticated local agent."""
+    expire_stale_jobs(db_path=db_path, postgres=postgres)
     with connect(db_path, postgres=postgres) as connection:
         with connection:
             row = connection.execute(
@@ -188,6 +210,7 @@ def complete_job(
             raise MT5AgentError("invalid_result", "Job result is not valid JSON.", 422) from error
         if len(serialized.encode("utf-8")) > MAX_RESULT_BYTES:
             raise MT5AgentError("invalid_result", "Job result exceeds the size limit.", 413)
+    expire_stale_jobs(db_path=db_path, postgres=postgres)
     with connect(db_path, postgres=postgres) as connection:
         with connection:
             updated = connection.execute(
@@ -273,6 +296,7 @@ def agent_status(user_id: int) -> dict[str, Any]:
     }
     if not configured_now:
         return result
+    expire_stale_jobs()
     with connect() as connection:
         row = connection.execute(
             "SELECT last_seen_at, jobs_completed, last_error FROM mt5_agent_heartbeats "

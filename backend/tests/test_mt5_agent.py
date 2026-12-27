@@ -258,3 +258,76 @@ def test_agent_poll_once_signed_roundtrip(agent_client):
     # Broker-observed data only; no fabricated account or balance.
     assert row["status"] == "completed", row
     assert json.loads(row["result"])["account"]["login"] == 123456
+
+
+def test_stale_jobs_expire_and_cannot_be_completed(agent_client):
+    from datetime import datetime, timedelta, timezone
+
+    old = (datetime.now(timezone.utc) - timedelta(seconds=150)).isoformat()
+    fresh = datetime.now(timezone.utc).isoformat()
+    payload = json.dumps({"settings": trading.TradingSettings().to_dict()})
+    with connect(None, postgres=False) as connection:
+        with connection:
+            connection.executemany(
+                "INSERT INTO mt5_agent_jobs "
+                "(job_id, user_id, kind, payload, status, created_at, claimed_at) "
+                "VALUES (?, 1, 'inspect', ?, ?, ?, ?)",
+                [
+                    ("stale-pending", payload, "pending", old, None),
+                    ("stale-claimed", payload, "claimed", old, old),
+                    ("fresh-pending", payload, "pending", fresh, None),
+                ],
+            )
+    headers = {"X-MT5-Agent-Token": AGENT_TOKEN}
+    poll = agent_client.post("/api/mt5-agent/poll", headers=headers)
+    assert poll.status_code == 200
+    assert poll.json()["job"]["job_id"] == "fresh-pending"
+
+    with connect(None, postgres=False) as connection:
+        rows = {
+            row["job_id"]: row
+            for row in connection.execute(
+                "SELECT job_id, status, error_code FROM mt5_agent_jobs"
+            ).fetchall()
+        }
+    assert rows["stale-pending"]["status"] == "expired"
+    assert rows["stale-claimed"]["status"] == "expired"
+    assert rows["stale-pending"]["error_code"] == "agent_timeout"
+
+    completed_before = mt5_agent.agent_status(1)["jobs_completed"]
+    stale_result = {
+        "job_id": "stale-claimed",
+        "status": "ok",
+        "result": {"connection": "connected", "account": {"login": 123456}},
+        "error_code": "",
+        "error_message": "",
+    }
+    assert agent_client.post(
+        "/api/mt5-agent/result", json=_signed(stale_result), headers=headers
+    ).status_code == 409
+    assert mt5_agent.agent_status(1)["jobs_completed"] == completed_before
+    assert mt5_agent.complete_job("fresh-pending", status="ok", result={"connection": "connected"})
+
+
+def test_local_agent_cycle_blocks_duplicate_signal(agent_client):
+    import agent.mt5_local_agent as local_agent
+
+    fake = FakeMT5()
+    settings = trading.TradingSettings(
+        **{
+            **trading.TradingSettings().to_dict(),
+            "symbol": SYMBOL,
+            "timeframe": "15m",
+            "magic": MAGIC,
+            "expected_login": fake.login,
+            "expected_server": fake.server,
+        }
+    )
+    payload = {"settings": settings.to_dict(), "runtime": {}, "last_candle_key": ""}
+    first = local_agent.run_cycle(payload, mt5=fake)
+    assert first["status"] == "executed", first
+    second = local_agent.run_cycle(
+        {**payload, "last_candle_key": first["signal"]["signal_key"]}, mt5=FakeMT5()
+    )
+    assert second["status"] == "duplicate_signal"
+    assert second["signal_key"] == first["signal"]["signal_key"]

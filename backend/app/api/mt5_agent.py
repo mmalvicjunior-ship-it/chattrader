@@ -90,13 +90,6 @@ def submit_agent_result(
             error_code=signed_payload["error_code"],
             error_message=signed_payload["error_message"],
         )
-        mt5_agent.record_heartbeat(
-            completed=signed_payload["status"] == "ok",
-            last_error=(
-                signed_payload["error_message"][:400] or signed_payload["error_code"]
-                if signed_payload["status"] == "error" else None
-            ),
-        )
     except mt5_agent.MT5AgentError as error:
         raise _agent_error(error) from error
     if not accepted:
@@ -107,6 +100,13 @@ def submit_agent_result(
                 "message": "Job is unknown, expired or already completed.",
             },
         )
+    mt5_agent.record_heartbeat(
+        completed=signed_payload["status"] == "ok",
+        last_error=(
+            signed_payload["error_message"][:400] or signed_payload["error_code"]
+            if signed_payload["status"] == "error" else None
+        ),
+    )
     return {"accepted": True}
 
 

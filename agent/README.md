@@ -15,10 +15,14 @@ Without this agent running and configured, the MT5 panel honestly reports
    python -m pip install -r requirements.txt
    ```
 3. In the private Render dashboard for the staging backend
-   (`chattrader-backend-staging-nyim`), set `MT5_AGENT_TOKEN` to a newly generated
-   random secret of at least 24 characters. Optionally set `MT5_EXPECTED_LOGIN`,
-   `MT5_EXPECTED_SERVER` and `MT5_MAGIC` to bind orders to one exact account.
-   Do **not** put this token in `render.yaml` or commit it.
+   (`chattrader-backend-staging-nyim`), add `MT5_AGENT_TOKEN` set to a newly
+   generated random secret of at least 24 characters. Optionally add
+   `MT5_EXPECTED_LOGIN`, `MT5_EXPECTED_SERVER` and `MT5_MAGIC` to bind orders to
+   one exact account. Do **not** put this token in `render.yaml` or commit it.
+   If you update environment variables through the Render API instead, always
+   GET the full existing list first and PUT the merged list back; replacing the
+   list with only the new key deletes `DATABASE_URL`, `AUTH_SECRET` and CORS
+   settings.
 4. Copy `.env.example` to `.env` in this folder and set `MT5_AGENT_TOKEN` to the
    **exact same** value. `.env` is gitignored. Optionally set
    `MT5_EXPECTED_LOGIN` / `MT5_EXPECTED_SERVER` / `MT5_MAGIC` to the same values.

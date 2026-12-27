@@ -19,9 +19,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import os
+import random
+import socket
 import sys
 import time
 import urllib.error
@@ -55,9 +58,22 @@ DEFAULT_API_URL = "https://chattrader-backend-staging-nyim.onrender.com"
 TOKEN_HEADER = "X-MT5-Agent-Token"
 SIGNATURE_HEADER = "X-MT5-Agent-Signature"
 MIN_TOKEN_LENGTH = 24
-HTTP_ATTEMPTS = 3
-HTTP_RETRY_BACKOFF_SECONDS = 0.75
-TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
+HTTP_MAX_ATTEMPTS = 4
+HTTP_BACKOFF_BASE_SECONDS = 0.5
+HTTP_BACKOFF_CAP_SECONDS = 6.0
+HTTP_CONNECT_TIMEOUT_SECONDS = 10.0
+LOOP_BACKOFF_BASE_SECONDS = 2.0
+LOOP_BACKOFF_CAP_SECONDS = 30.0
+TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+AUTH_HTTP_STATUSES = frozenset({401, 403})
+_DNS_MARKERS = (
+    "getaddrinfo",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "failed to resolve",
+)
+_TIMEOUT_MARKERS = ("timed out", "timeout")
 
 
 def load_env_file(path: Path = AGENT_DIR / ".env") -> None:
@@ -248,37 +264,128 @@ def _restore_http_error(error: urllib.error.HTTPError, body: bytes) -> urllib.er
     )
 
 
+def _build_opener(request_timeout: float) -> Any:
+    """Create a fresh HTTPS opener with separate connect/read timeouts.
+
+    Each poll opens a brand-new TLS connection with ``Connection: close`` so a
+    reset or half-closed socket is never reused. A short connect timeout fails
+    fast on dropped TCP/TLS handshakes, while the read timeout bounds a stalled
+    response from Render's multi-IP edge.
+    """
+    connect_timeout = max(1.0, min(HTTP_CONNECT_TIMEOUT_SECONDS, request_timeout))
+    read_timeout = max(1.0, request_timeout)
+
+    def _connection(host: str, port: int | None = None, **kwargs: Any) -> http.client.HTTPSConnection:
+        kwargs.pop("timeout", None)
+        conn = http.client.HTTPSConnection(host, port=port, timeout=connect_timeout, **kwargs)
+        original_connect = conn.connect
+
+        def _connect() -> None:
+            original_connect()
+            if conn.sock is not None:
+                conn.sock.settimeout(read_timeout)
+
+        conn.connect = _connect  # type: ignore[method-assign]
+        return conn
+
+    class _BoundedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            kwargs: dict[str, Any] = {"context": self._context}
+            check_hostname = getattr(self, "_check_hostname", None)
+            if check_hostname is not None:
+                kwargs["check_hostname"] = check_hostname
+            return self.do_open(_connection, req, **kwargs)
+
+    return urllib.request.build_opener(_BoundedHTTPSHandler())
+
+
+def _error_category(error: BaseException) -> str:
+    """Classify a transport failure for operator logs without exposing secrets."""
+    if isinstance(error, urllib.error.HTTPError):
+        return "authentication" if error.code in AUTH_HTTP_STATUSES else "http"
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, socket.gaierror):
+        return "dns"
+    if isinstance(error, (TimeoutError, socket.timeout)) or isinstance(
+        reason, (TimeoutError, socket.timeout)
+    ):
+        return "timeout"
+    text = str(reason if reason is not None else error).lower()
+    if any(marker in text for marker in _DNS_MARKERS):
+        return "dns"
+    if any(marker in text for marker in _TIMEOUT_MARKERS):
+        return "timeout"
+    return "connection"
+
+
+def _error_type(error: BaseException) -> str:
+    """Return exception/reason class names only (never reason text or headers)."""
+    reason = getattr(error, "reason", None)
+    name = type(error).__name__
+    if reason is not None and not isinstance(reason, str):
+        return f"{name}/{type(reason).__name__}"
+    return name
+
+
+def _backoff_seconds(attempt: int, base: float, cap: float) -> float:
+    """Jittered exponential backoff: bounded ceiling with 50-100% jitter."""
+    ceiling = min(cap, base * (2 ** max(0, attempt - 1)))
+    return random.uniform(ceiling * 0.5, ceiling)
+
+
+def _retryable_http_error(error: urllib.error.HTTPError, body: bytes) -> bool:
+    if error.code in AUTH_HTTP_STATUSES:
+        return False
+    if error.code == 503 and "agent_not_configured" in body.decode("utf-8", "replace"):
+        return False
+    return error.code in TRANSIENT_HTTP_STATUSES
+
+
 def _open_http_request(
     request: urllib.request.Request,
     urlopen: Any,
     timeout: float,
+    *,
+    max_attempts: int = HTTP_MAX_ATTEMPTS,
+    sleep: Any = None,
 ) -> Any:
-    """Open one HTTPS request, retrying only transient transport/edge faults.
+    """Open one HTTPS request with bounded, jittered exponential backoff.
 
-    Render's edge exposes multiple IPs and Windows DNS/TCP connections can drop
-    before an HTTP response is returned. ``urllib.request.urlopen`` makes one
-    attempt and raises ``URLError``, ``RemoteDisconnected`` or ``TimeoutError``.
-    Authentication rejections (401/403) and ``agent_not_configured`` (503) are
-    never retried; they are the caller's signal to stop with a clear error.
+    Windows DNS lookups, TCP resets, TLS drops and Render edge timeouts are
+    transient and must never crash the polling loop. Authentication rejections
+    (401/403), ``503 agent_not_configured`` and other non-transient HTTP errors
+    are never retried.
     """
-    for attempt in range(1, HTTP_ATTEMPTS + 1):
+    sleeper = sleep if sleep is not None else time.sleep
+    for attempt in range(1, max_attempts + 1):
         try:
             return urlopen(request, timeout=timeout)
         except urllib.error.HTTPError as error:
             body = error.read()
-            if error.code not in TRANSIENT_HTTP_STATUSES or attempt >= HTTP_ATTEMPTS:
+            category = _error_category(error)
+            if not _retryable_http_error(error, body) or attempt >= max_attempts:
+                log(
+                    f"{category} failure (HTTP {error.code}); giving up after {attempt} attempt(s)"
+                )
                 raise _restore_http_error(error, body) from error
-            if error.code == 503 and "agent_not_configured" in body.decode("utf-8", "replace"):
-                raise _restore_http_error(error, body) from error
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
-            if attempt >= HTTP_ATTEMPTS:
-                raise
-            reason = getattr(error, "reason", None)
+            delay = _backoff_seconds(attempt, HTTP_BACKOFF_BASE_SECONDS, HTTP_BACKOFF_CAP_SECONDS)
             log(
-                f"transient transport error ({type(error).__name__}/"
-                f"{type(reason).__name__}); retrying {attempt}/{HTTP_ATTEMPTS - 1}"
+                f"temporary HTTP error {error.code}; retry {attempt}/{max_attempts - 1} "
+                f"in {delay:.1f}s"
             )
-        time.sleep(HTTP_RETRY_BACKOFF_SECONDS * attempt)
+            sleeper(delay)
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+            category = _error_category(error)
+            detail = _error_type(error)
+            if attempt >= max_attempts:
+                log(f"{category} failure ({detail}); giving up after {attempt} attempt(s)")
+                raise
+            delay = _backoff_seconds(attempt, HTTP_BACKOFF_BASE_SECONDS, HTTP_BACKOFF_CAP_SECONDS)
+            log(
+                f"{category} failure ({detail}); retry {attempt}/{max_attempts - 1} "
+                f"in {delay:.1f}s"
+            )
+            sleeper(delay)
     raise RuntimeError("unreachable")
 
 
@@ -292,7 +399,7 @@ def poll_once(
 ) -> dict[str, Any] | None:
     """Claim at most one job, execute it locally and submit the signed answer."""
     base = api_url.rstrip("/")
-    urlopen = opener if opener is not None else urllib.request.urlopen
+    urlopen = opener if opener is not None else _build_opener(timeout).open
     poll_request = urllib.request.Request(
         base + "/api/mt5-agent/poll",
         data=b"{}",
@@ -300,6 +407,7 @@ def poll_once(
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "Connection": "close",
             TOKEN_HEADER: token,
         },
     )
@@ -325,12 +433,22 @@ def poll_once(
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "Connection": "close",
             TOKEN_HEADER: token,
             SIGNATURE_HEADER: signature,
         },
     )
-    with _open_http_request(result_request, urlopen, timeout) as response:
-        json.loads(response.read().decode("utf-8"))
+    try:
+        with _open_http_request(result_request, urlopen, timeout) as response:
+            json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        # The backend accepts a result once (WHERE status='claimed'). A 409 means
+        # a previous submission succeeded but its response was lost, so never
+        # re-execute the job or treat it as a failure.
+        if error.code == 409:
+            log(f"result for job={signed['job_id']} already recorded (HTTP 409); no duplicate action")
+        else:
+            raise
     return {"job_id": signed["job_id"], "kind": job.get("kind"), "status": signed["status"]}
 
 
@@ -387,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     api_url = str(os.getenv("CHATTRADER_API_URL") or DEFAULT_API_URL).rstrip("/")
-    timeout = float(os.getenv("MT5_AGENT_REQUEST_TIMEOUT") or "30")
+    timeout = max(1.0, float(os.getenv("MT5_AGENT_REQUEST_TIMEOUT") or "30"))
     interval = max(0.5, float(os.getenv("MT5_AGENT_POLL_INTERVAL") or "2"))
     try:
         import_mt5()
@@ -395,23 +513,34 @@ def main(argv: list[str] | None = None) -> int:
         log(error.message)
         return 1
     log(f"agent starting against {api_url} (read-only startup; no orders placed)")
+    failures = 0
     while True:
         try:
             poll_once(api_url=api_url, token=token, timeout=timeout)
+            if failures:
+                log("connectivity restored; heartbeat and polling resumed")
+                failures = 0
             time.sleep(interval)
         except urllib.error.HTTPError as error:
-            if error.code in {401, 403}:
+            if error.code in AUTH_HTTP_STATUSES:
                 log(f"authentication rejected (HTTP {error.code}); stopping")
                 return 1
             if error.code == 503 and "agent_not_configured" in error.read().decode("utf-8", "replace"):
                 log("MT5_AGENT_TOKEN is not configured on the backend; stopping")
                 return 1
-            log(f"temporary HTTP error {error.code}; retrying")
-            time.sleep(5.0)
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
-            reason = getattr(error, "reason", None)
-            log(f"network error ({type(error).__name__}/{type(reason).__name__}); retrying")
-            time.sleep(5.0)
+            failures += 1
+            delay = _backoff_seconds(failures, LOOP_BACKOFF_BASE_SECONDS, LOOP_BACKOFF_CAP_SECONDS)
+            log(f"temporary HTTP error {error.code}; reconnecting in {delay:.1f}s")
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+            failures += 1
+            category = _error_category(error)
+            delay = _backoff_seconds(failures, LOOP_BACKOFF_BASE_SECONDS, LOOP_BACKOFF_CAP_SECONDS)
+            log(
+                f"{category} failure ({_error_type(error)}); "
+                f"reconnecting in {delay:.1f}s"
+            )
+            time.sleep(delay)
         except KeyboardInterrupt:
             log("agent stopped by operator")
             return 0

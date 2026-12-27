@@ -292,17 +292,36 @@ def test_poll_once_recovers_from_transient_transport_errors(agent_client, monkey
     job_id = mt5_agent.create_job(1, "inspect", {"settings": trading.TradingSettings().to_dict()})
     api_url = "https://chattrader-backend-staging-nyim.onrender.com"
     monkeypatch.setattr(local_agent.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(local_agent.random, "uniform", lambda low, high: (low + high) / 2)
     messages = []
     monkeypatch.setattr(local_agent, "log", messages.append)
 
-    failures = iter([
+    # DNS failure, TCP reset, unexpected disconnect, then a timeout on the
+    # signed result submission. Each category must be logged distinctly.
+    poll_failures = iter([
         urllib.error.URLError(socket.gaierror(-3, "Temporary name server failure")),
+        urllib.error.URLError(ConnectionResetError(10054, "Connection reset by peer")),
         http.client.RemoteDisconnected("Remote end closed connection without response"),
     ])
+    result_failures = iter([TimeoutError("timed out")])
     attempts = []
+    executed = []
+    real_execute_job = local_agent.execute_job
+
+    def _spy_execute_job(job, mt5=None):
+        executed.append(job["job_id"])
+        return real_execute_job(job, mt5=mt5)
+
+    monkeypatch.setattr(local_agent, "execute_job", _spy_execute_job)
 
     def _opener(request, timeout=30):
-        attempts.append((request.full_url, request.get_header("X-mt5-agent-token"), timeout))
+        attempts.append((
+            request.full_url,
+            request.get_header("X-mt5-agent-token"),
+            request.get_header("Connection"),
+            timeout,
+        ))
+        failures = result_failures if "/result" in request.full_url else poll_failures
         failure = next(failures, None)
         if failure is not None:
             raise failure
@@ -319,11 +338,214 @@ def test_poll_once_recovers_from_transient_transport_errors(agent_client, monkey
         api_url=api_url, token=AGENT_TOKEN, mt5=FakeMT5(), opener=_opener
     )
     assert outcome == {"job_id": job_id, "kind": "inspect", "status": "ok"}
-    assert len(attempts) == 4  # 3 poll attempts + 1 signed result submission
-    assert all(token == AGENT_TOKEN for _url, token, _timeout in attempts)
-    assert all(timeout == 30 for _url, _token, timeout in attempts)
-    assert any("transient transport error" in m and AGENT_TOKEN not in m for m in messages)
+    assert len(attempts) == 6  # 4 poll attempts + 2 signed result attempts
+    assert executed == [job_id]
+    assert all(token == AGENT_TOKEN and conn == "close" for _url, token, conn, _t in attempts)
+    assert all(timeout == 30 for _url, _token, _conn, timeout in attempts)
+    assert any(m.startswith("dns failure (URLError/gaierror)") for m in messages)
+    assert any(m.startswith("connection failure (URLError/ConnectionResetError)") for m in messages)
+    assert any(m.startswith("connection failure (RemoteDisconnected)") for m in messages)
+    assert any(m.startswith("timeout failure (TimeoutError)") for m in messages)
+    assert all(AGENT_TOKEN not in m for m in messages)
     assert _paper_cash() == 10000.0
+
+
+def test_open_http_request_backoff_is_exponential_jittered_and_bounded(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    sleeps = []
+    ceilings = []
+    monkeypatch.setattr(local_agent.time, "sleep", sleeps.append)
+    monkeypatch.setattr(
+        local_agent.random, "uniform",
+        lambda low, high: (ceilings.append(high) or (low + high) / 2),
+    )
+    calls = []
+
+    def _opener(_request, timeout=30):
+        calls.append(timeout)
+        raise urllib.error.URLError(socket.gaierror(-3, "Temporary name server failure"))
+
+    request = urllib.request.Request(
+        "https://example.invalid/api/mt5-agent/poll", data=b"{}", method="POST"
+    )
+    with pytest.raises(urllib.error.URLError):
+        local_agent._open_http_request(request, _opener, 30.0)
+    assert len(calls) == local_agent.HTTP_MAX_ATTEMPTS == 4
+    assert ceilings == [0.5, 1.0, 2.0]
+    assert all(0.5 * cap <= delay <= cap for cap, delay in zip(ceilings, sleeps))
+    assert sleeps[0] < sleeps[1] < sleeps[2]
+    assert all(delay <= local_agent.HTTP_BACKOFF_CAP_SECONDS for delay in sleeps)
+
+
+def test_error_category_and_type_hide_sensitive_reason_text():
+    import http.client
+    import agent.mt5_local_agent as local_agent
+
+    cases = [
+        (urllib.error.URLError(socket.gaierror(-3, "Temporary name server failure")), "dns"),
+        (urllib.error.URLError("getaddrinfo failed for host"), "dns"),
+        (urllib.error.URLError(ConnectionResetError(10054, "reset")), "connection"),
+        (http.client.RemoteDisconnected("Remote end closed connection"), "connection"),
+        (TimeoutError("timed out"), "timeout"),
+        (urllib.error.URLError(socket.timeout("The read operation timed out")), "timeout"),
+        (
+            urllib.error.HTTPError(
+                "https://example.invalid/api/mt5-agent/poll", 401, "Unauthorized", {}, None
+            ),
+            "authentication",
+        ),
+        (
+            urllib.error.HTTPError(
+                "https://example.invalid/api/mt5-agent/poll", 503, "Unavailable", {}, None
+            ),
+            "http",
+        ),
+    ]
+    for error, expected in cases:
+        assert local_agent._error_category(error) == expected
+    sensitive = urllib.error.URLError(socket.gaierror(-3, "MT5_AGENT_TOKEN=should-never-log"))
+    assert local_agent._error_type(sensitive) == "URLError/gaierror"
+    assert "should-never-log" not in local_agent._error_type(sensitive)
+
+
+def test_poll_once_treats_lost_result_response_as_already_recorded(agent_client, monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    _register(agent_client)
+    job_id = mt5_agent.create_job(1, "inspect", {"settings": trading.TradingSettings().to_dict()})
+    api_url = "https://chattrader-backend-staging-nyim.onrender.com"
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
+    executed = []
+    real_execute_job = local_agent.execute_job
+
+    def _commit_then_lose_response(job, mt5=None):
+        answer = real_execute_job(job, mt5=mt5)
+        executed.append(job["job_id"])
+        # Simulate the backend committing the result but the HTTPS reply dropping.
+        assert mt5_agent.complete_job(
+            job["job_id"], status=answer["status"], result=answer.get("result")
+        )
+        return answer
+
+    monkeypatch.setattr(local_agent, "execute_job", _commit_then_lose_response)
+
+    def _opener(request, timeout=30):
+        headers = {key: value for key, value in request.headers.items() if key.lower() != "host"}
+        response = agent_client.request(
+            request.get_method(),
+            request.full_url.replace(api_url, "", 1),
+            content=request.data,
+            headers=headers,
+        )
+        if response.status_code >= 400:
+            raise urllib.error.HTTPError(
+                request.full_url, response.status_code, "Conflict", {}, io.BytesIO(response.content)
+            )
+        return _FakeResponse(response.content)
+
+    outcome = local_agent.poll_once(
+        api_url=api_url, token=AGENT_TOKEN, mt5=FakeMT5(), opener=_opener
+    )
+    assert outcome == {"job_id": job_id, "kind": "inspect", "status": "ok"}
+    assert executed == [job_id]
+    assert any("already recorded (HTTP 409); no duplicate action" in m for m in messages)
+    with connect(None, postgres=False) as connection:
+        rows = connection.execute(
+            "SELECT status FROM mt5_agent_jobs WHERE job_id = ?", (job_id,)
+        ).fetchall()
+    assert [row["status"] for row in rows] == ["completed"]
+
+
+def test_agent_main_loop_backs_off_on_network_failure_and_resumes(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    monkeypatch.setattr(local_agent, "load_env_file", lambda: None)
+    monkeypatch.setattr(local_agent, "import_mt5", lambda: object())
+    monkeypatch.setenv("MT5_AGENT_TOKEN", AGENT_TOKEN)
+    monkeypatch.setenv("MT5_AGENT_POLL_INTERVAL", "2")
+    sleeps = []
+    ceilings = []
+    monkeypatch.setattr(local_agent.time, "sleep", sleeps.append)
+    monkeypatch.setattr(
+        local_agent.random, "uniform",
+        lambda low, high: (ceilings.append(high) or (low + high) / 2),
+    )
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
+
+    failures = iter([
+        urllib.error.URLError(socket.gaierror(-3, "Temporary name server failure")),
+        urllib.error.URLError(ConnectionResetError(10054, "Connection reset by peer")),
+        TimeoutError("timed out"),
+        None,  # connectivity returns; next poll raises KeyboardInterrupt to exit
+    ])
+    polls = []
+
+    def _poll_once(**kwargs):
+        polls.append(kwargs["timeout"])
+        failure = next(failures, None)
+        if failure is not None:
+            raise failure
+        if len(polls) == 4:
+            return None
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(local_agent, "poll_once", _poll_once)
+    assert local_agent.main([]) == 0
+    assert polls == [30.0] * 5  # 3 failed cycles, 1 recovered cycle, 1 interrupted cycle
+    assert ceilings == [2.0, 4.0, 8.0]
+    assert sleeps == [1.5, 3.0, 6.0, 2.0]  # exponential recovery, then normal cadence
+    assert any(m.startswith("dns failure (URLError/gaierror); reconnecting") for m in messages)
+    assert any(m.startswith("connection failure (URLError/ConnectionResetError); reconnecting") for m in messages)
+    assert any(m.startswith("timeout failure (TimeoutError); reconnecting") for m in messages)
+    assert "connectivity restored; heartbeat and polling resumed" in messages
+    assert all(AGENT_TOKEN not in m for m in messages)
+
+
+def test_agent_main_loop_recovery_backoff_stays_bounded(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    monkeypatch.setattr(local_agent, "load_env_file", lambda: None)
+    monkeypatch.setattr(local_agent, "import_mt5", lambda: object())
+    monkeypatch.setenv("MT5_AGENT_TOKEN", AGENT_TOKEN)
+    sleeps = []
+    ceilings = []
+    monkeypatch.setattr(local_agent.time, "sleep", sleeps.append)
+    monkeypatch.setattr(
+        local_agent.random, "uniform",
+        lambda low, high: (ceilings.append(high) or (low + high) / 2),
+    )
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
+    def _raise_next(**_kwargs):
+        outcome = next(sequence)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    sequence = iter([TimeoutError("timed out")] * 9 + [KeyboardInterrupt()])
+    monkeypatch.setattr(local_agent, "poll_once", _raise_next)
+
+    assert local_agent.main([]) == 0
+    assert ceilings == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0, 30.0, 30.0]
+    assert len(sleeps) == 9
+    assert all(delay <= local_agent.LOOP_BACKOFF_CAP_SECONDS for delay in sleeps)
+    assert all(AGENT_TOKEN not in m for m in messages)
+
+
+def test_build_opener_uses_bounded_https_handler_without_global_side_effects(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    before = getattr(urllib.request, "_opener", None)
+    opener = local_agent._build_opener(30.0)
+    assert getattr(urllib.request, "_opener", None) is before
+    assert any(
+        handler.__class__.__name__ == "_BoundedHTTPSHandler"
+        for handler in opener.handlers
+    )
+    assert local_agent.HTTP_CONNECT_TIMEOUT_SECONDS <= 30.0
 
 
 def test_open_http_request_retries_transient_502_and_timeout(monkeypatch):
@@ -355,6 +577,8 @@ def test_open_http_request_never_retries_auth_or_config_errors(monkeypatch):
 
     monkeypatch.setattr(local_agent.time, "sleep", lambda _seconds: None)
     calls = []
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
 
     def _opener_factory(code, body):
         def _opener(_request, timeout=30):
@@ -365,12 +589,14 @@ def test_open_http_request_never_retries_auth_or_config_errors(monkeypatch):
             )
         return _opener
 
-    for code, body in [
-        (401, b"{}"),
-        (403, b"{}"),
-        (503, b'{"detail":{"code":"agent_not_configured"}}'),
+    for code, body, category in [
+        (401, b"{}", "authentication failure"),
+        (403, b"{}", "authentication failure"),
+        (503, b'{"detail":{"code":"agent_not_configured"}}', "http failure"),
+        (400, b"{}", "http failure"),
     ]:
         calls.clear()
+        messages.clear()
         request = urllib.request.Request(
             "https://example.invalid/api/mt5-agent/poll", data=b"{}", method="POST"
         )
@@ -380,6 +606,8 @@ def test_open_http_request_never_retries_auth_or_config_errors(monkeypatch):
         if code == 503:
             assert "agent_not_configured" in exc.value.read().decode()
         assert calls == [code]
+        assert any(m.startswith(category) for m in messages)
+        assert all(AGENT_TOKEN not in m for m in messages)
 
 
 def test_agent_poll_once_signed_roundtrip(agent_client):

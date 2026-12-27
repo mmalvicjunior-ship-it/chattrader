@@ -521,3 +521,27 @@ def test_live_safeguards_and_agent_execution_validation(agent_client, monkeypatc
     assert exc2.value.code == "unconfirmed_order"
     assert agent_client.post("/api/mt5-trading/emergency-stop", headers=csrf).status_code == 200
     assert agent_client.post("/api/mt5-trading/cycle", headers=csrf).json()["reason"] == "emergency_stop"
+
+
+def test_explicit_terminal_path_configuration(tmp_path, monkeypatch):
+    terminal_exe = tmp_path / "terminal64.exe"
+    terminal_exe.write_bytes(b"")
+
+    seen_paths: list[str | None] = []
+
+    class PathAwareFakeMT5(FakeMT5):
+        def initialize(self, path: str | None = None) -> bool:
+            seen_paths.append(path)
+            return super().initialize()
+
+    fake = PathAwareFakeMT5()
+    monkeypatch.setenv("MT5_TERMINAL_PATH", str(terminal_exe))
+    trading.ensure_connected(fake)
+    assert seen_paths == [str(terminal_exe)]
+
+    missing_exe = tmp_path / "missing_terminal64.exe"
+    monkeypatch.setenv("MT5_TERMINAL_PATH", str(missing_exe))
+    with pytest.raises(trading.MT5TradingError) as exc:
+        trading.ensure_connected(fake)
+    assert exc.value.code == "terminal_unavailable"
+    assert "does not exist" in exc.value.message

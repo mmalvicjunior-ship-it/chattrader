@@ -442,9 +442,17 @@ def _last_error(mt5: Any) -> str:
     return f"The MetaTrader 5 terminal rejected the request (code {code})." if not text else text
 
 
-def ensure_connected(mt5: Any) -> None:
+def ensure_connected(mt5: Any, terminal_path: str | None = None) -> None:
+    resolved_path = (
+        terminal_path if terminal_path is not None else os.getenv("MT5_TERMINAL_PATH", "")
+    ).strip()
+    if resolved_path and not os.path.isfile(resolved_path):
+        raise MT5TradingError(
+            "terminal_unavailable",
+            f"Configured MT5_TERMINAL_PATH does not exist: {resolved_path}",
+        )
     try:
-        ok = bool(mt5.initialize())
+        ok = bool(mt5.initialize(path=resolved_path) if resolved_path else mt5.initialize())
     except Exception as error:  # noqa: BLE001
         raise MT5TradingError(
             "terminal_unavailable",

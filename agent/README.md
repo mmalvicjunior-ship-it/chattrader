@@ -31,8 +31,9 @@ Without this agent running and configured, the MT5 panel honestly reports
    settings.
 4. Copy `.env.example` to `.env` in this folder and set `MT5_AGENT_TOKEN` to the
    **exact same** value. `.env` is gitignored. Optionally set
-   `MT5_EXPECTED_LOGIN` / `MT5_EXPECTED_SERVER` / `MT5_MAGIC` to the same values.
-   `CHATTRADER_API_URL` defaults to the staging Render backend.
+   `MT5_TERMINAL_PATH` (for example `C:\Program Files\MetaTrader 5\terminal64.exe`)
+   and `MT5_EXPECTED_LOGIN` / `MT5_EXPECTED_SERVER` / `MT5_MAGIC` to bind to one
+   exact terminal and account. `CHATTRADER_API_URL` defaults to the staging Render backend.
 
 ## Start / stop
 

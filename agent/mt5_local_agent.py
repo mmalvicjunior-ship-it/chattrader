@@ -289,8 +289,15 @@ def poll_once(
     return {"job_id": signed["job_id"], "kind": job.get("kind"), "status": signed["status"]}
 
 
+def _configured_terminal_path() -> str:
+    return str(os.getenv("MT5_TERMINAL_PATH") or "").strip()
+
+
 def _check_local_terminal() -> int:
     module = import_mt5()
+    terminal_path = _configured_terminal_path()
+    if terminal_path:
+        print(f"MT5 terminal path: {terminal_path}")
     account = read_account(module)
     print("MetaTrader5 package: installed")
     print(f"Broker login: {account.login}")
@@ -302,9 +309,24 @@ def _check_local_terminal() -> int:
     return 0
 
 
+def _apply_terminal_path_arg(arguments: list[str]) -> None:
+    for index, arg in enumerate(arguments):
+        if arg == "--terminal-path" and index + 1 < len(arguments):
+            os.environ["MT5_TERMINAL_PATH"] = arguments[index + 1].strip()
+            return
+        if arg.startswith("--terminal-path="):
+            os.environ["MT5_TERMINAL_PATH"] = arg.split("=", 1)[1].strip()
+            return
+
+
 def main(argv: list[str] | None = None) -> int:
     load_env_file()
     arguments = list(sys.argv[1:] if argv is None else argv)
+    _apply_terminal_path_arg(arguments)
+    terminal_path = _configured_terminal_path()
+    if terminal_path and not Path(terminal_path).is_file():
+        print(f"Configured MT5_TERMINAL_PATH does not exist: {terminal_path}")
+        return 1
     if "--check" in arguments:
         try:
             return _check_local_terminal()

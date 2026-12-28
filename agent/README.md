@@ -18,8 +18,11 @@ Without this agent running and configured, the MT5 panel honestly reports
    ```
    If the `py` launcher is unavailable, call the 64-bit Python 3.12 executable
    directly: `"%LOCALAPPDATA%\Python\pythoncore-3.12-64\python.exe" -m pip install -r requirements.txt`.
-   `start_agent.bat` automatically picks the first 64-bit Python 3.11-3.13
-   interpreter that can import `MetaTrader5`.
+   `start_agent.bat` prefers 64-bit Python 3.12 (then 3.11, then 3.13), verifies
+   each candidate exists on disk and imports `MetaTrader5` before selecting it,
+   and never installs Python or packages automatically. Run
+   `start_agent.bat --select-python` to print the selected interpreter and exit
+   without touching MT5.
 3. In the private Render dashboard for the staging backend
    (`chattrader-backend-staging-nyim`), add `MT5_AGENT_TOKEN` set to a newly
    generated random secret of at least 24 characters. Optionally add
@@ -46,7 +49,10 @@ Without this agent running and configured, the MT5 panel honestly reports
 - **Stop:** press `Ctrl+C` in the agent window, or double-click `stop_agent.bat`.
 
 The agent writes a local `agent.log` (gitignored). It never prints or stores the
-token, your MT5 password, PIN or OTP.
+token, your MT5 password, PIN or OTP. Transient DNS failures, connection resets,
+timeouts, HTTP edge errors and truncated (`IncompleteRead`) response bodies are
+discarded and retried with bounded jittered exponential backoff on fresh
+connections; 401/403 and `agent_not_configured` are never retried.
 
 ## How trading decisions are authorized
 

@@ -8,6 +8,7 @@ endpoint is contacted.
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import socket
@@ -873,3 +874,404 @@ def test_explicit_terminal_path_configuration(tmp_path, monkeypatch):
         trading.ensure_connected(fake)
     assert exc.value.code == "terminal_unavailable"
     assert "does not exist" in exc.value.message
+
+
+class _FailingReadResponse:
+    """Simulates ``HTTPResponse.read()`` accumulating chunks until EOF or error."""
+
+    def __init__(self, chunks: list[bytes | BaseException]) -> None:
+        self._chunks = list(chunks)
+        self.closed = False
+        self.bytes_delivered = 0
+
+    def read(self) -> bytes:
+        buffer = bytearray()
+        while self._chunks:
+            item = self._chunks.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            buffer.extend(item)
+        self.bytes_delivered = len(buffer)
+        return bytes(buffer)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FailingReadHTTPErrorStream(io.BytesIO):
+    def read(self, *args, **kwargs):
+        raise http.client.IncompleteRead(b"", 100)
+
+
+def _backend_opener(agent_client, api_url: str):
+    def _opener(request, timeout=30):
+        headers = {key: value for key, value in request.headers.items() if key.lower() != "host"}
+        response = agent_client.request(
+            request.get_method(),
+            request.full_url.replace(api_url, "", 1),
+            content=request.data,
+            headers=headers,
+        )
+        if response.status_code >= 400:
+            raise urllib.error.HTTPError(
+                request.full_url, response.status_code, "error", {}, io.BytesIO(response.content)
+            )
+        return _FailingReadResponse([response.content])
+
+    return _opener
+
+
+def test_incomplete_read_on_poll_and_result_recovers_without_duplicate_actions(agent_client, monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    _register(agent_client)
+    job_id = mt5_agent.create_job(1, "inspect", {"settings": trading.TradingSettings().to_dict()})
+    api_url = "https://chattrader-backend-staging-nyim.onrender.com"
+    sleeps = []
+    monkeypatch.setattr(local_agent.time, "sleep", sleeps.append)
+    monkeypatch.setattr(local_agent.random, "uniform", lambda low, high: (low + high) / 2)
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
+
+    partial_poll = b'{"job":{"job_id":"MT5J-FORGED-PARTIAL"'
+    incomplete_poll_response = _FailingReadResponse([
+        http.client.IncompleteRead(partial_poll, 400)
+    ])
+    incomplete_result_response = _FailingReadResponse([
+        b'{"accepted":',
+        http.client.IncompleteRead(b'{"accepted":', 20),
+    ])
+    real_opener = _backend_opener(agent_client, api_url)
+    poll_calls = []
+    result_calls = []
+    executed = []
+    real_execute_job = local_agent.execute_job
+
+    def _spy_execute_job(job, mt5=None):
+        executed.append(job["job_id"])
+        return real_execute_job(job, mt5=mt5)
+
+    monkeypatch.setattr(local_agent, "execute_job", _spy_execute_job)
+
+    def _opener(request, timeout=30):
+        if "/result" in request.full_url:
+            result_calls.append(request)
+            if len(result_calls) == 1:
+                return incomplete_result_response
+        else:
+            poll_calls.append(request)
+            if len(poll_calls) == 1:
+                return incomplete_poll_response
+        return real_opener(request, timeout=timeout)
+
+    outcome = local_agent.poll_once(
+        api_url=api_url, token=AGENT_TOKEN, mt5=FakeMT5(), opener=_opener
+    )
+    assert outcome == {"job_id": job_id, "kind": "inspect", "status": "ok"}
+    assert len(poll_calls) == 2 and len(result_calls) == 2
+    assert executed == [job_id]
+    assert incomplete_poll_response.closed is True
+    assert incomplete_result_response.closed is True
+    assert incomplete_poll_response.bytes_delivered == 0
+    assert incomplete_result_response.bytes_delivered == 0
+    assert sleeps == [0.375, 0.375]
+    assert any(m.startswith("incomplete response failure (IncompleteRead)") for m in messages)
+    assert all(AGENT_TOKEN not in m and "FORGED" not in m for m in messages)
+
+    with connect(None, postgres=False) as connection:
+        row = connection.execute(
+            "SELECT status, result FROM mt5_agent_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+    assert row["status"] == "completed"
+    assert json.loads(row["result"])["account"]["login"] == 123456
+    status = mt5_agent.agent_status(1)
+    assert status["jobs_completed"] >= 1
+    assert status["connected"] is True
+    assert _paper_cash() == 10000.0
+
+
+def test_truncated_json_without_length_is_discarded_and_never_parsed(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    monkeypatch.setattr(local_agent.time, "sleep", lambda _s: None)
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
+    partial_response = _FailingReadResponse([b'{"job": {"job_id": "partial'])  # clean EOF mid-JSON
+    good_response = _FailingReadResponse([b'{"job": null}'])
+    calls = []
+
+    def _opener(_request, timeout=30):
+        calls.append(timeout)
+        return partial_response if len(calls) == 1 else good_response
+
+    request = urllib.request.Request(
+        "https://example.invalid/api/mt5-agent/poll",
+        data=b"{}", method="POST",
+        headers={"X-MT5-Agent-Token": AGENT_TOKEN},
+    )
+    result = local_agent._request_json(request, _opener, 30.0)
+    assert result == {"job": None}
+    assert calls == [30.0, 30.0]
+    assert partial_response.closed is True
+    assert any(m.startswith("incomplete response failure (HTTPException)") for m in messages)
+    assert all("partial" not in m and AGENT_TOKEN not in m for m in messages)
+
+
+def test_main_loop_survives_repeated_incomplete_reads_and_resumes(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    monkeypatch.setattr(local_agent, "load_env_file", lambda: None)
+    monkeypatch.setattr(local_agent, "import_mt5", lambda: object())
+    monkeypatch.delenv("MT5_TERMINAL_PATH", raising=False)
+    monkeypatch.setenv("MT5_AGENT_TOKEN", AGENT_TOKEN)
+    sleeps = []
+    monkeypatch.setattr(local_agent.time, "sleep", sleeps.append)
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
+    state = {"degraded": True, "polls": 0}
+
+    class _FakeOpener:
+        def open(self, _request, timeout=30):
+            state["polls"] += 1
+            if state["polls"] >= 6:
+                raise KeyboardInterrupt
+            if state["degraded"]:
+                return _FailingReadResponse([http.client.IncompleteRead(b'{"job":', 120)])
+            return _FailingReadResponse([b'{"job":null}'])
+
+    monkeypatch.setattr(local_agent, "_build_opener", lambda timeout: _FakeOpener())
+
+    def _sleep_then_flip(seconds):
+        sleeps.append(seconds)
+        # After the 4th failed attempt, network recovers.
+        if state["polls"] >= local_agent.HTTP_MAX_ATTEMPTS:
+            state["degraded"] = False
+
+    monkeypatch.setattr(local_agent.time, "sleep", _sleep_then_flip)
+    assert local_agent.main([]) == 0
+    assert state["polls"] == 6  # 4 failed attempts + recovered poll + interrupted next poll
+    assert len(sleeps) == 5  # 3 backoff sleeps + 1 outer reconnect sleep + 1 normal interval sleep
+    assert any("incomplete response failure (IncompleteRead); giving up" in m for m in messages)
+    assert "connectivity restored; heartbeat and polling resumed" in messages
+    assert all(AGENT_TOKEN not in m for m in messages)
+
+
+def test_incomplete_auth_and_config_error_bodies_never_retry(monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    monkeypatch.setattr(local_agent.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(local_agent, "log", lambda _m: None)
+    for code, body, expected_calls in [
+        (401, b"{}", 1),
+        (403, b"{}", 1),
+        (503, b'{"detail":{"code":"agent_not_configured"}}', 1),
+    ]:
+        calls = []
+
+        def _auth_error(request, timeout=30, code=code, body=body):
+            calls.append(1)
+            stream = _FailingReadHTTPErrorStream() if code == 401 else io.BytesIO(body)
+            raise urllib.error.HTTPError(
+                request.full_url, code, "error", {}, stream
+            )
+
+        req = urllib.request.Request(
+            "https://example.invalid/api/mt5-agent/poll", data=b"{}", method="POST"
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            local_agent._request_json(req, _auth_error, 30.0)
+        assert exc.value.code == code
+        assert len(calls) == expected_calls
+
+
+def test_incomplete_read_after_committed_result_never_duplicates_execution(agent_client, monkeypatch):
+    import agent.mt5_local_agent as local_agent
+
+    _register(agent_client)
+    job_id = mt5_agent.create_job(1, "inspect", {"settings": trading.TradingSettings().to_dict()})
+    api_url = "https://chattrader-backend-staging-nyim.onrender.com"
+    monkeypatch.setattr(local_agent.time, "sleep", lambda _s: None)
+    messages = []
+    monkeypatch.setattr(local_agent, "log", messages.append)
+    real_execute_job = local_agent.execute_job
+    executed = []
+    result_posts = []
+
+    def _spy_execute_job(job, mt5=None):
+        executed.append(job["job_id"])
+        return real_execute_job(job, mt5=mt5)
+
+    monkeypatch.setattr(local_agent, "execute_job", _spy_execute_job)
+    inner = _backend_opener(agent_client, api_url)
+
+    def _opener(request, timeout=30):
+        if "/result" in request.full_url:
+            result_posts.append(request)
+            # Forward the POST so the backend commits it, then simulate the
+            # response stream dropping before the body arrives.
+            if len(result_posts) == 1:
+                try:
+                    inner(request, timeout=timeout)
+                except urllib.error.HTTPError:
+                    raise
+                raise http.client.IncompleteRead(b'{"accepted"', 50)
+        return inner(request, timeout=timeout)
+
+    outcome = local_agent.poll_once(
+        api_url=api_url, token=AGENT_TOKEN, mt5=FakeMT5(), opener=_opener
+    )
+    assert outcome == {"job_id": job_id, "kind": "inspect", "status": "ok"}
+    assert len(result_posts) == 2  # committed post + one fresh retry that received 409
+    assert executed == [job_id]
+    assert any("already recorded (HTTP 409); no duplicate action" in m for m in messages)
+    with connect(None, postgres=False) as connection:
+        row = connection.execute(
+            "SELECT status FROM mt5_agent_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+    assert row["status"] == "completed"
+    assert mt5_agent.agent_status(1)["jobs_completed"] == 1
+    assert _paper_cash() == 10000.0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows batch launcher tests")
+def test_launcher_selects_real_python_312_without_touching_terminal(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    py312 = Path(os.path.expandvars(r"%LOCALAPPDATA%\Python\pythoncore-3.12-64\python.exe"))
+    if not py312.is_file():
+        pytest.skip("Python 3.12 pythoncore install not present")
+    launcher = tmp_path / "start_agent.bat"
+    shutil.copyfile(Path(__file__).resolve().parents[2] / "agent" / "start_agent.bat", launcher)
+    (tmp_path / ".env").write_text("MT5_AGENT_TOKEN=dummy-not-used-by-select\n", encoding="ascii")
+    result = subprocess.run(
+        ["cmd", "/c", str(launcher), "--select-python"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Selected Python interpreter:" in result.stdout
+    assert str(py312) in result.stdout
+    assert "Python version: 3.12." in result.stdout
+    assert "py -3.13\n" not in result.stdout.replace("\r\n", "\n")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows batch launcher tests")
+def test_launcher_rejects_unavailable_and_mismatched_python_versions(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    py312 = Path(os.path.expandvars(r"%LOCALAPPDATA%\Python\pythoncore-3.12-64\python.exe"))
+    if not py312.is_file():
+        pytest.skip("Python 3.12 pythoncore install not present")
+    launcher = tmp_path / "start_agent.bat"
+    shutil.copyfile(Path(__file__).resolve().parents[2] / "agent" / "start_agent.bat", launcher)
+    (tmp_path / ".env").write_text("MT5_AGENT_TOKEN=dummy-not-used-by-select\n", encoding="ascii")
+
+    shim_dir = tmp_path / "shims"
+    shim_dir.mkdir()
+    # Simulate: 3.13 shim returns negative 0xA0000006 exit code; 3.13 fallback claims
+    # exit code 0 while actually launching Python 3.12; 3.12 is real Python 3.12.
+    shim_code = (
+        "@echo off\r\n"
+        f'if "%~1"=="-3.12" (\r\n  "{py312}" %2 %3\r\n  exit /b %errorlevel%\r\n)\r\n'
+        f'if "%~1"=="-3.13" (\r\n  "{py312}" %2 %3\r\n  exit /b %errorlevel%\r\n)\r\n'
+        "exit /b -1610612730\r\n"
+    )
+    (shim_dir / "py.cmd").write_text(shim_code, encoding="ascii")
+    env = dict(os.environ)
+    env["PATH"] = f"{shim_dir};{env.get('PATH', '')}"
+    # Hide hardcoded Program Files / LOCALAPPDATA candidates from selection by pointing
+    # LOCALAPPDATA at an empty directory (Program Files Python312 does not exist here).
+    empty_local = tmp_path / "empty_localappdata"
+    empty_local.mkdir()
+    env["LOCALAPPDATA"] = str(empty_local)
+    result = subprocess.run(
+        ["cmd", "/c", str(launcher), "--select-python"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Selected Python interpreter: py -3.12" in result.stdout
+    assert "Python version: 3.12." in result.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows batch launcher tests")
+def test_launcher_falls_back_to_direct_python312_path_when_py_missing(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    py312 = Path(os.path.expandvars(r"%LOCALAPPDATA%\Python\pythoncore-3.12-64\python.exe"))
+    if not py312.is_file():
+        pytest.skip("Python 3.12 pythoncore install not present")
+    if Path(r"C:\Program Files\Python312\python.exe").is_file():
+        pytest.skip("Other Python312 under Program Files present")
+
+    launcher = tmp_path / "start_agent.bat"
+    shutil.copyfile(Path(__file__).resolve().parents[2] / "agent" / "start_agent.bat", launcher)
+    (tmp_path / ".env").write_text("MT5_AGENT_TOKEN=dummy-not-used-by-select\n", encoding="ascii")
+    shim_dir = tmp_path / "shims"
+    shim_dir.mkdir()
+    (shim_dir / "py.cmd").write_text("@echo off\r\nexit /b -1610612730\r\n", encoding="ascii")
+
+    env = dict(os.environ)
+    # Only the failing py.cmd and Windows System32 on PATH: no py.exe, no python on PATH.
+    env["PATH"] = f"{shim_dir};{os.path.join(os.environ['SystemRoot'], 'System32')}"
+    result = subprocess.run(
+        ["cmd", "/c", str(launcher), "--select-python"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert str(py312) in result.stdout
+    assert "Python version: 3.12." in result.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows batch launcher tests")
+def test_launcher_never_auto_installs_when_no_interpreter_found(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    if Path(r"C:\Program Files\Python312\python.exe").is_file() or Path(
+        r"C:\Program Files\Python311\python.exe"
+    ).is_file() or Path(r"C:\Program Files\Python313\python.exe").is_file():
+        pytest.skip("System-wide Python candidate present")
+
+    launcher = tmp_path / "start_agent.bat"
+    shutil.copyfile(Path(__file__).resolve().parents[2] / "agent" / "start_agent.bat", launcher)
+    (tmp_path / ".env").write_text("MT5_AGENT_TOKEN=dummy-not-used-by-select\n", encoding="ascii")
+    shim_dir = tmp_path / "shims"
+    shim_dir.mkdir()
+    marker = tmp_path / "install_attempted.txt"
+    (shim_dir / "py.cmd").write_text("@echo off\r\nexit /b -1610612730\r\n", encoding="ascii")
+    (shim_dir / "pip.cmd").write_text(
+        f'@echo off\r\necho called > "{marker}"\r\n', encoding="ascii"
+    )
+    (shim_dir / "python.cmd").write_text("@echo off\r\nexit /b 1\r\n", encoding="ascii")
+
+    env = dict(os.environ)
+    env["LOCALAPPDATA"] = str(tmp_path / "empty_localappdata")
+    env["PATH"] = f"{shim_dir};{os.path.join(os.environ['SystemRoot'], 'System32')}"
+    result = subprocess.run(
+        ["cmd", "/c", str(launcher), "--select-python"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "never installs Python or packages automatically" in result.stdout
+    assert not marker.exists()

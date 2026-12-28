@@ -74,6 +74,7 @@ _DNS_MARKERS = (
     "failed to resolve",
 )
 _TIMEOUT_MARKERS = ("timed out", "timeout")
+_INCOMPLETE_MARKERS = ("incomplete", "truncated")
 
 
 def load_env_file(path: Path = AGENT_DIR / ".env") -> None:
@@ -310,11 +311,17 @@ def _error_category(error: BaseException) -> str:
         reason, (TimeoutError, socket.timeout)
     ):
         return "timeout"
+    if isinstance(error, http.client.IncompleteRead) or isinstance(
+        reason, http.client.IncompleteRead
+    ):
+        return "incomplete response"
     text = str(reason if reason is not None else error).lower()
     if any(marker in text for marker in _DNS_MARKERS):
         return "dns"
     if any(marker in text for marker in _TIMEOUT_MARKERS):
         return "timeout"
+    if any(marker in text for marker in _INCOMPLETE_MARKERS):
+        return "incomplete response"
     return "connection"
 
 
@@ -361,7 +368,13 @@ def _open_http_request(
         try:
             return urlopen(request, timeout=timeout)
         except urllib.error.HTTPError as error:
-            body = error.read()
+            body = b""
+            try:
+                body = error.read()
+            except Exception:  # noqa: BLE001 - keep status code authoritative
+                pass
+            finally:
+                _close_quietly(error)
             category = _error_category(error)
             if not _retryable_http_error(error, body) or attempt >= max_attempts:
                 log(
@@ -375,6 +388,94 @@ def _open_http_request(
             )
             sleeper(delay)
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+            category = _error_category(error)
+            detail = _error_type(error)
+            if attempt >= max_attempts:
+                log(f"{category} failure ({detail}); giving up after {attempt} attempt(s)")
+                raise
+            delay = _backoff_seconds(attempt, HTTP_BACKOFF_BASE_SECONDS, HTTP_BACKOFF_CAP_SECONDS)
+            log(
+                f"{category} failure ({detail}); retry {attempt}/{max_attempts - 1} "
+                f"in {delay:.1f}s"
+            )
+            sleeper(delay)
+    raise RuntimeError("unreachable")
+
+
+def _close_quietly(resource: Any) -> None:
+    closer = getattr(resource, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:  # noqa: BLE001 - closing must never mask an error
+            pass
+
+
+def _clone_request(request: urllib.request.Request) -> urllib.request.Request:
+    """Build a pristine Request per attempt so connection state is never reused."""
+    return urllib.request.Request(
+        request.full_url,
+        data=request.data,
+        headers=dict(request.header_items()),
+        method=request.get_method(),
+    )
+
+
+def _request_json(
+    request: urllib.request.Request,
+    urlopen: Any,
+    timeout: float,
+    *,
+    max_attempts: int = HTTP_MAX_ATTEMPTS,
+    sleep: Any = None,
+) -> dict[str, Any]:
+    """Open a fresh connection, read the full JSON body and parse it atomically.
+
+    The response body is read inside the retry loop, so ``IncompleteRead`` or a
+    truncated/corrupt JSON body discards those bytes and retries from scratch on
+    a brand-new connection. Partial JSON is never parsed or returned. Each
+    attempt closes its response object. Authentication failures (401/403),
+    ``503 agent_not_configured`` and non-transient HTTP errors are never retried.
+    """
+    sleeper = sleep if sleep is not None else time.sleep
+    for attempt in range(1, max_attempts + 1):
+        response = None
+        try:
+            response = urlopen(_clone_request(request), timeout=timeout)
+            try:
+                raw = response.read()
+            finally:
+                _close_quietly(response)
+            try:
+                decoded = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as decode_error:
+                raise http.client.HTTPException("invalid or truncated JSON body") from decode_error
+            if not isinstance(decoded, dict):
+                raise http.client.HTTPException("unexpected non-object JSON response")
+            return decoded
+        except urllib.error.HTTPError as error:
+            body = b""
+            try:
+                body = error.read()
+            except Exception:  # noqa: BLE001 - keep status code authoritative
+                pass
+            finally:
+                _close_quietly(error)
+            category = _error_category(error)
+            if not _retryable_http_error(error, body) or attempt >= max_attempts:
+                log(
+                    f"{category} failure (HTTP {error.code}); giving up after {attempt} attempt(s)"
+                )
+                raise _restore_http_error(error, body) from error
+            delay = _backoff_seconds(attempt, HTTP_BACKOFF_BASE_SECONDS, HTTP_BACKOFF_CAP_SECONDS)
+            log(
+                f"temporary HTTP error {error.code}; retry {attempt}/{max_attempts - 1} "
+                f"in {delay:.1f}s"
+            )
+            sleeper(delay)
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+            if response is not None:
+                _close_quietly(response)
             category = _error_category(error)
             detail = _error_type(error)
             if attempt >= max_attempts:
@@ -411,8 +512,7 @@ def poll_once(
             TOKEN_HEADER: token,
         },
     )
-    with _open_http_request(poll_request, urlopen, timeout) as response:
-        poll_result = json.loads(response.read().decode("utf-8"))
+    poll_result = _request_json(poll_request, urlopen, timeout)
     job = poll_result.get("job")
     if not job:
         return None
@@ -439,8 +539,7 @@ def poll_once(
         },
     )
     try:
-        with _open_http_request(result_request, urlopen, timeout) as response:
-            json.loads(response.read().decode("utf-8"))
+        _request_json(result_request, urlopen, timeout)
     except urllib.error.HTTPError as error:
         # The backend accepts a result once (WHERE status='claimed'). A 409 means
         # a previous submission succeeded but its response was lost, so never

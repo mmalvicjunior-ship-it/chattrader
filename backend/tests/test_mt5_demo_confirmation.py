@@ -434,3 +434,16 @@ def test_wait_for_job_timeout_never_expires_claimed_order(demo_client, monkeypat
         )
     assert pending_error.value.code == "agent_unavailable"
     assert pending_error.value.details.get("stage") == "pending"
+
+
+def test_read_account_uses_metatrader5_margin_free_field():
+    fake = FakeMT5()
+    info = fake.account_info()
+    real_style = SimpleNamespace(**{k: v for k, v in info.__dict__.items() if k != "free_margin"})
+    real_style.margin_free = info.equity
+    account = trading.read_account(SimpleNamespace(
+        initialize=lambda: True,
+        account_info=lambda: real_style,
+    ))
+    assert account.free_margin == info.equity
+    assert account.is_demo is True

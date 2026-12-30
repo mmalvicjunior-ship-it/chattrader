@@ -581,7 +581,11 @@ def read_account(mt5: Any) -> BrokerAccount:
             "The broker did not return a complete, verified account identity and balance.",
         )
     margin = _safe_float(getattr(info, "margin", None)) or 0.0
-    free_margin = _safe_float(getattr(info, "free_margin", None)) or 0.0
+    # MetaTrader5's AccountInfo names this field ``margin_free``; keep the
+    # ``free_margin`` alias for broker adapters and test doubles.
+    free_margin = _safe_float(getattr(info, "margin_free", None))
+    if free_margin is None:
+        free_margin = _safe_float(getattr(info, "free_margin", None)) or 0.0
     return BrokerAccount(
         login=int(login),
         name=str(getattr(info, "name", "") or ""),

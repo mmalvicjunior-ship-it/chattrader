@@ -1493,6 +1493,34 @@
                 </div>
                 <p id="mt5-feedback" class="muted fine-print" role="status"></p>
               </div>
+              <h4 class="ecocash-requirements-heading">Explicit DEMO order confirmation</h4>
+              <p class="muted fine-print">
+                Preparing a preview reads the verified local terminal and never sends an order.
+                Review the broker quote, volume, SL, TP, estimated risk and strategy reason below,
+                then type <code>CONFIRM DEMO ORDER</code> to submit exactly one DEMO order.
+                Uncertain broker outcomes are reconciled read-only and never resent automatically.
+              </p>
+              <div class="payment-transaction-actions">
+                <button type="button" class="button button-ghost" id="mt5-prepare-preview">Prepare DEMO order preview</button>
+                <button type="button" class="button button-ghost" id="mt5-reconcile-order" hidden>Reconcile uncertain order</button>
+              </div>
+              <p id="mt5-preview-feedback" class="muted fine-print" role="status"></p>
+              <div id="mt5-preview-panel" class="payment-checkout" hidden aria-live="polite">
+                <dl class="connection-facts" id="mt5-preview-facts"></dl>
+                <p id="mt5-preview-algo-warning" class="muted fine-print" hidden></p>
+                <p id="mt5-preview-expiry" class="muted fine-print"></p>
+                <label class="payment-checkout-field">
+                  <span>Confirmation phrase</span>
+                  <input id="mt5-confirm-phrase" type="text" placeholder="CONFIRM DEMO ORDER" autocomplete="off" />
+                </label>
+                <p class="payment-transaction-actions">
+                  <button type="button" class="button button-primary" id="mt5-confirm-order" disabled>Confirm DEMO order</button>
+                </p>
+              </div>
+              <h4 class="ecocash-requirements-heading">Prepared DEMO intents</h4>
+              <div id="mt5-order-intents" class="ecocash-transactions" aria-live="polite">
+                <p class="muted fine-print">No prepared DEMO order intents yet.</p>
+              </div>
               <h4 class="ecocash-requirements-heading">Explicit live trading authorization</h4>
               <p class="muted fine-print">
                 DEMO never sends real orders. LIVE requires typing <code>ENABLE LIVE TRADING</code>

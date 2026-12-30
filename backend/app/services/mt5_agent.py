@@ -30,12 +30,17 @@ from typing import Any
 from app.services.mt5_trading import MT5TradingError
 from app.services.paper_storage import connect, utc_now
 
-JOB_KINDS = frozenset({"inspect", "account", "cycle", "reconnect"})
+JOB_KINDS = frozenset({"inspect", "account", "cycle", "reconnect", "preview", "execute_order", "reconcile"})
 HEARTBEAT_FRESH_SECONDS = 120.0
 # Longest wait_for_job timeout is 90 seconds; a job older than that cannot have
 # a waiting request and must never be executed against stale settings.
 JOB_MAX_AGE_SECONDS = 90.0
 CLAIM_MAX_AGE_SECONDS = 90.0
+# execute_order jobs may legitimately outlive the caller HTTP timeout; a late
+# claimed result must still be accepted, and the claim window must cover the
+# full broker round-trip (send, reconcile, report).
+ORDER_PENDING_MAX_AGE_SECONDS = 90.0
+ORDER_CLAIM_MAX_AGE_SECONDS = 600.0
 MIN_TOKEN_LENGTH = 24
 MAX_RESULT_BYTES = 256_000
 
@@ -146,16 +151,23 @@ def create_job(
 def expire_stale_jobs(*, db_path: Any = None, postgres: bool | None = None) -> int:
     """Expire pending/claimed jobs abandoned by a disconnected request or crashed agent."""
     now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
     pending_cutoff = (now - timedelta(seconds=JOB_MAX_AGE_SECONDS)).isoformat()
-    claimed_cutoff = (now - timedelta(seconds=CLAIM_MAX_AGE_SECONDS)).isoformat()
+    claim_cutoff = (now - timedelta(seconds=CLAIM_MAX_AGE_SECONDS)).isoformat()
+    order_pending_cutoff = (now - timedelta(seconds=ORDER_PENDING_MAX_AGE_SECONDS)).isoformat()
+    order_claimed_cutoff = (now - timedelta(seconds=ORDER_CLAIM_MAX_AGE_SECONDS)).isoformat()
     with connect(db_path, postgres=postgres) as connection:
         with connection:
             updated = connection.execute(
                 "UPDATE mt5_agent_jobs SET status = 'expired', error_code = 'agent_timeout', "
                 "error_message = 'The local agent did not answer before the job expired.', "
-                "completed_at = ? WHERE (status = 'pending' AND created_at < ?) "
-                "OR (status = 'claimed' AND claimed_at < ?)",
-                (now.isoformat(), pending_cutoff, claimed_cutoff),
+                "completed_at = ? WHERE "
+                "(status = 'pending' AND created_at < ? AND kind <> 'execute_order') OR "
+                "(status = 'pending' AND created_at < ? AND kind = 'execute_order') OR "
+                "(status = 'claimed' AND claimed_at < ? AND kind = 'execute_order') OR "
+                "(status = 'claimed' AND claimed_at < ? AND kind <> 'execute_order')",
+                (now_iso, pending_cutoff, order_pending_cutoff,
+                 order_claimed_cutoff, claim_cutoff),
             )
             return int(getattr(updated, "rowcount", 0))
 
@@ -249,6 +261,7 @@ def wait_for_job(
     poll_interval: float = 0.15,
     db_path: Any = None,
     postgres: bool | None = None,
+    expire_on_timeout: bool | None = None,
 ) -> dict[str, Any]:
     """Dispatch one job and return the agent's broker-observed answer."""
     job_id = create_job(user_id, kind, payload, db_path=db_path, postgres=postgres)
@@ -269,7 +282,25 @@ def wait_for_job(
                 code = str(row["error_code"] or "agent_failed")
                 message = str(row["error_message"] or "The local MT5 agent could not complete the request.")
                 raise MT5TradingError(code, message)
+        # Timeout handling:
         if time.monotonic() >= deadline:
+            last_status = row["status"] if row is not None else "pending"
+            if expire_on_timeout is False:
+                if last_status == "claimed":
+                    raise MT5TradingError(
+                        "agent_timeout",
+                        "Agent did not complete execution before timeout.",
+                        details={"job_id": job_id, "stage": "claimed"}
+                    )
+                # pending (or any non-claimed) -> expire and treat as unavailable
+                expire_job(job_id, db_path=db_path, postgres=postgres)
+                raise MT5TradingError(
+                    "agent_unavailable",
+                    "No local MT5 execution agent responded. Start the Windows agent and "
+                    "confirm it uses the same token as the hosting environment.",
+                    details={"job_id": job_id, "stage": "pending"}
+                )
+            # default / True: expire everything and raise unavailable
             expire_job(job_id, db_path=db_path, postgres=postgres)
             raise MT5TradingError(
                 "agent_unavailable",
@@ -279,7 +310,9 @@ def wait_for_job(
         time.sleep(poll_interval)
 
 
-def agent_status(user_id: int) -> dict[str, Any]:
+def agent_status(
+    user_id: int, *, db_path: Any = None, postgres: bool | None = None
+) -> dict[str, Any]:
     """Operator-facing honest status; never exposes the shared secret."""
     configured_now = configured()
     result: dict[str, Any] = {
@@ -296,8 +329,8 @@ def agent_status(user_id: int) -> dict[str, Any]:
     }
     if not configured_now:
         return result
-    expire_stale_jobs()
-    with connect() as connection:
+    expire_stale_jobs(db_path=db_path, postgres=postgres)
+    with connect(db_path, postgres=postgres) as connection:
         row = connection.execute(
             "SELECT last_seen_at, jobs_completed, last_error FROM mt5_agent_heartbeats "
             "WHERE agent_id = ?",

@@ -35,15 +35,27 @@ MAGIC = 20261224
 class FakeMT5:
     """Minimal MetaTrader5-shaped bridge with broker-side confirmation."""
 
-    TIMEFRAME_M15 = 2
+    TIMEFRAME_M1 = 1
+    TIMEFRAME_M5 = 2
+    TIMEFRAME_M15 = 3
+    TIMEFRAME_M30 = 4
+    TIMEFRAME_H1 = 5
+    TIMEFRAME_H4 = 6
+    TIMEFRAME_D1 = 7
     ORDER_TYPE_BUY = 0
     ORDER_TYPE_SELL = 1
     TRADE_ACTION_DEAL = 1
     ORDER_TIME_GTC = 0
+    ORDER_FILLING_FOK = 0
     ORDER_FILLING_IOC = 1
+    ORDER_FILLING_RETURN = 2
     TRADE_RETCODE_DONE = 10009
     TRADE_RETCODE_PLACED = 10008
+    TRADE_RETCODE_DONE_PARTIAL = 10010
+    TRADE_RETCODE_TIMEOUT = 10012
+    TRADE_RETCODE_CONNECTION = 10031
     MAX_DEVIATION = 20
+    SYMBOL_TRADE_MODE_FULL = 4
 
     def __init__(
         self,
@@ -54,6 +66,8 @@ class FakeMT5:
         server: str = "TestBroker-Demo",
         equity: float = 100000.0,
         trade_allowed: bool = True,
+        terminal_trade_allowed: bool = True,
+        price_shift: float = 0.0,
     ) -> None:
         self.direction = direction
         self.trade_mode = trade_mode
@@ -61,6 +75,9 @@ class FakeMT5:
         self.server = server
         self.equity = equity
         self.trade_allowed = trade_allowed
+        self.terminal_trade_allowed = terminal_trade_allowed
+        self.price_shift = price_shift
+        self.orders: list[dict] = []
         self.initialized = 0
         self.shutdowns = 0
         self.fail_next_initialize = False
@@ -121,13 +138,42 @@ class FakeMT5:
             trade_stops_level=0,
             trade_tick_size=0.00001,
             trade_tick_value=1.0,
-            trade_mode=3,
+            trade_mode=self.SYMBOL_TRADE_MODE_FULL,
+            filling_mode=1,
         )
+
+    def terminal_info(self):
+        return SimpleNamespace(
+            trade_allowed=self.terminal_trade_allowed,
+            connected=True,
+            community_account=False,
+        )
+
+    def order_check(self, request: dict):
+        if self.reject_order:
+            return SimpleNamespace(retcode=10016, comment="Invalid volume")
+        return SimpleNamespace(
+            retcode=0, comment="Done",
+            margin=round(float(request["volume"]) * 10.0, 2),
+            profit=-round(float(request["volume"]) * 5.0, 2),
+        )
+
+    def order_calc_margin(self, order_type: int, symbol: str, volume: float, price: float):
+        return round(float(volume) * 10.0, 2) if symbol == SYMBOL else None
+
+    def order_calc_profit(self, order_type: int, symbol: str, volume: float, price_open: float, price_close: float):
+        if symbol != SYMBOL:
+            return None
+        delta = (price_close - price_open) if order_type == self.ORDER_TYPE_BUY else (price_open - price_close)
+        return round(float(volume) * delta * 100000.0, 2)
+
+    def orders_get(self):
+        return list(self.orders)
 
     def symbol_info_tick(self, symbol: str):
         if symbol != SYMBOL:
             return None
-        close = 104.59 if self.direction == "buy" else 115.41
+        close = (104.59 if self.direction == "buy" else 115.41) + self.price_shift
         return SimpleNamespace(
             bid=close - 0.01,
             ask=close + 0.01,
@@ -182,8 +228,12 @@ class FakeMT5:
     def order_send(self, request: dict):
         if self.reject_order:
             return SimpleNamespace(retcode=10016, deal=0, order=0, login=self.login, comment="Invalid volume")
+        if self.terminal_trade_allowed is False or self.trade_allowed is False:
+            return SimpleNamespace(retcode=10027, deal=0, order=0, login=self.login, comment="AutoTrading disabled")
         ticket = self._next_ticket
         self._next_ticket += 1
+        if self.omit_deal:
+            self.orders.append({"ticket": ticket, "comment": request["comment"], "symbol": request["symbol"]})
         if not self.omit_deal:
             self.deals.append(
                 {
@@ -339,8 +389,26 @@ def test_demo_order_execution_requires_broker_confirmation(tmp_path, direction, 
     db_path = tmp_path / "paper.sqlite3"
     mt5 = FakeMT5(direction=direction)
     PaperTradingAccount(db_path=db_path).snapshot()
-    settings = _configure(mt5, db_path)
-    result = mt5_automation.run_trading_cycle(1, mt5=mt5, db_path=db_path, postgres=False)
+    _configure(mt5, db_path)
+    preview = mt5_automation.prepare_demo_order_preview(
+        1, mt5=mt5, db_path=db_path, postgres=False, symbol=SYMBOL, timeframe="15m"
+    )
+    assert preview["status"] == "previewed", preview
+    assert preview["mode"] == "demo"
+    assert preview["side"] == side
+    assert preview["confirmation_token"]
+    assert preview["preview_hash"]
+    assert preview["intent_id"].startswith("MT5P-")
+    assert preview["client_order_id"].startswith("CT-")
+    assert len(mt5.deals) == 0
+
+    result = mt5_automation.confirm_demo_order(
+        1,
+        intent_id=preview["intent_id"],
+        confirmation_phrase=mt5_automation.ORDER_CONFIRMATION_PHRASE,
+        preview_hash=preview["preview_hash"],
+        mt5=mt5, db_path=db_path, postgres=False,
+    )
     assert result["status"] == "executed", result
     assert result["mode"] == "demo"
     assert result["side"] == side
@@ -349,6 +417,7 @@ def test_demo_order_execution_requires_broker_confirmation(tmp_path, direction, 
     assert result["take_profit"] != result["entry_price"]
     assert (result["take_profit"] > result["entry_price"] > result["stop_loss"]) == (side == "buy")
     assert result["deal_ticket"] > 0
+    assert result["sl_tp_verified"] is True
     assert len(mt5.deals) == 1
     assert _paper_cash(db_path) == 10000.0  # untouched virtual default
 
@@ -358,9 +427,15 @@ def test_demo_order_execution_requires_broker_confirmation(tmp_path, direction, 
     assert history["executions"][0]["status"] == "confirmed"
     assert "EMA" in history["signals"][0]["reason"]
 
-    # Duplicate signal on the same completed candle cannot place another order.
-    second = mt5_automation.run_trading_cycle(1, mt5=mt5, db_path=db_path, postgres=False)
-    assert second["status"] == "duplicate_signal"
+    # The same preview cannot be confirmed twice and cannot place another order.
+    with pytest.raises(trading.MT5TradingError) as dupe:
+        mt5_automation.confirm_demo_order(
+            1, intent_id=preview["intent_id"],
+            confirmation_phrase=mt5_automation.ORDER_CONFIRMATION_PHRASE,
+            confirmation_token=preview["confirmation_token"],
+            mt5=mt5, db_path=db_path, postgres=False,
+        )
+    assert dupe.value.code == "confirmation_required"
     assert len(mt5.deals) == 1
 
     stats = trading.performance_stats(mt5, magic=MAGIC, account=trading.read_account(mt5))
@@ -369,22 +444,60 @@ def test_demo_order_execution_requires_broker_confirmation(tmp_path, direction, 
     assert stats["win_rate_percent"] == 0.0
 
 
-def test_rejected_and_unconfirmed_orders_record_nothing(tmp_path):
+def test_rejected_and_unconfirmed_orders_record_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(trading, "_poll_reconciliation",
+                        lambda *a, **kw: trading.reconcile_order(
+                            a[0], client_order_id=kw["client_order_id"], plan=kw["plan"],
+                            account=kw["account"], settings=kw["settings"]))
     db_path = tmp_path / "paper.sqlite3"
     mt5 = FakeMT5()
     _configure(mt5, db_path)
+
+    # Preview runs order_check only; a rejected check blocks before persisting an intent.
     mt5.reject_order = True
-    result = mt5_automation.run_trading_cycle(1, mt5=mt5, db_path=db_path, postgres=False)
-    assert result["status"] == "blocked"
-    assert result["reason"] == "order_rejected"
+    blocked_preview = mt5_automation.prepare_demo_order_preview(
+        1, mt5=mt5, db_path=db_path, postgres=False, symbol=SYMBOL, timeframe="15m"
+    )
+    assert blocked_preview["status"] == "blocked"
+    assert blocked_preview["reason"] == "order_check_failed"
+
+    mt5.reject_order = False
+    preview = mt5_automation.prepare_demo_order_preview(
+        1, mt5=mt5, db_path=db_path, postgres=False, symbol=SYMBOL, timeframe="15m"
+    )
+    assert preview["status"] == "previewed"
+    mt5.reject_order = True
+    result = mt5_automation.confirm_demo_order(
+        1, intent_id=preview["intent_id"],
+        confirmation_phrase=mt5_automation.ORDER_CONFIRMATION_PHRASE,
+        confirmation_token=preview["confirmation_token"],
+        mt5=mt5, db_path=db_path, postgres=False,
+    )
+    assert result["status"] == "failed"
+    assert result["error_code"] == "order_rejected"
     assert len(mt5_automation.get_history(1, db_path=db_path, postgres=False)["executions"]) == 0
 
     mt5.reject_order = False
     mt5.omit_deal = True
-    result = mt5_automation.run_trading_cycle(1, mt5=mt5, db_path=db_path, postgres=False)
-    assert result["status"] == "blocked"
-    assert result["reason"] == "unconfirmed_order"
+    preview2 = mt5_automation.prepare_demo_order_preview(
+        1, mt5=mt5, db_path=db_path, postgres=False, symbol=SYMBOL, timeframe="15m"
+    )
+    result2 = mt5_automation.confirm_demo_order(
+        1, intent_id=preview2["intent_id"],
+        confirmation_phrase=mt5_automation.ORDER_CONFIRMATION_PHRASE,
+        confirmation_token=preview2["confirmation_token"],
+        mt5=mt5, db_path=db_path, postgres=False,
+    )
+    assert result2["status"] == "uncertain"
+    assert result2["error_code"] == "unconfirmed_order"
     assert len(mt5_automation.get_history(1, db_path=db_path, postgres=False)["executions"]) == 0
+    # Reconciling an uncertain order never resends it.
+    mt5.omit_deal = False
+    rec = mt5_automation.reconcile_demo_order(
+        1, intent_id=preview2["intent_id"], mt5=mt5, db_path=db_path, postgres=False
+    )
+    assert rec["status"] == "uncertain"
+    assert len(mt5.deals) == 0
 
 
 def test_risk_limits_and_emergency_stop(tmp_path):
@@ -396,50 +509,38 @@ def test_risk_limits_and_emergency_stop(tmp_path):
         day_start_equity=100000.0,
         day_realized_loss=5000.0,  # exceeds 3% daily loss limit
     )
-    _configure(mt5, db_path)
-    trading.save_state(
-        1,
-        trading.TradingSettings(
-            **{
-                **trading._load_state(1, db_path=db_path, postgres=False)[0].to_dict(),
-                "symbol": SYMBOL,
-                "magic": MAGIC,
-                "expected_login": mt5.login,
-                "expected_server": mt5.server,
-            }
-        ),
-        runtime,
-        db_path=db_path,
-        postgres=False,
+    settings = _configure(mt5, db_path)
+    trading.save_state(1, settings, runtime, db_path=db_path, postgres=False)
+    result = mt5_automation.prepare_demo_order_preview(
+        1, mt5=mt5, db_path=db_path, postgres=False, symbol=SYMBOL, timeframe="15m"
     )
-    result = mt5_automation.run_trading_cycle(1, mt5=mt5, db_path=db_path, postgres=False)
     assert result["status"] == "blocked"
     assert result["reason"] == "daily_loss_limit"
     assert not mt5.deals
 
     runtime.day_realized_loss = 0.0
     runtime.peak_equity = 200000.0  # 50% drawdown from peak
-    trading.save_state(
-        1, trading._load_state(1, db_path=db_path, postgres=False)[0], runtime,
-        db_path=db_path, postgres=False,
+    trading.save_state(1, settings, runtime, db_path=db_path, postgres=False)
+    result = mt5_automation.prepare_demo_order_preview(
+        1, mt5=mt5, db_path=db_path, postgres=False, symbol=SYMBOL, timeframe="15m"
     )
-    result = mt5_automation.run_trading_cycle(1, mt5=mt5, db_path=db_path, postgres=False)
     assert result["reason"] == "max_drawdown"
     assert not mt5.deals
 
     runtime.peak_equity = 100000.0
-    trading.save_state(
-        1, trading._load_state(1, db_path=db_path, postgres=False)[0], runtime,
-        db_path=db_path, postgres=False,
-    )
+    trading.save_state(1, settings, runtime, db_path=db_path, postgres=False)
     mt5.positions = [{"symbol": SYMBOL, "magic": MAGIC, "ticket": 1}]
-    result = mt5_automation.run_trading_cycle(1, mt5=mt5, db_path=db_path, postgres=False)
+    result = mt5_automation.prepare_demo_order_preview(
+        1, mt5=mt5, db_path=db_path, postgres=False, symbol=SYMBOL, timeframe="15m"
+    )
     assert result["reason"] == "duplicate_order"
     mt5.positions = []
 
     settings = mt5_automation.emergency_stop(1, db_path=db_path, postgres=False)
     assert settings.emergency_stop is True
-    result = mt5_automation.run_trading_cycle(1, mt5=mt5, db_path=db_path, postgres=False)
+    result = mt5_automation.prepare_demo_order_preview(
+        1, mt5=mt5, db_path=db_path, postgres=False, symbol=SYMBOL, timeframe="15m"
+    )
     assert result["reason"] == "emergency_stop"
     assert not mt5.deals
 
@@ -502,21 +603,71 @@ def test_api_auth_csrf_and_verified_demo_execution(client, tmp_path, monkeypatch
     assert blocked.status_code == 400
     assert blocked.json()["detail"]["code"] == "live_authorization_required"
 
+    # Automated cycles never place orders.
     cycle = client.post("/api/mt5-trading/cycle", headers=_csrf(client))
-    assert cycle.status_code == 200, cycle.text
-    assert cycle.json()["status"] == "executed"
-    assert cycle.json()["broker_confirmed"] is True
+    assert cycle.status_code == 400
+    assert cycle.json()["detail"]["code"] == "confirmation_required"
+    assert len(mt5.deals) == 0
+
+    assert client.post("/api/mt5-trading/preview", json={"symbol": SYMBOL}).status_code == 403
+    preview = client.post(
+        "/api/mt5-trading/preview",
+        json={"symbol": SYMBOL, "timeframe": "15m"},
+        headers=_csrf(client),
+    )
+    assert preview.status_code == 200, preview.text
+    preview_data = preview.json()
+    assert preview_data["status"] == "previewed"
+    assert preview_data["confirmation_token"]
+    assert len(mt5.deals) == 0
+
+    # GET /previews reads persisted state only and never exposes the raw token.
+    previews = client.get("/api/mt5-trading/previews")
+    assert previews.status_code == 200
+    assert previews.json()["active_preview"]["intent_id"] == preview_data["intent_id"]
+    assert "confirmation_token" not in previews.json()["active_preview"]
+
+    wrong_phrase = client.post(
+        "/api/mt5-trading/confirm",
+        json={"intent_id": preview_data["intent_id"], "preview_hash": preview_data["preview_hash"],
+              "confirmation_phrase": "YES"},
+        headers=_csrf(client),
+    )
+    assert wrong_phrase.status_code == 400
+    assert wrong_phrase.json()["detail"]["code"] == "confirmation_required"
+    wrong_hash = client.post(
+        "/api/mt5-trading/confirm",
+        json={"intent_id": preview_data["intent_id"], "preview_hash": "wrong",
+              "confirmation_phrase": mt5_automation.ORDER_CONFIRMATION_PHRASE},
+        headers=_csrf(client),
+    )
+    assert wrong_hash.status_code == 400
+    assert wrong_hash.json()["detail"]["code"] == "confirmation_required"
+    assert len(mt5.deals) == 0
+
+    confirmed = client.post(
+        "/api/mt5-trading/confirm",
+        json={"intent_id": preview_data["intent_id"],
+              "confirmation_token": preview_data["confirmation_token"],
+              "confirmation_phrase": mt5_automation.ORDER_CONFIRMATION_PHRASE},
+        headers=_csrf(client),
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["status"] == "executed"
+    assert confirmed.json()["broker_confirmed"] is True
+    assert confirmed.json()["deal_ticket"] > 0
     assert _paper_cash(paper_db) == 10000.0
 
     history = client.get("/api/mt5-trading/history")
     assert len(history.json()["executions"]) == 1
+    assert len(history.json()["order_intents"]) == 1
 
-    # Emergency stop via API halts further cycles.
+    # Emergency stop via API blocks new previews and never places new orders.
     stopped = client.post("/api/mt5-trading/emergency-stop", headers=_csrf(client))
     assert stopped.status_code == 200
-    halted = client.post("/api/mt5-trading/cycle", headers=_csrf(client))
-    assert halted.json()["status"] == "blocked"
+    halted = client.post("/api/mt5-trading/preview", json={"symbol": SYMBOL}, headers=_csrf(client))
     assert halted.json()["reason"] == "emergency_stop"
+    assert len(mt5.deals) == 1
 
 
 def test_api_live_authorization_requires_confirmation_and_real_account(
@@ -565,6 +716,9 @@ def test_api_honest_unavailable_without_local_terminal(client, monkeypatch):
     assert response.json()["connection"] == "unavailable"
     assert response.json()["account"] is None
     assert response.json()["error_code"] == "package_missing"
-    cycle = client.post("/api/mt5-trading/cycle", headers=_csrf(client))
-    assert cycle.status_code == 503
-    assert cycle.json()["detail"]["code"] == "package_missing"
+    preview = client.post(
+        "/api/mt5-trading/preview", json={"symbol": SYMBOL}, headers=_csrf(client)
+    )
+    assert preview.status_code == 503
+    assert preview.json()["detail"]["code"] == "package_missing"
+    assert client.get("/api/mt5-trading/previews").status_code == 200

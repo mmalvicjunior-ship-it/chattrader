@@ -26,7 +26,7 @@ from app.services.database import (
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _BACKEND_DIR / "data" / "paper_trading.sqlite3"
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 _SCHEMA_SQL = (
     """
@@ -270,6 +270,38 @@ _MT5_AGENT_MIGRATION = (
     "CREATE INDEX IF NOT EXISTS idx_mt5_agent_jobs_status ON mt5_agent_jobs(status, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_mt5_agent_jobs_user ON mt5_agent_jobs(user_id, created_at)",
 )
+# Additive, broker-verified DEMO order preview/confirmation intents.
+# Persisting an intent never places an order: only an explicit authenticated,
+# CSRF-verified confirmation that atomically claims status='previewed' can do so.
+# SQLite INTEGER is a signed 64-bit integer (broker logins exceed 32-bit int).
+_MT5_ORDER_INTENTS_MIGRATION = (
+    "CREATE TABLE IF NOT EXISTS mt5_order_intents ("
+    "intent_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, "
+    "client_order_id TEXT NOT NULL, preview_hash TEXT NOT NULL, "
+    "confirmation_token_hash TEXT, mode TEXT NOT NULL, symbol TEXT NOT NULL, "
+    "side TEXT NOT NULL, timeframe TEXT NOT NULL, volume REAL NOT NULL, "
+    "entry_type TEXT NOT NULL, entry_price REAL NOT NULL, bid REAL NOT NULL, "
+    "ask REAL NOT NULL, stop_loss REAL NOT NULL, take_profit REAL NOT NULL, "
+    "risk_amount REAL NOT NULL, target_risk_budget REAL NOT NULL, "
+    "risk_currency TEXT NOT NULL, magic INTEGER NOT NULL, atr REAL, "
+    "margin_estimate REAL, reason TEXT NOT NULL, signal_key TEXT NOT NULL, "
+    "candle_time TEXT NOT NULL, indicators_json TEXT NOT NULL, "
+    "broker_login INTEGER NOT NULL, broker_server TEXT NOT NULL, "
+    "account_trade_mode TEXT NOT NULL, account_trade_mode_code INTEGER NOT NULL, "
+    "algo_trading_enabled INTEGER, preview_json TEXT NOT NULL, status TEXT NOT NULL, "
+    "preview_job_id TEXT, execution_job_id TEXT, order_ticket INTEGER, "
+    "deal_ticket INTEGER, position_ticket INTEGER, filled_volume REAL, "
+    "actual_price REAL, sl_tp_verified INTEGER, position_snapshot_json TEXT, "
+    "result_json TEXT, error_code TEXT, error_message TEXT, created_at TEXT NOT NULL, "
+    "expires_at TEXT NOT NULL, confirmed_at TEXT, updated_at TEXT NOT NULL, "
+    "completed_at TEXT)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_mt5_order_intents_client_order "
+    "ON mt5_order_intents(client_order_id)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_order_intents_user "
+    "ON mt5_order_intents(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_order_intents_status "
+    "ON mt5_order_intents(status, expires_at)",
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_SQL,
     2: (_ACCOUNT_EPOCH_MIGRATION,),
@@ -282,6 +314,7 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     9: _MT5_TRADING_MIGRATION,
     10: _WITHDRAWALS_MIGRATION,
     11: _MT5_AGENT_MIGRATION,
+    12: _MT5_ORDER_INTENTS_MIGRATION,
 }
 
 # PostgreSQL schema. A single account row per (user_id, namespace); the SQLite
@@ -450,7 +483,7 @@ _PG_SCHEMA_SQL = (
         order_ticket BIGINT NOT NULL,
         deal_ticket BIGINT NOT NULL,
         position_ticket BIGINT,
-        broker_login INTEGER NOT NULL,
+        broker_login BIGINT NOT NULL,
         broker_server TEXT NOT NULL,
         signal_key TEXT NOT NULL,
         status TEXT NOT NULL,
@@ -533,6 +566,80 @@ _PG_SCHEMA_SQL = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_mt5_agent_jobs_status ON mt5_agent_jobs(status, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_mt5_agent_jobs_user ON mt5_agent_jobs(user_id, created_at)",
+    # Additive DEMO order previews and confirmation intents (Postgres).
+    """
+    CREATE TABLE IF NOT EXISTS mt5_order_intents (
+        intent_id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        client_order_id TEXT NOT NULL,
+        preview_hash TEXT NOT NULL,
+        confirmation_token_hash TEXT,
+        mode TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        volume DOUBLE PRECISION NOT NULL,
+        entry_type TEXT NOT NULL,
+        entry_price DOUBLE PRECISION NOT NULL,
+        bid DOUBLE PRECISION NOT NULL,
+        ask DOUBLE PRECISION NOT NULL,
+        stop_loss DOUBLE PRECISION NOT NULL,
+        take_profit DOUBLE PRECISION NOT NULL,
+        risk_amount DOUBLE PRECISION NOT NULL,
+        target_risk_budget DOUBLE PRECISION NOT NULL,
+        risk_currency TEXT NOT NULL,
+        magic INTEGER NOT NULL,
+        atr DOUBLE PRECISION,
+        margin_estimate DOUBLE PRECISION,
+        reason TEXT NOT NULL,
+        signal_key TEXT NOT NULL,
+        candle_time TEXT NOT NULL,
+        indicators_json TEXT NOT NULL,
+        broker_login BIGINT NOT NULL,
+        broker_server TEXT NOT NULL,
+        account_trade_mode TEXT NOT NULL,
+        account_trade_mode_code INTEGER NOT NULL,
+        algo_trading_enabled INTEGER,
+        preview_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        preview_job_id TEXT,
+        execution_job_id TEXT,
+        order_ticket BIGINT,
+        deal_ticket BIGINT,
+        position_ticket BIGINT,
+        filled_volume DOUBLE PRECISION,
+        actual_price DOUBLE PRECISION,
+        sl_tp_verified INTEGER,
+        position_snapshot_json TEXT,
+        result_json TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        confirmed_at TEXT,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_mt5_order_intents_client_order ON mt5_order_intents(client_order_id)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_order_intents_user ON mt5_order_intents(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mt5_order_intents_status ON mt5_order_intents(status, expires_at)",
+    # Broker logins exceed 32-bit INTEGER on MetaQuotes-Demo (e.g. 5060880221).
+    # Widen only when still narrower; never drop data or reset the table.
+    """
+    DO $$
+    BEGIN
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'mt5_executions'
+              AND column_name = 'broker_login'
+              AND data_type <> 'bigint'
+        ) THEN
+            ALTER TABLE mt5_executions ALTER COLUMN broker_login TYPE BIGINT;
+        END IF;
+    END $$
+    """,
 )
 
 _paper_schema = SchemaInitializer("paper")

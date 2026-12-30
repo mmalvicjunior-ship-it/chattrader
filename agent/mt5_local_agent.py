@@ -156,6 +156,7 @@ def run_inspect(payload: dict[str, Any], mt5: Any = None) -> dict[str, Any]:
     return {
         "connection": "connected",
         "detail": "Verified through the local Windows MT5 execution agent and the logged-in terminal.",
+        "algo_trading_enabled": trading.terminal_algo_trading_allowed(module),
         "account": account.public(),
         "symbol": spec.public() if spec else None,
         "open_positions": broker_positions(module, magic=settings.magic),
@@ -169,56 +170,208 @@ def run_account(payload: dict[str, Any], mt5: Any = None) -> dict[str, Any]:
     return read_account(module).public()
 
 
-def run_cycle(payload: dict[str, Any], mt5: Any = None) -> dict[str, Any]:
+PRE_SEND_ERROR_CODES = frozenset({
+    "account_mismatch", "demo_mode_requires_demo_account", "live_authorization_required",
+    "live_mode_requires_real_account", "trading_disabled", "emergency_stop",
+    "algo_trading_disabled", "account_unverified", "not_logged_in",
+    "terminal_unavailable", "package_missing", "invalid_symbol",
+    "symbol_unavailable", "symbol_unverified", "symbol_close_only",
+    "symbol_long_only", "symbol_short_only", "stale_price", "invalid_price",
+    "preview_expired", "confirmation_required", "ledger_unavailable",
+    "position_too_small", "risk_invalid", "insufficient_margin",
+    "invalid_stop_loss", "invalid_take_profit", "invalid_timeframe",
+    "invalid_signal", "invalid_data", "insufficient_data", "stale_data",
+    "agent_invalid_result", "order_check_failed",
+})
+
+
+def _ledger_path() -> Path:
+    override = str(os.environ.get("MT5_AGENT_LEDGER_PATH") or "").strip()
+    return Path(override) if override else AGENT_DIR / "order_ledger.json"
+
+
+def _load_ledger() -> dict[str, Any]:
+    path = _ledger_path()
+    if not path.is_file():
+        return {"orders": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise MT5TradingError(
+            "ledger_unavailable",
+            "The local order ledger is unreadable; refusing to execute to avoid duplicate orders.",
+        ) from error
+    if not isinstance(data, dict) or not isinstance(data.get("orders"), dict):
+        raise MT5TradingError(
+            "ledger_unavailable",
+            "The local order ledger is invalid; refusing to execute to avoid duplicate orders.",
+        )
+    return data
+
+
+def _save_ledger(ledger: dict[str, Any]) -> None:
+    path = _ledger_path()
+    tmp = path.with_name(path.name + ".tmp")
+    payload = json.dumps(trading._json_safe(ledger), sort_keys=True, separators=(",", ":"))
+    with tmp.open("w", encoding="utf-8") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def _ledger_entry(payload: dict[str, Any], cid: str, *, previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    settings, _runtime = agent_settings_from_payload(payload)
+    base = dict(previous or {})
+    base.update({
+        "client_order_id": cid,
+        "intent_id": str(payload.get("intent_id") or base.get("intent_id") or ""),
+        "mode": "demo",
+        "symbol": str((payload.get("plan") or {}).get("symbol") or ""),
+        "side": str((payload.get("plan") or {}).get("side") or ""),
+        "magic": int(settings.magic),
+        "broker_login": int(settings.expected_login or 0),
+        "broker_server": str(settings.expected_server or ""),
+        "plan": trading._json_safe(payload.get("plan") or {}),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    })
+    if not previous:
+        base["started_at"] = base["updated_at"]
+    return base
+
+
+def run_preview(payload: dict[str, Any], mt5: Any = None) -> dict[str, Any]:
+    """Read-only strategy/risk/order_check preview; never sends an order."""
     settings, runtime = agent_settings_from_payload(payload)
-    if settings.emergency_stop:
-        return {"status": "blocked", "reason": "emergency_stop", "detail": "Emergency stop is active."}
-    if not settings.symbol:
-        return {
-            "status": "blocked",
-            "reason": "symbol_not_configured",
-            "detail": "Configure an exact broker symbol before running automated trading.",
-        }
+    settings = TradingSettings(**{
+        **settings.to_dict(), "mode": "demo",
+        "live_authorized": False, "auto_enabled": False,
+    })
     module = mt5 if mt5 is not None else import_mt5()
-    account = read_account(module)
-    verify_mode(account, settings)
-    spec = read_symbol(module, settings.symbol)
-    frame = completed_candles(module, settings.symbol, settings.timeframe)
-    signal = mt5_strategy.generate_signal(
-        frame, symbol=settings.symbol, timeframe=settings.timeframe,
-        mode=settings.mode, settings=settings,
+    try:
+        return trading.evaluate_order_preview(
+            module, settings=settings, runtime=runtime,
+            existing_signal_keys=payload.get("existing_signal_keys") or [],
+            client_order_id=payload.get("client_order_id"),
+            symbol=payload.get("symbol"),
+            timeframe=payload.get("timeframe"),
+        )
+    except MT5TradingError as error:
+        if error.code in {"account_mismatch", "demo_mode_requires_demo_account",
+                          "terminal_unavailable", "package_missing", "not_logged_in",
+                          "account_unverified", "trading_disabled", "emergency_stop"}:
+            raise
+        if error.code in PRE_SEND_ERROR_CODES:
+            return {
+                "status": "blocked", "reason": error.code, "code": error.code,
+                "detail": error.message,
+            }
+        raise
+
+
+def run_reconcile(payload: dict[str, Any], mt5: Any = None) -> dict[str, Any]:
+    """Read-only broker reconciliation; never sends, modifies or closes orders."""
+    settings, runtime = agent_settings_from_payload(payload)
+    module = mt5 if mt5 is not None else import_mt5()
+    result = trading.reconcile_confirmed_order(
+        module, payload={**payload, "settings": settings.to_dict(), "runtime": runtime.__dict__}
     )
-    if signal is None:
-        return {"status": "no_signal", "detail": "Completed candles did not meet entry conditions."}
-    signal_key = str(signal["signal_key"])
-    if signal_key == str(payload.get("last_candle_key") or "") or signal_key == runtime.last_candle_key:
-        return {"status": "duplicate_signal", "signal_key": signal_key}
-    positions = broker_positions(module, magic=settings.magic)
-    realized = daily_realized_pnl(module, magic=settings.magic, account=account)
-    plan = trading.build_order_plan(
-        direction=signal["direction"], spec=spec, account=account, settings=settings,
-        reason=signal["reason"], signal_key=signal_key,
-        atr=float(signal["indicators"]["atr"]), positions=positions, runtime=runtime,
+    cid = str((payload.get("plan") or {}).get("client_order_id") or payload.get("client_order_id") or "")
+    if cid:
+        ledger = _load_ledger()
+        entry = dict(ledger["orders"].get(cid) or {})
+        entry["last_reconcile"] = {
+            "status": result.get("status"),
+            "filled_volume": result.get("filled_volume"),
+            "confirmed": bool(result.get("broker_confirmed")),
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
+        if result.get("status") in {"executed", "partial"} and result.get("broker_confirmed"):
+            entry["state"] = "completed"
+        elif entry.get("state") != "completed":
+            entry["state"] = "uncertain"
+        ledger["orders"][cid] = entry
+        _save_ledger(ledger)
+    return result
+
+
+def run_execute_order(payload: dict[str, Any], mt5: Any = None) -> dict[str, Any]:
+    """Send one explicitly confirmed DEMO order with persistent duplicate protection."""
+    if payload.get("confirmed") is not True or payload.get("confirmation_phrase_verified") is not True:
+        raise MT5TradingError(
+            "confirmation_required",
+            "Orders require explicit dashboard confirmation of a prepared DEMO preview.",
+        )
+    if str(payload.get("mode") or "") != "demo":
+        raise MT5TradingError("confirmation_required", "Only a confirmed DEMO preview may be executed.")
+    expires = trading._parse_iso_epoch(payload.get("expires_at"))
+    if expires is None or expires <= time.time():
+        raise MT5TradingError("preview_expired", "The confirmed preview has expired. Prepare a new preview.")
+    cid = str((payload.get("plan") or {}).get("client_order_id") or payload.get("client_order_id") or "").strip()
+    if not cid:
+        raise MT5TradingError("confirmation_required", "A persistent client order ID is required.")
+    settings, runtime = agent_settings_from_payload(payload)
+    settings = TradingSettings(**{
+        **settings.to_dict(), "mode": "demo",
+        "live_authorized": False, "auto_enabled": False,
+    })
+    payload = {**payload, "settings": settings.to_dict(), "runtime": runtime.__dict__}
+    ledger = _load_ledger()
+    existing = ledger["orders"].get(cid)
+    if isinstance(existing, dict):
+        state = str(existing.get("state") or "")
+        if state in {"completed", "terminal"} and existing.get("result") is not None:
+            return {**dict(existing["result"]), "ledger_replay": True}
+        if state in {"attempting", "uncertain"}:
+            rec = run_reconcile(payload, mt5=mt5)
+            return {**rec, "recovered_from_ledger": True}
+    module = mt5 if mt5 is not None else import_mt5()
+    ledger = _load_ledger()
+    ledger["orders"][cid] = _ledger_entry(payload, cid, previous=existing)
+    ledger["orders"][cid]["state"] = "attempting"
+    _save_ledger(ledger)
+    try:
+        result = trading.execute_confirmed_order(module, payload=payload)
+    except MT5TradingError as error:
+        ledger = _load_ledger()
+        entry = _ledger_entry(payload, cid, previous=ledger["orders"].get(cid))
+        entry["state"] = "terminal" if error.code in PRE_SEND_ERROR_CODES else "uncertain"
+        entry["error_code"] = error.code
+        entry["error_message"] = error.message[:400]
+        ledger["orders"][cid] = entry
+        _save_ledger(ledger)
+        if error.code in PRE_SEND_ERROR_CODES:
+            raise
+        rec = run_reconcile(payload, mt5=module)
+        return {**rec, "recovered_from_ledger": True}
+    except Exception:
+        ledger = _load_ledger()
+        entry = _ledger_entry(payload, cid, previous=ledger["orders"].get(cid))
+        entry["state"] = "uncertain"
+        entry["error_code"] = "terminal_unavailable"
+        ledger["orders"][cid] = entry
+        _save_ledger(ledger)
+        rec = run_reconcile(payload, mt5=module)
+        return {**rec, "recovered_from_ledger": True}
+    ledger = _load_ledger()
+    entry = _ledger_entry(payload, cid, previous=ledger["orders"].get(cid))
+    entry["state"] = (
+        "completed"
+        if result.get("status") in {"executed", "partial", "rejected", "aborted_price_moved"}
+        else "uncertain"
     )
-    confirmation = send_broker_order(module, plan=plan, account=account, settings=settings)
+    entry["result"] = trading._json_safe(result)
+    ledger["orders"][cid] = entry
+    _save_ledger(ledger)
+    return result
+
+
+def run_cycle(payload: dict[str, Any], mt5: Any = None) -> dict[str, Any]:
+    """Automated cycles never place orders without explicit dashboard confirmation."""
     return {
-        "status": "executed",
-        "mode": settings.mode,
-        "signal": signal,
-        "plan": {
-            "symbol": plan.symbol,
-            "side": plan.side,
-            "volume": plan.volume,
-            "price": plan.entry_price,
-            "sl": plan.stop_loss,
-            "tp": plan.take_profit,
-            "risk_amount": plan.risk_amount,
-            "client_order_id": plan.client_order_id,
-        },
-        "account": account.public(),
-        "confirmation": confirmation,
-        "realized": realized,
-        "broker_confirmed": True,
+        "status": "blocked",
+        "reason": "confirmation_required",
+        "detail": "Orders require a prepared DEMO preview and explicit dashboard confirmation.",
     }
 
 
@@ -234,6 +387,12 @@ def execute_job(job: dict[str, Any], mt5: Any = None) -> dict[str, Any]:
             result = run_account(payload, mt5=mt5)
         elif kind == "cycle":
             result = run_cycle(payload, mt5=mt5)
+        elif kind == "preview":
+            result = run_preview(payload, mt5=mt5)
+        elif kind == "execute_order":
+            result = run_execute_order(payload, mt5=mt5)
+        elif kind == "reconcile":
+            result = run_reconcile(payload, mt5=mt5)
         elif kind == "reconnect":
             module = mt5 if mt5 is not None else import_mt5()
             trading.reset_connection(module)

@@ -38,4 +38,6 @@ Thumbs.db
 .env*
 !.env.example
 agent/agent.log
+agent/order_ledger.json
+agent/order_ledger.json.tmp
 QA-results/

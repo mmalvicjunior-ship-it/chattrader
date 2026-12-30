@@ -29,6 +29,10 @@ import {
   setOwnerWithdrawalStatus,
   getMt5TradingStatus,
   getMt5TradingHistory,
+  getMt5Previews,
+  prepareMt5DemoPreview,
+  confirmMt5DemoOrder,
+  reconcileMt5DemoOrder,
   updateMt5TradingSettings,
   runMt5TradingCycle,
   authorizeMt5LiveTrading,
@@ -39,6 +43,11 @@ import {
   testDerivIntegration,
   testProvider,
 } from "../services/api.js";
+import {
+  canConfirmMt5Preview,
+  canReconcileMt5Intent,
+  previewSecondsRemaining,
+} from "./mt5Preview.js";
 
 export const PLATFORMS = [
   {
@@ -1763,6 +1772,12 @@ function bindWithdrawals() {
 // package can verify account, quotes, symbols, settings, cycles and history.
 // ---------------------------------------------------------------------------
 
+let mt5ActivePreview = null;
+let mt5Intents = [];
+let mt5EmergencyStop = false;
+let mt5PreviewBusy = false;
+let mt5PreviewTimer = null;
+
 const MT5_SETTING_DEFAULTS = {
   mode: "demo",
   symbol: "EURUSD",
@@ -1830,7 +1845,8 @@ function applyMt5Status(status) {
     0
   );
   setStatusNode("mt5-unrealized-pnl", positions.length ? formatBrokerValue(unrealized, currency) : "—");
-  setStatusNode("mt5-stop-state", status.settings?.emergency_stop ? "ACTIVE" : "Off");
+  mt5EmergencyStop = Boolean(status.settings?.emergency_stop);
+  setStatusNode("mt5-stop-state", mt5EmergencyStop ? "ACTIVE" : "Off");
 
   const badge = document.getElementById("mt5-connection-badge");
   if (badge) {
@@ -1876,6 +1892,258 @@ function applyMt5Status(status) {
     if (input && value !== undefined && value !== null && document.activeElement !== input) {
       input.value = String(value);
     }
+  }
+  if (Array.isArray(status.order_intents)) {
+    applyMt5Previews(status.active_preview || null, status.order_intents);
+  }
+}
+
+function setMt5PreviewFeedback(text) {
+  setStatusNode("mt5-preview-feedback", text || "");
+}
+
+function applyMt5Previews(activePreview, intents) {
+  mt5Intents = Array.isArray(intents) ? intents : [];
+  mt5ActivePreview = activePreview && activePreview.status === "previewed" ? activePreview : null;
+  renderMt5Preview(mt5ActivePreview);
+  renderMt5Intents(mt5Intents);
+  syncMt5PreviewControls();
+}
+
+function mt5PreviewFactRows(preview) {
+  const account = preview.account || {};
+  const check = preview.order_check || {};
+  const currency = preview.risk_currency || account.currency || "";
+  return [
+    ["Intent / client order ID", `${preview.intent_id || "—"} · ${preview.client_order_id || "—"}`],
+    ["Instrument / timeframe", `${preview.symbol || "—"} · ${preview.timeframe || "—"}`],
+    ["Direction / entry type", `${String(preview.side || preview.direction || "—").toUpperCase()} · ${preview.entry_type || "market"}`],
+    ["Broker bid / ask", `${formatBrokerValue(preview.bid)} / ${formatBrokerValue(preview.ask)}`],
+    ["Volume / entry price", `${preview.volume ?? "—"} lots · ${formatBrokerValue(preview.entry_price, currency)}`],
+    ["Stop loss / take profit", `${formatBrokerValue(preview.stop_loss, currency)} / ${formatBrokerValue(preview.take_profit, currency)}`],
+    ["Estimated risk / budget", `${formatBrokerValue(preview.risk_amount, currency)} / ${formatBrokerValue(preview.target_risk_budget, currency)}`],
+    ["Strategy reason", preview.reason || "—"],
+    ["Verified broker account", `${account.login ?? preview.broker_login ?? "—"} · ${account.server ?? preview.broker_server ?? "—"} · ${preview.mode_label || String(account.trade_mode || "").toUpperCase()} (code ${preview.account_trade_mode_code ?? "—"})`],
+    ["Margin / broker check", `${formatBrokerValue(preview.margin_estimate, currency)} · order_check ${check.available === true ? "passed" : "unavailable"}`],
+    ["Completed candle (UTC)", preview.candle_close_time_utc || "—"],
+  ];
+}
+
+function renderMt5Preview(preview) {
+  const panel = document.getElementById("mt5-preview-panel");
+  const facts = document.getElementById("mt5-preview-facts");
+  const warning = document.getElementById("mt5-preview-algo-warning");
+  const phrase = document.getElementById("mt5-confirm-phrase");
+  if (!panel || !facts) return;
+  facts.replaceChildren();
+  if (!preview || preview.status !== "previewed") {
+    panel.hidden = true;
+    if (warning) warning.hidden = true;
+    if (phrase) phrase.value = "";
+    return;
+  }
+  panel.hidden = false;
+  for (const [label, value] of mt5PreviewFactRows(preview)) {
+    addConnectionFact(facts, label, value);
+  }
+  const algoOff = preview.algo_trading_enabled === false;
+  if (warning) {
+    warning.hidden = !algoOff && !preview.algo_trading_warning;
+    warning.textContent = algoOff
+      ? `WARNING: Algo Trading is OFF in the MT5 terminal. ${preview.algo_trading_warning || "Enable Algo Trading in the terminal toolbar before confirming; the broker will reject order_send otherwise. No order has been sent."}`
+      : String(preview.algo_trading_warning || "");
+  }
+}
+
+function renderMt5Intents(intents) {
+  const container = document.getElementById("mt5-order-intents");
+  if (!container) return;
+  container.replaceChildren();
+  const items = Array.isArray(intents) ? intents : [];
+  if (!items.length) {
+    container.append(make("p", "muted fine-print", "No prepared DEMO order intents yet."));
+    return;
+  }
+  for (const intent of items) {
+    const row = make("div", "ecocash-transaction-row");
+    const reference = make(
+      "span",
+      "ecocash-transaction-reference",
+      `${String(intent.status || "—").toUpperCase()} ${intent.intent_id || "—"}`
+    );
+    const detail = make(
+      "span",
+      "",
+      [
+        `${intent.symbol || "—"} ${String(intent.side || "").toUpperCase()} ${intent.volume ?? "—"}`,
+        `SL ${formatBrokerValue(intent.stop_loss)}`,
+        `TP ${formatBrokerValue(intent.take_profit)}`,
+        `Deal #${intent.deal_ticket || "—"}`,
+        `Order #${intent.order_ticket || "—"}`,
+        `Position #${intent.position_ticket || "—"}`,
+        intent.broker_confirmed ? "broker-confirmed" : "not broker-confirmed",
+        intent.sl_tp_verified === true ? "SL/TP verified" : intent.sl_tp_verified === false ? "SL/TP mismatch" : "",
+        intent.error_code ? `${intent.error_code}: ${intent.error_message || ""}` : "",
+      ].filter(Boolean).join(" · ")
+    );
+    row.append(reference, detail);
+    container.append(row);
+  }
+  const uncertain = items.find((item) => canReconcileMt5Intent(item));
+  const reconcile = document.getElementById("mt5-reconcile-order");
+  if (reconcile) reconcile.hidden = !uncertain;
+}
+
+function syncMt5PreviewControls() {
+  const button = document.getElementById("mt5-confirm-order");
+  const expiry = document.getElementById("mt5-preview-expiry");
+  const phrase = document.getElementById("mt5-confirm-phrase");
+  const seconds = mt5ActivePreview ? previewSecondsRemaining(mt5ActivePreview) : 0;
+  const phraseText = phrase ? phrase.value : "";
+  const eligible = canConfirmMt5Preview(
+    mt5ActivePreview, phraseText, mt5EmergencyStop
+  ) && !mt5PreviewBusy;
+  if (button) button.disabled = !eligible;
+  if (expiry) {
+    if (!mt5ActivePreview) {
+      expiry.textContent = "";
+    } else if (seconds <= 0) {
+      expiry.textContent = "This preview has expired. Prepare a new preview to continue.";
+    } else {
+      expiry.textContent = `Preview valid for ${seconds}s. Type CONFIRM DEMO ORDER to submit one DEMO order.`;
+    }
+  }
+  if (mt5ActivePreview && seconds > 0 && !mt5PreviewTimer) {
+    mt5PreviewTimer = setInterval(syncMt5PreviewControls, 1000);
+  } else if ((!mt5ActivePreview || seconds <= 0) && mt5PreviewTimer) {
+    clearInterval(mt5PreviewTimer);
+    mt5PreviewTimer = null;
+  }
+}
+
+async function refreshMt5Previews() {
+  try {
+    const payload = await getMt5Previews();
+    applyMt5Previews(payload?.active_preview || null, payload?.intents || []);
+  } catch {
+    // Signed-out or offline panels leave the last verified preview untouched.
+  }
+}
+
+async function prepareMt5PreviewAction() {
+  if (mt5PreviewBusy) return;
+  mt5PreviewBusy = true;
+  syncMt5PreviewControls();
+  setMt5PreviewFeedback("Reading verified broker quote and preparing a read-only DEMO preview…");
+  try {
+    const payload = await prepareMt5DemoPreview({
+      symbol: document.getElementById("mt5-symbol")?.value || undefined,
+      timeframe: document.getElementById("mt5-timeframe")?.value || undefined,
+    });
+    if (payload?.status === "blocked") {
+      mt5ActivePreview = null;
+      renderMt5Preview(null);
+      setMt5PreviewFeedback(
+        `No order preview prepared (${payload.code || payload.reason || "blocked"}): ${payload.detail || "No eligible strategy signal or risk gate failed."}`
+      );
+      await refreshMt5Previews();
+      return;
+    }
+    if (payload?.status !== "previewed") {
+      setMt5PreviewFeedback("The terminal did not return a confirmable DEMO preview. No order was sent.");
+      return;
+    }
+    mt5ActivePreview = payload;
+    renderMt5Preview(payload);
+    const phrase = document.getElementById("mt5-confirm-phrase");
+    if (phrase) phrase.value = "";
+    setMt5PreviewFeedback(
+      "Preview ready. No order has been sent. Review the exact terms and type CONFIRM DEMO ORDER to authorize one DEMO order."
+    );
+    await refreshMt5Previews();
+    phrase?.focus();
+  } catch (error) {
+    setMt5PreviewFeedback(
+      `${error?.payload?.detail?.message || error?.message || "Preview preparation failed."} No order was sent.`
+    );
+    await refreshMt5Previews();
+  } finally {
+    mt5PreviewBusy = false;
+    syncMt5PreviewControls();
+  }
+}
+
+async function confirmMt5PreviewAction() {
+  if (mt5PreviewBusy || !mt5ActivePreview) return;
+  const phrase = String(document.getElementById("mt5-confirm-phrase")?.value || "");
+  if (!canConfirmMt5Preview(mt5ActivePreview, phrase, mt5EmergencyStop)) {
+    setMt5PreviewFeedback("Type the exact phrase CONFIRM DEMO ORDER to authorize this DEMO preview.");
+    syncMt5PreviewControls();
+    return;
+  }
+  mt5PreviewBusy = true;
+  syncMt5PreviewControls();
+  setMt5PreviewFeedback("Submitting one confirmed DEMO order to the verified local terminal…");
+  try {
+    const result = await confirmMt5DemoOrder({
+      intent_id: mt5ActivePreview.intent_id,
+      confirmation_phrase: phrase.trim(),
+      confirmation_token: mt5ActivePreview.confirmation_token,
+      preview_hash: mt5ActivePreview.preview_hash,
+    });
+    await refreshMt5Previews();
+    await refreshMt5();
+    if (result?.status === "executed" || result?.status === "partial") {
+      setMt5PreviewFeedback(
+        `Broker-confirmed DEMO ${result.status} deal #${result.deal_ticket || "—"} recorded in Chattrader · SL ${formatBrokerValue(result.stop_loss)} · TP ${formatBrokerValue(result.take_profit)} · SL/TP ${result.sl_tp_verified ? "verified" : "not verified"}.`
+      );
+    } else if (result?.status === "uncertain") {
+      setMt5PreviewFeedback(
+        `Outcome uncertain (${result.error_code || "unconfirmed_order"}): checked read-only and never resent. Inspect MT5, then use Reconcile uncertain order.`
+      );
+    } else {
+      setMt5PreviewFeedback(
+        `Order was not confirmed (${result?.error_code || result?.status || "failed"}): ${result?.error_message || "No broker deal was recorded."}`
+      );
+    }
+  } catch (error) {
+    setMt5PreviewFeedback(
+      `${error?.payload?.detail?.message || error?.message || "Confirmation failed."} Check MT5 before retrying; no automatic resubmission.`
+    );
+    await refreshMt5Previews();
+  } finally {
+    mt5PreviewBusy = false;
+    syncMt5PreviewControls();
+  }
+}
+
+async function reconcileMt5PreviewAction() {
+  if (mt5PreviewBusy) return;
+  const uncertain = mt5Intents.find((item) => canReconcileMt5Intent(item));
+  if (!uncertain) return;
+  mt5PreviewBusy = true;
+  syncMt5PreviewControls();
+  setMt5PreviewFeedback("Checking the broker read-only for an existing deal (no order is resent)…");
+  try {
+    const result = await reconcileMt5DemoOrder({ intent_id: uncertain.intent_id });
+    await refreshMt5Previews();
+    await refreshMt5();
+    if (result?.status === "executed" || result?.status === "partial") {
+      setMt5PreviewFeedback(
+        `Reconciliation found broker-confirmed DEMO deal #${result.deal_ticket || "—"} and recorded it in Chattrader.`
+      );
+    } else {
+      setMt5PreviewFeedback(
+        `Reconciliation found no confirmed broker deal (${result?.status || "uncertain"}). No order was resent.`
+      );
+    }
+  } catch (error) {
+    setMt5PreviewFeedback(
+      `${error?.payload?.detail?.message || error?.message || "Reconciliation failed."} No order was resent.`
+    );
+  } finally {
+    mt5PreviewBusy = false;
+    syncMt5PreviewControls();
   }
 }
 
@@ -1968,6 +2236,7 @@ async function refreshMt5() {
     const history = await getMt5TradingHistory(50);
     renderMt5History(history);
     setStatusNode("mt5-signals-count", String(Array.isArray(history?.signals) ? history.signals.length : 0));
+    await refreshMt5Previews();
   } catch {
     // Hosted deployments honestly report unavailable.
   }
@@ -2013,6 +2282,26 @@ function bindMt5Controls() {
     authorize.dataset.bound = "true";
     authorize.addEventListener("click", () => void authorizeMt5LiveAction());
   }
+  const prepare = document.getElementById("mt5-prepare-preview");
+  if (prepare && prepare.dataset.bound !== "true") {
+    prepare.dataset.bound = "true";
+    prepare.addEventListener("click", () => void prepareMt5PreviewAction());
+  }
+  const confirm = document.getElementById("mt5-confirm-order");
+  if (confirm && confirm.dataset.bound !== "true") {
+    confirm.dataset.bound = "true";
+    confirm.addEventListener("click", () => void confirmMt5PreviewAction());
+  }
+  const reconcile = document.getElementById("mt5-reconcile-order");
+  if (reconcile && reconcile.dataset.bound !== "true") {
+    reconcile.dataset.bound = "true";
+    reconcile.addEventListener("click", () => void reconcileMt5PreviewAction());
+  }
+  const phrase = document.getElementById("mt5-confirm-phrase");
+  if (phrase && phrase.dataset.bound !== "true") {
+    phrase.dataset.bound = "true";
+    phrase.addEventListener("input", syncMt5PreviewControls);
+  }
 }
 
 async function updateMt5Settings() {
@@ -2040,10 +2329,8 @@ async function runMt5CycleAction() {
   setStatusNode("mt5-feedback", "Running one trading cycle…");
   try {
     const result = await runMt5TradingCycle();
-    const message = result?.status === "executed"
-      ? `Broker-confirmed DEMO deal #${result.deal_ticket ?? "—"} recorded.`
-      : `Cycle finished: ${result?.status || "no_signal"}.`;
-    setStatusNode("mt5-feedback", `${message} Demo mode never sends real orders.`);
+    const message = `Cycle finished: ${result?.status || "confirmation_required"}.`;
+    setStatusNode("mt5-feedback", `${message} Orders require a prepared DEMO preview and explicit confirmation.`);
     await refreshMt5();
   } catch (error) {
     setStatusNode("mt5-feedback", `${error?.message || "The cycle failed."} No order was placed.`);

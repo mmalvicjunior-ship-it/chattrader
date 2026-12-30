@@ -30,6 +30,11 @@ export const MARKET_INTELLIGENCE_TIMEOUT_MS = 60000;
 // operator's Windows terminal (up to 45s for inspect/reconnect, 90s for a cycle).
 export const MT5_AGENT_TIMEOUT_MS = 60000;
 export const MT5_CYCLE_TIMEOUT_MS = 100000;
+// A preview dispatches one local-agent job (75s backend budget) and an explicit
+// confirmation dispatches one execute_order job (60s backend budget) plus a
+// possible read-only reconciliation fallback (25s).
+export const MT5_PREVIEW_TIMEOUT_MS = 90000;
+export const MT5_CONFIRM_TIMEOUT_MS = 115000;
 
 function normalizeHeaders(headers) {
   if (!headers) return {};
@@ -548,6 +553,43 @@ export function reconnectMt5Trading(options = {}) {
     timeoutMs: MT5_AGENT_TIMEOUT_MS,
     ...options,
     method: "POST",
+  });
+}
+
+// Explicit-confirmation DEMO order flow. Preparing a preview never sends an
+// order; only confirmMt5DemoOrder with the exact phrase and binding token may
+// submit one DEMO order to the verified local agent.
+export function getMt5Previews(options = {}) {
+  return requestJson("/api/mt5-trading/previews", {
+    timeoutMs: MT5_AGENT_TIMEOUT_MS,
+    ...options,
+  });
+}
+
+export function prepareMt5DemoPreview(payload = {}, options = {}) {
+  return requestJson("/api/mt5-trading/preview", {
+    timeoutMs: MT5_PREVIEW_TIMEOUT_MS,
+    ...options,
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function confirmMt5DemoOrder(payload, options = {}) {
+  return requestJson("/api/mt5-trading/confirm", {
+    timeoutMs: MT5_CONFIRM_TIMEOUT_MS,
+    ...options,
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function reconcileMt5DemoOrder(payload, options = {}) {
+  return requestJson("/api/mt5-trading/reconcile", {
+    timeoutMs: MT5_AGENT_TIMEOUT_MS,
+    ...options,
+    method: "POST",
+    body: payload,
   });
 }
 

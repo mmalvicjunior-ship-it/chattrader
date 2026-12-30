@@ -15,6 +15,7 @@ import socket
 import sys
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -218,19 +219,40 @@ def test_agent_cycle_status_settings_and_paper_separation(agent_client, monkeypa
     assert settings_response.status_code == 200, settings_response.text
     assert settings_response.json()["settings"]["risk_percent"] == 1.2
 
+    # Automated cycles never place orders.
     cycle = agent_client.post("/api/mt5-trading/cycle", headers=csrf)
-    assert cycle.status_code == 200, cycle.text
-    assert cycle.json()["status"] == "executed"
-    assert cycle.json()["broker_confirmed"] is True
-    assert cycle.json()["order_ticket"] > 0
+    assert cycle.status_code == 400
+    assert cycle.json()["detail"]["code"] == "confirmation_required"
+    assert len(fake.deals) == 0
+
+    preview = agent_client.post(
+        "/api/mt5-trading/preview", json={"symbol": SYMBOL, "timeframe": "15m"}, headers=csrf
+    )
+    assert preview.status_code == 200, preview.text
+    preview_data = preview.json()
+    assert preview_data["status"] == "previewed"
+    assert len(fake.deals) == 0
+    confirmed = agent_client.post(
+        "/api/mt5-trading/confirm",
+        json={"intent_id": preview_data["intent_id"],
+              "confirmation_token": preview_data["confirmation_token"],
+              "confirmation_phrase": "CONFIRM DEMO ORDER"},
+        headers=csrf,
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["status"] == "executed"
+    assert confirmed.json()["broker_confirmed"] is True
+    assert confirmed.json()["order_ticket"] > 0
     history = agent_client.get("/api/mt5-trading/history").json()
     assert len(history["executions"]) == 1
     assert len(history["signals"]) == 1
     assert _paper_cash() == 10000.0
 
-    # Emergency stop blocks any further cycle without touching verified results.
+    # Emergency stop blocks any further preview without touching verified results.
     assert agent_client.post("/api/mt5-trading/emergency-stop", headers=csrf).status_code == 200
-    stopped = agent_client.post("/api/mt5-trading/cycle", headers=csrf)
+    stopped = agent_client.post(
+        "/api/mt5-trading/preview", json={"symbol": SYMBOL}, headers=csrf
+    )
     assert stopped.status_code == 200
     assert stopped.json()["status"] == "blocked"
     assert stopped.json()["reason"] == "emergency_stop"
@@ -689,9 +711,10 @@ def test_stale_jobs_expire_and_cannot_be_completed(agent_client):
     assert mt5_agent.complete_job("fresh-pending", status="ok", result={"connection": "connected"})
 
 
-def test_local_agent_cycle_blocks_duplicate_signal(agent_client):
+def test_local_agent_cycle_requires_explicit_confirmation(agent_client, tmp_path, monkeypatch):
     import agent.mt5_local_agent as local_agent
 
+    monkeypatch.setenv("MT5_AGENT_LEDGER_PATH", str(tmp_path / "ledger.json"))
     fake = FakeMT5()
     settings = trading.TradingSettings(
         **{
@@ -705,12 +728,16 @@ def test_local_agent_cycle_blocks_duplicate_signal(agent_client):
     )
     payload = {"settings": settings.to_dict(), "runtime": {}, "last_candle_key": ""}
     first = local_agent.run_cycle(payload, mt5=fake)
-    assert first["status"] == "executed", first
-    second = local_agent.run_cycle(
-        {**payload, "last_candle_key": first["signal"]["signal_key"]}, mt5=FakeMT5()
+    assert first["status"] == "blocked"
+    assert first["reason"] == "confirmation_required"
+    assert len(fake.deals) == 0
+
+    preview = local_agent.run_preview(
+        {**payload, "client_order_id": "CT-agent-preview", "symbol": SYMBOL, "timeframe": "15m"},
+        mt5=fake,
     )
-    assert second["status"] == "duplicate_signal"
-    assert second["signal_key"] == first["signal"]["signal_key"]
+    assert preview["status"] == "previewed", preview
+    assert len(fake.deals) == 0
 
 
 def test_reconnect_delegates_to_local_agent(agent_client, monkeypatch):
@@ -761,9 +788,11 @@ def test_reconnect_delegates_to_local_agent(agent_client, monkeypatch):
     assert _paper_cash() == 10000.0
 
 
-def test_live_safeguards_and_agent_execution_validation(agent_client, monkeypatch):
+def test_live_safeguards_and_agent_execution_validation(agent_client, monkeypatch, tmp_path):
     import agent.mt5_local_agent as local_agent
     from app.services import mt5_automation
+
+    monkeypatch.setenv("MT5_AGENT_LEDGER_PATH", str(tmp_path / "ledger.json"))
 
     _register(agent_client)
     csrf = _csrf(agent_client)
@@ -828,7 +857,30 @@ def test_live_safeguards_and_agent_execution_validation(agent_client, monkeypatc
         **{**live_settings.to_dict(), "mode": "demo", "live_authorized": False}
     )
     payload = {"settings": demo_settings.to_dict(), "runtime": {}, "last_candle_key": ""}
-    first = local_agent.run_cycle(payload, mt5=fake)
+    cid = "CT-live-safeguards"
+    preview = local_agent.run_preview(
+        {**payload, "client_order_id": cid, "symbol": SYMBOL, "timeframe": "15m"}, mt5=fake
+    )
+    assert preview["status"] == "previewed", preview
+    first = local_agent.run_execute_order(
+        {
+            **payload,
+            "mode": "demo",
+            "confirmed": True,
+            "confirmation_phrase_verified": True,
+            "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat(),
+            "client_order_id": cid,
+            "signal": preview["signal"],
+            "plan": {
+                **preview,
+                "price": preview["entry_price"],
+                "sl": preview["stop_loss"],
+                "tp": preview["take_profit"],
+                "client_order_id": cid,
+            },
+        },
+        mt5=fake,
+    )
     assert first["status"] == "executed", first
     forged_live = {**first, "mode": "live"}
     with pytest.raises(trading.MT5TradingError) as exc:
@@ -849,7 +901,20 @@ def test_live_safeguards_and_agent_execution_validation(agent_client, monkeypatc
         mt5_automation._validate_agent_execution(tampered, demo_settings)
     assert exc2.value.code == "unconfirmed_order"
     assert agent_client.post("/api/mt5-trading/emergency-stop", headers=csrf).status_code == 200
-    assert agent_client.post("/api/mt5-trading/cycle", headers=csrf).json()["reason"] == "emergency_stop"
+    monkeypatch.setattr(
+        mt5_automation, "_agent_job",
+        lambda user_id, kind, settings, runtime, **kw: local_agent.execute_job(
+            {"kind": kind, "payload": {
+                "settings": settings.to_dict(), "runtime": runtime.__dict__,
+                **(kw.get("extra_payload") or {}),
+            }}, mt5=fake
+        )["result"],
+    )
+    blocked_preview = agent_client.post(
+        "/api/mt5-trading/preview", json={"symbol": SYMBOL}, headers=csrf
+    )
+    assert blocked_preview.status_code == 200, blocked_preview.text
+    assert blocked_preview.json()["reason"] == "emergency_stop"
 
 
 def test_explicit_terminal_path_configuration(tmp_path, monkeypatch):

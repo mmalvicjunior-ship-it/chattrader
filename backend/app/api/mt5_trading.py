@@ -26,14 +26,21 @@ _ALLOWED_SETTINGS = {
     "expected_login", "expected_server", "emergency_stop", "auto_enabled",
 }
 _ALLOWED_LIVE_AUTH = {"login", "server", "confirmation_text"}
+_ALLOWED_PREVIEW = {"symbol", "timeframe", "expected_login", "expected_server", "magic"}
+_ALLOWED_CONFIRM = {"intent_id", "confirmation_phrase", "preview_hash", "confirmation_token"}
+_ALLOWED_RECONCILE = {"intent_id"}
 
 
 def _raise_trading_error(error: trading.MT5TradingError) -> HTTPException:
+    detail: dict = {"code": error.code, "message": error.message}
+    if getattr(error, "details", None):
+        detail["details"] = error.details
     return HTTPException(
         status_code=503 if error.code in {
             "package_missing", "terminal_unavailable", "not_logged_in",
+            "agent_unavailable", "result_unavailable",
         } else 400,
-        detail={"code": error.code, "message": error.message},
+        detail=detail,
     )
 
 
@@ -87,11 +94,85 @@ def put_mt5_settings(
 
 @router.post("/api/mt5-trading/cycle")
 def run_mt5_cycle(user: AuthUser = Depends(get_current_user)) -> dict:
-    """Run one completed-candle cycle and place at most one verified order."""
+    """Analyze the market without placing orders; orders require preview confirmation."""
     try:
         return mt5_automation.run_trading_cycle(user.id)
     except trading.MT5TradingError as error:
         raise _raise_trading_error(error) from error
+
+
+@router.post("/api/mt5-trading/preview")
+def post_mt5_preview(
+    payload: dict | None = Body(default=None),
+    user: AuthUser = Depends(get_current_user),
+) -> dict:
+    """Prepare a read-only DEMO order preview with exact price, SL/TP and risk."""
+    body = _reject_unknown_fields(payload or {}, _ALLOWED_PREVIEW)
+    try:
+        return mt5_automation.prepare_demo_order_preview(
+            user.id,
+            symbol=body.get("symbol"),
+            timeframe=body.get("timeframe"),
+            expected_login=body.get("expected_login"),
+            expected_server=body.get("expected_server"),
+            magic=body.get("magic"),
+        )
+    except (trading.MT5TradingError, TypeError, ValueError) as error:
+        code = error.code if isinstance(error, trading.MT5TradingError) else "validation_failed"
+        raise _raise_trading_error(trading.MT5TradingError(
+            code, str(error),
+            details=getattr(error, "details", None),
+        )) from error
+
+
+@router.post("/api/mt5-trading/confirm")
+def post_mt5_confirm(
+    payload: dict = Body(...),
+    user: AuthUser = Depends(get_current_user),
+) -> dict:
+    """Confirm one prepared DEMO preview and require broker-confirmed execution."""
+    body = _reject_unknown_fields(payload, _ALLOWED_CONFIRM)
+    try:
+        return mt5_automation.confirm_demo_order(
+            user.id,
+            intent_id=str(body.get("intent_id") or ""),
+            confirmation_phrase=str(body.get("confirmation_phrase") or ""),
+            preview_hash=body.get("preview_hash"),
+            confirmation_token=body.get("confirmation_token"),
+        )
+    except (trading.MT5TradingError, TypeError, ValueError) as error:
+        code = error.code if isinstance(error, trading.MT5TradingError) else "validation_failed"
+        raise _raise_trading_error(trading.MT5TradingError(
+            code, str(error),
+            details=getattr(error, "details", None),
+        )) from error
+
+
+@router.post("/api/mt5-trading/reconcile")
+def post_mt5_reconcile(
+    payload: dict = Body(...),
+    user: AuthUser = Depends(get_current_user),
+) -> dict:
+    """Read-only broker reconciliation for an uncertain or completed DEMO intent."""
+    body = _reject_unknown_fields(payload, _ALLOWED_RECONCILE)
+    try:
+        return mt5_automation.reconcile_demo_order(
+            user.id, intent_id=str(body.get("intent_id") or "")
+        )
+    except (trading.MT5TradingError, TypeError, ValueError) as error:
+        code = error.code if isinstance(error, trading.MT5TradingError) else "validation_failed"
+        raise _raise_trading_error(trading.MT5TradingError(
+            code, str(error),
+            details=getattr(error, "details", None),
+        )) from error
+
+
+@router.get("/api/mt5-trading/previews")
+def get_mt5_previews(user: AuthUser = Depends(get_current_user)) -> dict:
+    """Persisted DEMO previews and execution results (read-only, never dispatches jobs)."""
+    intents = mt5_automation.list_order_intents(user.id, limit=20)
+    active = next((item for item in intents if item.get("status") == "previewed"), None)
+    return {"active_preview": active, "intents": intents}
 
 
 @router.post("/api/mt5-trading/authorize-live")

@@ -87,6 +87,13 @@ MAX_CANDLE_AGE_SECONDS = 300.0
 MIN_CANDLES = 30
 MAX_CANDLES = 500
 MAX_STEPS_PER_CYCLE = 1
+
+# Broker clock offset is stable for the life of a terminal session; cache it so a
+# momentarily stale tick cannot manufacture a bogus small offset and break candle
+# freshness (which used to surface as intermittent "stale_data" errors).
+BROKER_OFFSET_CACHE_TTL_SECONDS = 300.0
+BROKER_OFFSET_ADOPT_MAX_DELTA_SECONDS = 300.0
+_broker_offset_cache = {"value": 0.0, "updated_at": 0.0}
 _SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9._#-]{1,64}$")
 
 
@@ -663,8 +670,8 @@ def _offset_from_tick(tick: Any) -> float:
     return float(round(raw / 15.0) * 15.0)
 
 
-def broker_time_offset_seconds(mt5: Any, symbol: str | None = None) -> float:
-    """Broker server clock offset in seconds relative to local epoch seconds."""
+def _observe_broker_offset(mt5: Any, symbol: str | None = None) -> float:
+    """Sample a fresh broker-clock offset from a live tick; 0.0 if not usable."""
     candidates = [str(symbol).strip()] if symbol and str(symbol).strip() else []
     if "EURUSD" not in candidates:
         candidates.append("EURUSD")
@@ -673,9 +680,33 @@ def broker_time_offset_seconds(mt5: Any, symbol: str | None = None) -> float:
             tick = mt5.symbol_info_tick(candidate)
         except Exception:  # noqa: BLE001
             continue
-        if tick is not None and (_safe_float(getattr(tick, "time", None)) or 0.0) > 0:
-            return _offset_from_tick(tick)
+        offset = _offset_from_tick(tick)
+        if offset > 0:
+            return offset
     return 0.0
+
+
+def broker_time_offset_seconds(mt5: Any, symbol: str | None = None) -> float:
+    """Broker server clock offset in seconds relative to local epoch seconds.
+
+    The offset is cached because a demo broker's clock offset is stable for the
+    session. A momentarily stale tick can otherwise report a bogus small offset
+    (as the local clock catches up to a frozen tick time), which made completed
+    candles look stale and surfaced as intermittent "stale_data" errors. A new
+    sample is only adopted when the cache is empty or it is close to the cached
+    value, so transient stale-tick readings are ignored.
+    """
+    now = time.time()
+    cached = _broker_offset_cache
+    if cached["value"] and (now - cached["updated_at"]) < BROKER_OFFSET_CACHE_TTL_SECONDS:
+        return cached["value"]
+    observed = _observe_broker_offset(mt5, symbol)
+    if observed > 0:
+        if not cached["value"] or abs(observed - cached["value"]) <= BROKER_OFFSET_ADOPT_MAX_DELTA_SECONDS:
+            cached["value"] = observed
+            cached["updated_at"] = now
+            return observed
+    return cached["value"] or 0.0
 
 
 def check_symbol_side_allowed(spec: SymbolSpec, direction: str) -> None:

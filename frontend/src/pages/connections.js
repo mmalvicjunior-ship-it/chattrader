@@ -1807,6 +1807,16 @@ function formatBrokerValue(value, currency = "") {
   return currency ? `${text} ${currency}` : text;
 }
 
+function formatBrokerPrice(value, digits = null) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "—";
+  const hasDigits = Number.isInteger(digits) && digits >= 0 && digits <= 8;
+  return number.toLocaleString(undefined, {
+    minimumFractionDigits: hasDigits ? digits : 2,
+    maximumFractionDigits: hasDigits ? digits : 5,
+  });
+}
+
 function applyMt5Status(status) {
   if (!status) return;
   const connected = status.connection === "connected";
@@ -1856,7 +1866,7 @@ function applyMt5Status(status) {
   const detail = document.getElementById("mt5-status-detail");
   if (detail) {
     const agentLine = agent
-      ? `Local agent: ${agent.connected ? "connected" : "not connected"}`
+      ? `Local agent: ${agent.connected ? "connected" : "not connected"}${agent.last_seen_at ? ` (last heartbeat ${agent.last_seen_at})` : ""}`
       : "";
     const identityLine = account
       ? `Broker ${account.login} · ${account.server} · ${String(account.trade_mode).toUpperCase()}`
@@ -1918,9 +1928,9 @@ function mt5PreviewFactRows(preview) {
     ["Intent / client order ID", `${preview.intent_id || "—"} · ${preview.client_order_id || "—"}`],
     ["Instrument / timeframe", `${preview.symbol || "—"} · ${preview.timeframe || "—"}`],
     ["Direction / entry type", `${String(preview.side || preview.direction || "—").toUpperCase()} · ${preview.entry_type || "market"}`],
-    ["Broker bid / ask", `${formatBrokerValue(preview.bid)} / ${formatBrokerValue(preview.ask)}`],
-    ["Volume / entry price", `${preview.volume ?? "—"} lots · ${formatBrokerValue(preview.entry_price, currency)}`],
-    ["Stop loss / take profit", `${formatBrokerValue(preview.stop_loss, currency)} / ${formatBrokerValue(preview.take_profit, currency)}`],
+    ["Broker bid / ask", `${formatBrokerPrice(preview.bid)} / ${formatBrokerPrice(preview.ask)}`],
+    ["Volume / entry price", `${preview.volume ?? "—"} lots · ${formatBrokerPrice(preview.entry_price)}`],
+    ["Stop loss / take profit", `${formatBrokerPrice(preview.stop_loss)} / ${formatBrokerPrice(preview.take_profit)}`],
     ["Estimated risk / budget", `${formatBrokerValue(preview.risk_amount, currency)} / ${formatBrokerValue(preview.target_risk_budget, currency)}`],
     ["Strategy reason", preview.reason || "—"],
     ["Verified broker account", `${account.login ?? preview.broker_login ?? "—"} · ${account.server ?? preview.broker_server ?? "—"} · ${preview.mode_label || String(account.trade_mode || "").toUpperCase()} (code ${preview.account_trade_mode_code ?? "—"})`],
@@ -1976,8 +1986,8 @@ function renderMt5Intents(intents) {
       "",
       [
         `${intent.symbol || "—"} ${String(intent.side || "").toUpperCase()} ${intent.volume ?? "—"}`,
-        `SL ${formatBrokerValue(intent.stop_loss)}`,
-        `TP ${formatBrokerValue(intent.take_profit)}`,
+        `SL ${formatBrokerPrice(intent.stop_loss)}`,
+        `TP ${formatBrokerPrice(intent.take_profit)}`,
         `Deal #${intent.deal_ticket || "—"}`,
         `Order #${intent.order_ticket || "—"}`,
         `Position #${intent.position_ticket || "—"}`,

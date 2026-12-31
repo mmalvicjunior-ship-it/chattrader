@@ -81,6 +81,9 @@ DEFAULT_MIN_RR = 1.5
 DEFAULT_SL_ATR_MULTIPLIER = 1.5
 DEFAULT_TP_ATR_MULTIPLIER = 3.0
 DEFAULT_MAX_LOT = 10.0
+# Fixed, server-enforced maximum estimated risk per DEMO order. This cap is
+# intentionally not a user setting and cannot be raised through the API.
+DEMO_MAX_RISK_USD = 10.0
 DEFAULT_MAGIC = 20261224
 MAX_TICK_AGE_SECONDS = 120.0
 MAX_CANDLE_AGE_SECONDS = 300.0
@@ -872,6 +875,22 @@ def _round_volume(value: float, spec: SymbolSpec) -> float:
     return round(rounded, 8) if rounded > 0 else 0.0
 
 
+def _demo_risk_cap(settings: TradingSettings, account: BrokerAccount) -> float | None:
+    """Return the fixed USD risk cap for DEMO orders, or None for LIVE mode.
+
+    A non-USD DEMO account is fail-closed: without an FX conversion we cannot
+    prove a $10 USD cap, so sizing refuses rather than silently bypassing it.
+    """
+    if settings.mode != DEMO_MODE:
+        return None
+    if str(account.currency or "USD").strip().upper() != "USD":
+        raise MT5TradingError(
+            "unsupported_risk_currency",
+            "The $10 USD DEMO risk cap requires a USD broker account.",
+        )
+    return DEMO_MAX_RISK_USD
+
+
 def _validate_risk_settings(settings: TradingSettings) -> None:
     if settings.emergency_stop:
         raise MT5TradingError("emergency_stop", "Emergency stop is active. No order placed.")
@@ -1010,13 +1029,39 @@ def build_order_plan(
     if actual_target < actual_stop * float(settings.min_rr) - 1e-9:
         raise MT5TradingError("invalid_take_profit", "Take-profit does not meet minimum reward-to-risk.")
 
-    # Fixed fractional risk on current equity; floor to lot step and never
-    # increase size after losses or to reach the broker minimum lot.
+    # Fixed fractional risk on current equity, bounded by the fixed DEMO USD cap;
+    # floor to lot step and never increase size after losses, to reach the broker
+    # minimum lot, or to satisfy a larger configured risk percentage.
+    risk_cap = _demo_risk_cap(settings, account)
     target_budget = account.equity * float(settings.risk_percent) / 100.0
+    if risk_cap is not None:
+        target_budget = min(target_budget, risk_cap)
     value_per_lot_per_price = spec.tick_value / spec.tick_size
+    if value_per_lot_per_price <= 0:
+        raise MT5TradingError("invalid_data", "Broker tick value or tick size is invalid.")
     raw_lots = target_budget / (actual_stop * value_per_lot_per_price)
     volume = _round_volume(min(raw_lots, float(settings.max_lot)), spec)
+    tick_risk = volume * actual_stop * value_per_lot_per_price
+    if risk_cap is not None and tick_risk > risk_cap + 1e-6:
+        raise MT5TradingError(
+            "risk_cap_exceeded",
+            f"Estimated risk (${tick_risk:.2f}) exceeds the ${risk_cap:.2f} DEMO risk cap. No order prepared.",
+            details={"estimated_risk": round(tick_risk, 2), "max_risk_usd": risk_cap},
+        )
     if volume < spec.volume_min - 1e-9:
+        min_volume_risk = spec.volume_min * actual_stop * value_per_lot_per_price
+        if risk_cap is not None and min_volume_risk > risk_cap + 1e-6:
+            raise MT5TradingError(
+                "min_volume_exceeds_risk_cap",
+                f"Broker minimum volume {spec.volume_min} lots would risk ${min_volume_risk:.2f} "
+                f"at this stop distance, exceeding the ${risk_cap:.2f} DEMO risk cap. "
+                "No order prepared; the cap cannot be bypassed by increasing lot size.",
+                details={
+                    "volume_min": spec.volume_min,
+                    "min_volume_risk": round(min_volume_risk, 2),
+                    "max_risk_usd": risk_cap,
+                },
+            )
         raise MT5TradingError(
             "position_too_small",
             f"Calculated lot size ({volume:.4f}) is below broker minimum {spec.volume_min}.",
@@ -1035,6 +1080,12 @@ def build_order_plan(
         mt5, order_type, spec, volume, entry, stop_loss,
         value_per_lot_per_price=value_per_lot_per_price, actual_stop=actual_stop,
     )
+    if risk_cap is not None and sized_risk > risk_cap + 1e-6:
+        raise MT5TradingError(
+            "risk_cap_exceeded",
+            f"Broker-calculated risk (${sized_risk:.2f}) exceeds the ${risk_cap:.2f} DEMO risk cap. No order prepared.",
+            details={"estimated_risk": sized_risk, "max_risk_usd": risk_cap},
+        )
     kwargs: dict[str, Any] = {}
     if client_order_id is not None:
         kwargs["client_order_id"] = str(client_order_id)
@@ -1711,7 +1762,12 @@ def evaluate_order_preview(mt5=None, *, settings, runtime, existing_signal_keys=
                 "take_profit": plan.take_profit,
                 "risk_amount": plan.risk_amount,
                 "estimated_risk": plan.risk_amount,
-                "target_risk_budget": account.equity * float(demo_settings.risk_percent) / 100.0,
+                "target_risk_budget": min(
+                    account.equity * float(demo_settings.risk_percent) / 100.0,
+                    DEMO_MAX_RISK_USD,
+                ),
+                "risk_cap_usd": DEMO_MAX_RISK_USD,
+                "risk_cap_applied": True,
                 "risk_currency": account.currency,
                 "atr": float(signal["indicators"]["atr"]),
                 "margin_estimate": margin_estimate,
@@ -1744,13 +1800,18 @@ def evaluate_order_preview(mt5=None, *, settings, runtime, existing_signal_keys=
             last_error = error
             continue
     if last_error is not None:
-        return {
+        blocked: dict[str, Any] = {
             "status": "blocked",
             "reason": last_error.code,
             "code": last_error.code,
             "detail": last_error.message,
             "diagnostics": diagnostics[:20],
         }
+        if last_error.code in {"min_volume_exceeds_risk_cap", "risk_cap_exceeded", "unsupported_risk_currency"}:
+            blocked["risk_cap_usd"] = DEMO_MAX_RISK_USD
+            if last_error.details:
+                blocked["details"] = _json_safe(last_error.details)
+        return blocked
     return {
         "status": "blocked",
         "reason": "no_signal",
@@ -1766,6 +1827,7 @@ PRE_SEND_ERROR_CODES = frozenset({
     "symbol_long_only", "symbol_short_only", "trading_disabled",
     "account_mismatch", "demo_mode_requires_demo_account", "account_unverified",
     "not_logged_in", "terminal_unavailable", "package_missing", "risk_invalid",
+    "min_volume_exceeds_risk_cap", "risk_cap_exceeded", "unsupported_risk_currency",
     "emergency_stop", "confirmation_required", "preview_expired",
 })
 
@@ -1868,7 +1930,10 @@ def execute_confirmed_order(mt5=None, *, payload: dict[str, Any]) -> dict[str, A
             direction=side, spec=spec, account=account, settings=settings,
             reason=str(signal_d.get("reason") or plan_d.get("reason") or ""),
             signal_key=str(signal_d.get("signal_key") or plan_d.get("signal_key") or ""),
-            atr=float((signal_d.get("indicators") or {}).get("atr") or abs(plan_price - sl)),
+            atr=float(
+                (signal_d.get("indicators") or {}).get("atr")
+                or abs(plan_price - sl) / float(settings.sl_atr_multiplier)
+            ),
             positions=positions, runtime=runtime, mt5=mt5, client_order_id=cid,
         )
     except MT5TradingError as error:
@@ -1890,10 +1955,34 @@ def execute_confirmed_order(mt5=None, *, payload: dict[str, Any]) -> dict[str, A
         signal_d["symbol"] = symbol
     if not str(signal_d.get("signal_key") or ""):
         signal_d["signal_key"] = str(plan_d.get("signal_key") or "")
+    # Recompute risk from the exact confirmed terms and final volume; never trust
+    # a risk figure supplied by the preview payload, and never send above the cap.
+    cap = _demo_risk_cap(settings, account)
+    confirmed_stop = abs(plan_price - sl)
+    value_per_lot_per_price = spec.tick_value / spec.tick_size
+    order_type = int(
+        getattr(mt5, "ORDER_TYPE_BUY" if side == "buy" else "ORDER_TYPE_SELL",
+                ORDER_TYPE_BUY if side == "buy" else ORDER_TYPE_SELL)
+    ) if mt5 is not None else (ORDER_TYPE_BUY if side == "buy" else ORDER_TYPE_SELL)
+    broker_risk, _risk_source = _sized_risk(
+        mt5, order_type, spec, volume, plan_price, sl,
+        value_per_lot_per_price=value_per_lot_per_price, actual_stop=confirmed_stop,
+    )
+    raw_risk = max(volume * confirmed_stop * value_per_lot_per_price, broker_risk)
+    effective_risk = round(raw_risk, 2)
+    if cap is not None and raw_risk > cap + 1e-6:
+        return _json_safe({
+            "status": "rejected", "reason": "risk_cap_exceeded",
+            "error_code": "risk_cap_exceeded",
+            "detail": f"Confirmed order terms would risk ${raw_risk:.2f}, exceeding the "
+                      f"${cap:.2f} DEMO risk cap. No order sent.",
+            "confirmed": False, "broker_confirmed": False,
+            "signal": signal_d, "account": account.public(), "mode": DEMO_MODE,
+        })
     plan = OrderPlan(
         symbol=symbol, side=side, volume=volume, entry_price=plan_price,
         stop_loss=sl, take_profit=tp,
-        risk_amount=float(plan_d.get("risk_amount") or fresh_plan.risk_amount),
+        risk_amount=effective_risk,
         reason=str(signal_d.get("reason") or plan_d.get("reason") or ""),
         signal_key=str(signal_d.get("signal_key") or plan_d.get("signal_key") or ""),
         client_order_id=cid,

@@ -6,6 +6,7 @@ import {
   canConfirmMt5Preview,
   canReconcileMt5Intent,
   MT5_CONFIRM_PHRASE,
+  MT5_DEMO_MAX_RISK_USD,
   previewSecondsRemaining,
 } from "../src/pages/mt5Preview.js";
 
@@ -32,8 +33,10 @@ function validPreview(overrides = {}) {
     volume: 0.01,
     stop_loss: 1.095,
     take_profit: 1.1104,
-    risk_amount: 10.2,
-    target_risk_budget: 1000,
+    risk_amount: 9.6,
+    target_risk_budget: 10,
+    risk_cap_usd: 10,
+    risk_cap_applied: true,
     risk_currency: "USD",
     reason: "EMA9 above EMA21",
     broker_login: 5060880221,
@@ -74,6 +77,17 @@ test("algo trading OFF is a visible warning, not a hidden preview", () => {
   assert.equal(canConfirmMt5Preview(validPreview({ algo_trading_enabled: false }), "CONFIRM DEMO ORDER", false, NOW), true);
   assert.ok(index.includes('id="mt5-preview-algo-warning"'));
   assert.ok(connections.includes("Algo Trading is OFF"));
+});
+
+test("DEMO $10 risk cap is displayed and overlarge previews cannot be confirmed", () => {
+  assert.equal(MT5_DEMO_MAX_RISK_USD, 10);
+  assert.ok(index.includes("$10 USD per order"), "cap must be explained in the preview UI");
+  assert.ok(connections.includes("DEMO maximum risk cap"), "cap must be shown in preview facts");
+  assert.ok(connections.includes("risk_cap_usd"), "cap must come from the server preview");
+  assert.equal(canConfirmMt5Preview(validPreview(), "CONFIRM DEMO ORDER", false, NOW), true);
+  assert.equal(canConfirmMt5Preview(validPreview({ risk_amount: 10.01 }), "CONFIRM DEMO ORDER", false, NOW), false);
+  assert.equal(canConfirmMt5Preview(validPreview({ risk_cap_usd: 100 }), "CONFIRM DEMO ORDER", false, NOW), false);
+  assert.equal(canConfirmMt5Preview(validPreview({ risk_amount: "not-a-number" }), "CONFIRM DEMO ORDER", false, NOW), false);
 });
 
 test("only uncertain intents may be reconciled", () => {

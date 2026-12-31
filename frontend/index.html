@@ -1496,6 +1496,8 @@
               <h4 class="ecocash-requirements-heading">Explicit DEMO order confirmation</h4>
               <p class="muted fine-print">
                 Preparing a preview reads the verified local terminal and never sends an order.
+                The server caps estimated DEMO risk at <strong>$10 USD per order</strong>; previews
+                whose broker minimum lot would exceed that cap are rejected rather than enlarged.
                 Review the broker quote, volume, SL, TP, estimated risk and strategy reason below,
                 then type <code>CONFIRM DEMO ORDER</code> to submit exactly one DEMO order.
                 Uncertain broker outcomes are reconciled read-only and never resent automatically.

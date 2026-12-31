@@ -68,12 +68,14 @@ class FakeMT5:
         trade_allowed: bool = True,
         terminal_trade_allowed: bool = True,
         price_shift: float = 0.0,
+        tick_value: float = 0.01,
     ) -> None:
         self.direction = direction
         self.trade_mode = trade_mode
         self.login = login
         self.server = server
         self.equity = equity
+        self.tick_value = tick_value
         self.trade_allowed = trade_allowed
         self.terminal_trade_allowed = terminal_trade_allowed
         self.price_shift = price_shift
@@ -137,7 +139,7 @@ class FakeMT5:
             volume_step=0.01,
             trade_stops_level=0,
             trade_tick_size=0.00001,
-            trade_tick_value=1.0,
+            trade_tick_value=self.tick_value,
             trade_mode=self.SYMBOL_TRADE_MODE_FULL,
             filling_mode=1,
         )
@@ -165,7 +167,7 @@ class FakeMT5:
         if symbol != SYMBOL:
             return None
         delta = (price_close - price_open) if order_type == self.ORDER_TYPE_BUY else (price_open - price_close)
-        return round(float(volume) * delta * 100000.0, 2)
+        return round(float(volume) * delta * (self.tick_value / 0.00001), 2)
 
     def orders_get(self):
         return list(self.orders)

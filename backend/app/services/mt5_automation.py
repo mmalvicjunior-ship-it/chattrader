@@ -100,6 +100,7 @@ def _build_agent_status(
             "daily_loss_limit_percent": settings.max_daily_loss_percent,
             "max_open_positions": settings.max_open_positions,
             "max_drawdown_percent": settings.max_drawdown_percent,
+            "demo_max_risk_usd": trading.DEMO_MAX_RISK_USD,
         },
         "performance": None,
         "open_positions": [],
@@ -261,6 +262,7 @@ def _get_status_impl(
             "daily_loss_limit_percent": settings.max_daily_loss_percent,
             "max_open_positions": settings.max_open_positions,
             "max_drawdown_percent": settings.max_drawdown_percent,
+            "demo_max_risk_usd": trading.DEMO_MAX_RISK_USD,
         },
         "performance": None,
         "open_positions": [],
@@ -573,7 +575,8 @@ def _preview_hash(preview: dict[str, Any]) -> str:
     fields = (
         "mode", "symbol", "side", "timeframe", "entry_type", "entry_price",
         "bid", "ask", "volume", "stop_loss", "take_profit", "risk_amount",
-        "target_risk_budget", "risk_currency", "signal_key", "candle_time",
+        "target_risk_budget", "risk_cap_usd", "risk_cap_applied", "risk_currency",
+        "signal_key", "candle_time",
         "client_order_id", "broker_login", "broker_server",
         "account_trade_mode_code", "magic",
     )
@@ -665,7 +668,8 @@ def _row_to_preview_public(row: Any, *, include_token: str | None = None) -> dic
     allowed = (
         "mode", "symbol", "side", "direction", "timeframe", "entry_type",
         "entry_price", "bid", "ask", "volume", "stop_loss", "take_profit",
-        "risk_amount", "estimated_risk", "target_risk_budget", "risk_currency",
+        "risk_amount", "estimated_risk", "target_risk_budget",
+        "risk_cap_usd", "risk_cap_applied", "risk_currency",
         "atr", "margin_estimate", "margin_estimate_source", "min_rr",
         "reason", "signal", "indicators", "signal_key", "candle_time",
         "candle_close_time_utc", "broker_time_offset_seconds", "magic",
@@ -881,14 +885,18 @@ def prepare_demo_order_preview(
         raise MT5TradingError("agent_invalid_result", "The local agent returned an invalid preview.")
     if preview.get("status") != "previewed":
         if preview.get("status") == "blocked":
-            return trading._json_safe({
+            blocked = {
                 "status": "blocked",
                 "reason": str(preview.get("reason") or preview.get("code") or "no_signal"),
                 "code": str(preview.get("code") or preview.get("reason") or "no_signal"),
                 "detail": str(preview.get("detail") or "No order preview prepared."),
                 "diagnostics": list(preview.get("diagnostics") or []),
                 "account": preview.get("account"),
-            })
+                "risk_cap_usd": preview.get("risk_cap_usd", trading.DEMO_MAX_RISK_USD),
+            }
+            if preview.get("details"):
+                blocked["details"] = trading._json_safe(preview["details"])
+            return trading._json_safe(blocked)
         raise MT5TradingError("agent_invalid_result", "The local agent returned an unusable preview.")
 
     preview = trading._json_safe(preview)

@@ -50,6 +50,7 @@ const state = {
   demoBusy: false,
   demoAction: null,
   demoPolling: null,
+  demoRefreshController: null,
   demoStatus: null,
   demoActivityCount: null,
   account: null,
@@ -3933,13 +3934,27 @@ function scheduleDemoPolling(status) {
 }
 
 async function refreshDemoStatus() {
+  // A cold Render instance can take longer than the 2s polling interval to
+  // answer; supersede the previous status poll instead of piling up requests.
+  if (state.demoRefreshController) {
+    state.demoRefreshController.abort();
+  }
+  const controller = new AbortController();
+  state.demoRefreshController = controller;
   try {
-    const status = await api.getDemoStatus();
+    const status = await api.getDemoStatus({ signal: controller.signal });
+    if (controller.signal.aborted) return;
     renderDemoStatus(status);
     scheduleDemoPolling(status.status);
+    setText("demo-error", "");
   } catch (error) {
+    if (error.message === "The request was cancelled.") return;
     setBadge("demo-status", "Unavailable", "error");
     setText("demo-error", `Demo simulation backend unavailable: ${error.message}`);
+  } finally {
+    if (state.demoRefreshController === controller) {
+      state.demoRefreshController = null;
+    }
   }
 }
 

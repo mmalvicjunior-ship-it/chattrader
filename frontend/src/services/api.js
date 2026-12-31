@@ -22,7 +22,15 @@ function clearCsrfToken() {
   rememberedCsrfToken = "";
 }
 
-export const API_TIMEOUT_MS = 8000;
+// Render's free-tier staging backend is a single worker that can sleep after
+// inactivity (cold starts take tens of seconds) and serves a burst of parallel
+// dashboard reads on sign-in. A short 8s budget aborted healthy responses
+// before the backend could answer, so ordinary API calls get a realistic
+// budget while still surfacing a genuine timeout instead of hiding it.
+export const API_TIMEOUT_MS = 30000;
+// Demo simulation status/lifecycle calls are the primary dashboard feedback
+// path; allow a full Render cold-start wake-up before declaring them failed.
+export const DEMO_SIMULATION_TIMEOUT_MS = 60000;
 // Explorer and comparison requests can fetch several independent public
 // snapshots. They need a longer budget than a single chart request.
 export const MARKET_INTELLIGENCE_TIMEOUT_MS = 60000;
@@ -661,23 +669,42 @@ export function updateBotSettings(settings, options = {}) {
 // Isolated Demo Simulation Mode. These endpoints use a separate demo-only
 // account and deterministic offline prices; they never touch live paper trading.
 export function getDemoStatus(options = {}) {
-  return requestJson("/api/demo/status", options);
+  return requestJson("/api/demo/status", {
+    timeoutMs: options.timeoutMs ?? DEMO_SIMULATION_TIMEOUT_MS,
+    ...options,
+  });
 }
 
 export function startDemo(options = {}) {
-  return requestJson("/api/demo/start", { method: "POST", ...options });
+  return requestJson("/api/demo/start", {
+    method: "POST",
+    timeoutMs: options.timeoutMs ?? DEMO_SIMULATION_TIMEOUT_MS,
+    ...options,
+  });
 }
 
 export function pauseDemo(options = {}) {
-  return requestJson("/api/demo/pause", { method: "POST", ...options });
+  return requestJson("/api/demo/pause", {
+    method: "POST",
+    timeoutMs: options.timeoutMs ?? DEMO_SIMULATION_TIMEOUT_MS,
+    ...options,
+  });
 }
 
 export function resumeDemo(options = {}) {
-  return requestJson("/api/demo/resume", { method: "POST", ...options });
+  return requestJson("/api/demo/resume", {
+    method: "POST",
+    timeoutMs: options.timeoutMs ?? DEMO_SIMULATION_TIMEOUT_MS,
+    ...options,
+  });
 }
 
 export function resetDemo(options = {}) {
-  return requestJson("/api/demo/reset", { method: "POST", ...options });
+  return requestJson("/api/demo/reset", {
+    method: "POST",
+    timeoutMs: options.timeoutMs ?? DEMO_SIMULATION_TIMEOUT_MS,
+    ...options,
+  });
 }
 
 // Authentication. The backend sets an HttpOnly session cookie and an API-scoped

@@ -399,7 +399,38 @@ test("multi-market chat questions use the longer market-data timeout", async () 
   }
 
   assert.ok(delays.includes(60000));
-  assert.ok(delays.includes(8000));
+  assert.ok(delays.includes(api.API_TIMEOUT_MS));
+});
+
+test("demo simulation endpoints allow cold starts but honour an explicit timeout", async () => {
+  const originalFetch = global.fetch;
+  const originalSetTimeout = global.setTimeout;
+  const delays = [];
+  global.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ status: "Stopped" }) });
+  global.setTimeout = (_fn, ms) => {
+    delays.push(ms);
+    return 1;
+  };
+
+  try {
+    await api.getDemoStatus();
+    await api.startDemo();
+    await api.pauseDemo();
+    await api.resumeDemo();
+    await api.resetDemo();
+    await api.getDemoStatus({ timeoutMs: 1234 });
+  } finally {
+    global.fetch = originalFetch;
+    global.setTimeout = originalSetTimeout;
+  }
+
+  assert.equal(delays.length, 6);
+  assert.deepEqual(
+    delays.slice(0, 5),
+    Array(5).fill(api.DEMO_SIMULATION_TIMEOUT_MS)
+  );
+  assert.equal(delays[5], 1234);
+  assert.ok(api.DEMO_SIMULATION_TIMEOUT_MS > api.API_TIMEOUT_MS);
 });
 
 test("Deriv integration helpers call the read-only status and test endpoints", async () => {

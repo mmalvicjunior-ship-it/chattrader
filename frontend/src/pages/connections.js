@@ -6,6 +6,7 @@
 // masked identity — secrets are never kept, and no provider can trade from here.
 
 import {
+  API_TIMEOUT_MS,
   activateProviderAccount,
   connectProviderAccount,
   disconnectProviderAccount,
@@ -1113,7 +1114,7 @@ function applyAccountPayload(payload) {
 
 async function refreshAccountConnections(feedbackText = "") {
   try {
-    const payload = await getAccountConnections({ timeoutMs: 8000 });
+    const payload = await getAccountConnections({ timeoutMs: API_TIMEOUT_MS });
     applyAccountPayload(payload);
   } catch (error) {
     accountConnectionsError = error;
@@ -1276,9 +1277,9 @@ async function startPaymentCheckout() {
         amount_cents: amountCents,
         currency,
       },
-      { timeoutMs: 8000 }
+      { timeoutMs: API_TIMEOUT_MS }
     );
-    const initiated = await initiatePaymentTransaction(transaction.reference, { timeoutMs: 8000 });
+    const initiated = await initiatePaymentTransaction(transaction.reference, { timeoutMs: API_TIMEOUT_MS });
     const hostedUrl =
       typeof initiated?.checkout_url === "string" && /^https:\/\//i.test(initiated.checkout_url)
         ? initiated.checkout_url
@@ -1390,7 +1391,7 @@ function renderPaymentTransactions(transactions) {
       actions.append(
         paymentActionButton("Cancel", () =>
           runPaymentAction(
-            () => cancelPaymentTransaction(reference, { timeoutMs: 8000 }),
+            () => cancelPaymentTransaction(reference, { timeoutMs: API_TIMEOUT_MS }),
             `${reference} cancelled. No money moved.`
           )
         )
@@ -1403,7 +1404,7 @@ function renderPaymentTransactions(transactions) {
           actions.append(
             paymentActionButton("Check status", () =>
               runPaymentAction(
-                () => checkPaymentTransactionStatus(reference, { timeoutMs: 8000 }),
+                () => checkPaymentTransactionStatus(reference, { timeoutMs: API_TIMEOUT_MS }),
                 `${reference} status refreshed from the sandbox provider. This check moved no money.`
               )
             )
@@ -1412,7 +1413,7 @@ function renderPaymentTransactions(transactions) {
         actions.append(
           paymentActionButton("Sandbox: succeed", () =>
             runPaymentAction(
-              () => mockConfirmPaymentTransaction(reference, "successful", { timeoutMs: 8000 }),
+              () => mockConfirmPaymentTransaction(reference, "successful", { timeoutMs: API_TIMEOUT_MS }),
               `${reference} marked successful (sandbox mock only).`
             )
           ),
@@ -1422,7 +1423,7 @@ function renderPaymentTransactions(transactions) {
                 mockConfirmPaymentTransaction(
                   reference,
                   cardMethod ? "declined" : "failed",
-                  { timeoutMs: 8000 }
+                  { timeoutMs: API_TIMEOUT_MS }
                 ),
               `${reference} marked failed (sandbox mock only).`
             )
@@ -1442,7 +1443,7 @@ function renderPaymentTransactions(transactions) {
                   amount_cents: Number(transaction?.amount_cents),
                   currency: String(transaction?.currency || ""),
                 },
-                { timeoutMs: 8000 }
+                { timeoutMs: API_TIMEOUT_MS }
               ),
             `A new pending ${PAYMENT_METHOD_LABELS[method]} attempt was created.`
           )
@@ -1458,7 +1459,7 @@ function renderPaymentTransactions(transactions) {
       actions.append(
         paymentActionButton("Request refund", () =>
           runPaymentAction(
-            () => requestPaymentRefund(reference, { timeoutMs: 8000 }),
+            () => requestPaymentRefund(reference, { timeoutMs: API_TIMEOUT_MS }),
             `Refund requested for ${reference} — its status is tracked separately.`
           )
         )
@@ -1468,13 +1469,13 @@ function renderPaymentTransactions(transactions) {
       actions.append(
         paymentActionButton("Sandbox: refund succeeds", () =>
           runPaymentAction(
-            () => mockConfirmPaymentRefund(reference, "successful", { timeoutMs: 8000 }),
+            () => mockConfirmPaymentRefund(reference, "successful", { timeoutMs: API_TIMEOUT_MS }),
             `Refund for ${reference} marked successful (sandbox mock only).`
           )
         ),
         paymentActionButton("Sandbox: refund fails", () =>
           runPaymentAction(
-            () => mockConfirmPaymentRefund(reference, "failed", { timeoutMs: 8000 }),
+            () => mockConfirmPaymentRefund(reference, "failed", { timeoutMs: API_TIMEOUT_MS }),
             `Refund for ${reference} marked failed (sandbox mock only).`
           )
         )
@@ -1487,7 +1488,7 @@ function renderPaymentTransactions(transactions) {
 
 async function refreshPaymentHistory() {
   try {
-    const history = await getPaymentTransactions({ timeoutMs: 8000 });
+    const history = await getPaymentTransactions({ timeoutMs: API_TIMEOUT_MS });
     renderPaymentTransactions(history?.transactions);
   } catch {
     // Keep the static history copy; signed-out or offline panels stay honest.
@@ -1565,7 +1566,7 @@ async function refreshPaymentCapabilities() {
     document.getElementById("ecocash-capability-status");
   if (!status) return;
   try {
-    const payload = await getPaymentCapabilities({ timeoutMs: 8000 });
+    const payload = await getPaymentCapabilities({ timeoutMs: API_TIMEOUT_MS });
     const providers = Array.isArray(payload?.providers) ? payload.providers : [];
     const known = providers.filter(
       (item) => item?.id === "ecocash" || item?.id === "card_gateway"
@@ -1614,9 +1615,9 @@ let withdrawalState = { capabilities: null, balance: null, requests: [] };
 
 async function refreshWithdrawals() {
   try {
-    const caps = await getWithdrawalCapabilities({ timeoutMs: 8000 });
-    const balance = await getWithdrawableBalance({ timeoutMs: 8000 });
-    const list = await getWithdrawalRequests({ timeoutMs: 8000 });
+    const caps = await getWithdrawalCapabilities({ timeoutMs: API_TIMEOUT_MS });
+    const balance = await getWithdrawableBalance({ timeoutMs: API_TIMEOUT_MS });
+    const list = await getWithdrawalRequests({ timeoutMs: API_TIMEOUT_MS });
     withdrawalState = {
       capabilities: caps,
       balance: balance,
@@ -1692,7 +1693,7 @@ async function submitWithdrawalRequest() {
   };
   setStatusNode("withdrawal-feedback", "Working…");
   try {
-    await createWithdrawalRequest(payload, { timeoutMs: 8000 });
+    await createWithdrawalRequest(payload, { timeoutMs: API_TIMEOUT_MS });
     setStatusNode("withdrawal-feedback", `${payload.method} withdrawal requested. It is pending provider approval and no payout was sent.`);
     await refreshWithdrawals();
   } catch (error) {
@@ -1746,7 +1747,7 @@ function renderWithdrawalRequests(requests) {
 
 async function loadWithdrawalAudit(requestId) {
   try {
-    const audit = await getWithdrawalAudit(requestId, { timeoutMs: 8000 });
+    const audit = await getWithdrawalAudit(requestId, { timeoutMs: API_TIMEOUT_MS });
     const container = document.getElementById("withdrawal-requests");
     if (!container) return;
     const note = document.createElement("p");

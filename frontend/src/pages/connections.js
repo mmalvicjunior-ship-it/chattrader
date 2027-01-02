@@ -3053,7 +3053,7 @@ function renderDerivDemoTradingSection() {
   const stop = derivDemoNumberField("Stop loss ratio", "deriv-demo-sl-input", settings.stop_loss_ratio ?? 0.5, 0.05, 0.01, 2);
   const take = derivDemoNumberField("Take profit ratio", "deriv-demo-tp-input", settings.take_profit_ratio ?? 1, 0.05, 0.01, 2);
   const cycle = derivDemoNumberField("Cycle seconds", "deriv-demo-cycle-input", settings.cycle_seconds ?? 20, 1, 10, 120);
-  settingsGrid.append(symbolField.label, stake.label, stop.label, take.label, cycle.label);
+  settingsGrid.append(symbolField, stake.label, stop.label, take.label, cycle.label);
   wrap.append(settingsGrid);
 
   const controlRow = make("div", "account-connection-actions");

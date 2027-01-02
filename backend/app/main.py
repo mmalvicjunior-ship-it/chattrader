@@ -147,6 +147,7 @@ async def _auth_response_no_store(request: Request, call_next):
         or path.startswith("/api/onboarding")
         or path.startswith("/api/payment-profiles")
         or path.startswith("/api/mt5-trading")
+        or path.startswith("/api/deriv-trading")
         or path.startswith("/api/mt5-agent")
         or path.startswith("/api/withdrawals")
     ):

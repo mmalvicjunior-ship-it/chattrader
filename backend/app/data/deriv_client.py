@@ -1,12 +1,15 @@
-"""Free, read-only Deriv public market-data client.
+"""Deriv official API client: public read-only market data + REST auth helpers.
 
-Official docs: https://developers.deriv.com/docs/intro/api-overview/
+Official docs: https://developers.deriv.com/llms.txt
 Public endpoint: wss://api.derivws.com/trading/v1/options/ws/public
+REST base: https://api.derivws.com
 
-This module never authenticates, connects to a brokerage account, requests a
-token, or sends an order. It implements only the documented ``ticks_history``
-market-data call using the Python standard library so no paid or extra
-dependency is required.
+Public candle/tick/instrument calls are unauthenticated and never accept a
+token. Authenticated account recognition uses the documented REST
+``GET /trading/v1/options/accounts`` and OTP-URL flow (Bearer OAuth2 or PAT
+with ``Deriv-App-ID``); no legacy ``authorize`` WebSocket handshake is used.
+All network I/O uses the Python standard library so no extra dependency is
+required. Trading execution lives in ``app.services.deriv_trading``.
 """
 
 from __future__ import annotations
@@ -26,11 +29,17 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 import pandas as pd
 
+DERIV_REST_BASE_URL = "https://api.derivws.com"
+DERIV_ACCOUNTS_URL = f"{DERIV_REST_BASE_URL}/trading/v1/options/accounts"
 DERIV_PUBLIC_WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
+DERIV_DEMO_WS_PATH = "/trading/v1/options/ws/demo"
+DERIV_REAL_WS_PATH = "/trading/v1/options/ws/real"
 PROBE_SYMBOL = "R_50"
 PROBE_INTERVAL = "1d"
 PROBE_RANGE = "1d"
@@ -142,13 +151,172 @@ def _error_message(payload: dict[str, Any]) -> str:
     code = str(error.get("code") or error.get("message") or "").lower()
     if "rate" in code or "limit" in code:
         return "Provider rate limit reached."
+    if "token" in code or "unauthorized" in code or "auth" in code:
+        return "Provider rejected the credential."
+    if "permission" in code or "scope" in code or "forbidden" in code:
+        return "Provider credential lacks the required permission."
+    if "insufficient" in code or "balance" in code:
+        return "Provider account has insufficient balance."
     if "symbol" in code or "contract" in code:
         return "Provider does not recognise that symbol."
     if "validation" in code or "invalid" in code or "input" in code:
         return "Provider rejected the request."
-    if "closed" in code:
+    if "closed" in code or "suspended" in code:
         return "Provider market is currently closed."
     return "Provider rejected the request."
+
+
+def _rest_json(
+    method: str,
+    path: str,
+    *,
+    token: str,
+    app_id: str | None = None,
+    timeout: float | None = None,
+    opener: Any | None = None,
+) -> dict[str, Any]:
+    """One documented REST request with Bearer auth (and App ID for PATs)."""
+    url = path if path.startswith("https://") else f"{DERIV_REST_BASE_URL}{path}"
+    if not url.startswith(f"{DERIV_REST_BASE_URL}/"):
+        raise DerivError("Provider endpoint is not valid.")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    if app_id:
+        headers["Deriv-App-ID"] = app_id
+    if method == "POST":
+        headers["Content-Type"] = "application/json"
+    request = Request(url, method=method, headers=headers, data=b"{}" if method == "POST" else None)
+    try:
+        if opener is not None:
+            response = opener(request, timeout=timeout or _timeout())
+        else:
+            with urlopen(request, timeout=timeout or _timeout()) as opened:
+                return _parse_rest_body(opened.read())
+        return _parse_rest_body(response.read())
+    except HTTPError as error:
+        try:
+            _parse_rest_body(error.read())
+        except DerivError:
+            pass
+        status = int(getattr(error, "code", 0) or 0)
+        if status == 401:
+            raise DerivError("Provider rejected the credential.") from None
+        if status == 403:
+            raise DerivError("Provider credential lacks the required permission.") from None
+        if status == 429:
+            raise DerivError("Provider rate limit reached.") from None
+        raise DerivError("Provider rejected the request.") from None
+    except (socket.timeout, TimeoutError) as error:
+        raise DerivError("Provider request timed out.") from error
+    except (URLError, OSError, ssl.SSLError) as error:
+        raise DerivError("Provider network error.") from error
+
+
+def _parse_rest_body(raw: bytes) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as error:
+        raise DerivError("Provider response could not be parsed.") from error
+    if not isinstance(parsed, dict):
+        raise DerivError("Provider response could not be parsed.")
+    errors = parsed.get("errors")
+    if isinstance(errors, list) and errors:
+        first = errors[0] if isinstance(errors[0], dict) else {}
+        message = str(first.get("code") or first.get("message") or "").lower()
+        if "token" in message or "unauthorized" in message:
+            raise DerivError("Provider rejected the credential.")
+        if "permission" in message or "scope" in message or "forbidden" in message:
+            raise DerivError("Provider credential lacks the required permission.")
+        if "rate" in message or "limit" in message:
+            raise DerivError("Provider rate limit reached.")
+        raise DerivError("Provider rejected the request.")
+    return parsed
+
+
+def validate_deriv_token(token: str, *, app_id: str | None = None) -> str:
+    """Validate a PAT/OAuth Bearer token without ever echoing it."""
+    text = str(token or "").strip()
+    if not text or len(text) > 512 or any(ch.isspace() or ord(ch) < 0x20 for ch in text):
+        raise DerivError("Enter a valid Deriv API token.")
+    if app_id is not None and app_id:
+        app = str(app_id).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", app):
+            raise DerivError("Enter a valid Deriv App ID.")
+    return text
+
+
+def rest_get_accounts(
+    token: str,
+    *,
+    app_id: str | None = None,
+    opener: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Call GET /trading/v1/options/accounts (trade scope required)."""
+    validate_deriv_token(token, app_id=app_id)
+    payload = _rest_json("GET", DERIV_ACCOUNTS_URL, token=token, app_id=app_id, opener=opener)
+    data = payload.get("data")
+    if not isinstance(data, list):
+        raise DerivError("Provider response could not be parsed.")
+    accounts: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        account_id = str(item.get("account_id") or "").strip()
+        account_type = str(item.get("account_type") or "").strip().lower()
+        if not account_id or account_type not in {"demo", "real"}:
+            continue
+        accounts.append(
+            {
+                "account_id": account_id,
+                "account_type": account_type,
+                "currency": str(item.get("currency") or "").strip() or None,
+                "balance": item.get("balance"),
+                "status": str(item.get("status") or "").strip() or None,
+                "group": str(item.get("group") or "").strip() or None,
+            }
+        )
+    return accounts
+
+
+def validate_demo_otp_url(url: str) -> str:
+    """Require a genuine authenticated Deriv DEMO OTP WebSocket URL."""
+    parsed = urlparse(str(url or ""))
+    if parsed.path == DERIV_REAL_WS_PATH or DERIV_REAL_WS_PATH in parsed.path:
+        raise DerivError("Real-money trading sessions are disabled.")
+    if (
+        parsed.scheme != "wss"
+        or parsed.hostname != "api.derivws.com"
+        or parsed.path != DERIV_DEMO_WS_PATH
+        or not parsed.query
+        or "otp=" not in parsed.query
+    ):
+        raise DerivError("Deriv did not issue a demo trading session.")
+    return str(url)
+
+
+def rest_request_otp(
+    token: str,
+    account_id: str,
+    *,
+    app_id: str | None = None,
+    opener: Any | None = None,
+) -> str:
+    """Exchange a trade-scoped Bearer token for a one-time demo WS URL."""
+    validate_deriv_token(token, app_id=app_id)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(account_id or "")):
+        raise DerivError("Provider does not recognise that account.")
+    payload = _rest_json(
+        "POST",
+        f"{DERIV_ACCOUNTS_URL}/{account_id}/otp",
+        token=token,
+        app_id=app_id,
+        opener=opener,
+    )
+    data = payload.get("data")
+    url = str(data.get("url") or "") if isinstance(data, dict) else ""
+    return validate_demo_otp_url(url)
 
 
 class _MiniWebSocket:
@@ -161,7 +329,9 @@ class _MiniWebSocket:
         self.host = parsed.hostname
         self.use_tls = parsed.scheme == "wss"
         self.port = parsed.port or (443 if self.use_tls else 80)
-        self.path = parsed.path or "/"
+        # Keep the query string: authenticated OTP WebSocket URLs carry the
+        # one-time token in ``?otp=...`` and must be sent verbatim on connect.
+        self.path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
         self.timeout = timeout
         self.persistent = persistent
         # A subscription socket must not expire after the handshake timeout;
@@ -810,50 +980,125 @@ def describe_live_stream() -> dict[str, Any]:
     }
 
 
-def authorize_account(api_token: str, *, request_fn: Any | None = None) -> dict[str, Any]:
-    """Verify a user-supplied Deriv token with the documented ``authorize`` call.
-
-    The token is used once, in memory only: it is never logged, persisted or
-    returned. Only account-recognition fields (loginid, currency, landing
-    company, virtual/demo flag) are returned; email, balances and every
-    trading/payment scope remain unused. Callers must prompt for a token
-    created with the read-only scope only.
-    """
-    token = str(api_token or "").strip()
-    if not token or len(token) > 256 or any(ch.isspace() or ord(ch) < 0x20 for ch in token):
-        raise DerivError("Enter a valid Deriv API token with read-only scope.")
-    request = request_fn or _request
-    response = request({"authorize": token})
+def active_symbols(*, request_fn: Any | None = None) -> list[dict[str, Any]]:
+    """Discover currently tradable Deriv instruments from the public WS."""
+    response = (request_fn or _request)({"active_symbols": "brief"})
     if not isinstance(response, dict):
         raise DerivError("Provider response could not be parsed.")
     if response.get("error") or response.get("msg_type") == "error":
         raise DerivError(_error_message(response))
-    authorization = response.get("authorize")
-    if not isinstance(authorization, dict):
-        raise DerivError("Provider rejected the request.")
-    loginid = str(authorization.get("loginid") or "").strip()
-    if not loginid:
-        raise DerivError("Provider rejected the request.")
-    raw_virtual = authorization.get("is_virtual")
-    if isinstance(raw_virtual, bool):
-        is_virtual: bool | None = raw_virtual
-    elif isinstance(raw_virtual, (int, float)):
-        is_virtual = int(raw_virtual) == 1
-    elif loginid.upper().startswith("VRTC"):
-        is_virtual = True
-    elif loginid.upper().startswith("CR") or loginid.upper().startswith("MF"):
-        is_virtual = False
+    symbols = response.get("active_symbols")
+    if not isinstance(symbols, list):
+        raise DerivError("Provider response could not be parsed.")
+    result: list[dict[str, Any]] = []
+    for item in symbols:
+        if not isinstance(item, dict):
+            continue
+        symbol = str(item.get("underlying_symbol") or "").strip()
+        if not _SYMBOL_PATTERN.fullmatch(symbol):
+            continue
+        if int(item.get("exchange_is_open") or 0) != 1 or int(item.get("is_trading_suspended") or 0) != 0:
+            continue
+        try:
+            pip_size = float(item.get("pip_size") or 0)
+        except (TypeError, ValueError):
+            pip_size = 0.0
+        result.append(
+            {
+                "symbol": symbol,
+                "name": str(item.get("underlying_symbol_name") or symbol),
+                "market": str(item.get("market") or ""),
+                "submarket": str(item.get("submarket") or ""),
+                "subgroup": str(item.get("subgroup") or ""),
+                "pip_size": pip_size if math.isfinite(pip_size) and pip_size > 0 else None,
+            }
+        )
+    return sorted(result, key=lambda row: row["symbol"])
+
+
+def contracts_for(symbol: str, *, request_fn: Any | None = None) -> list[dict[str, Any]]:
+    """Return documented available contract parameters for one symbol."""
+    if not _SYMBOL_PATTERN.fullmatch(symbol or ""):
+        raise DerivError("Provider does not recognise that symbol.")
+    response = (request_fn or _request)({"contracts_for": symbol})
+    if not isinstance(response, dict):
+        raise DerivError("Provider response could not be parsed.")
+    if response.get("error") or response.get("msg_type") == "error":
+        raise DerivError(_error_message(response))
+    section = response.get("contracts_for")
+    available = section.get("available") if isinstance(section, dict) else None
+    return [item for item in available if isinstance(item, dict)] if isinstance(available, list) else []
+
+
+def latest_public_tick(symbol: str, *, request_fn: Any | None = None) -> dict[str, Any]:
+    """Fetch one public spot tick without subscribing."""
+    if not _SYMBOL_PATTERN.fullmatch(symbol or ""):
+        raise DerivError("Provider does not recognise that symbol.")
+    response = (request_fn or _request)(
+        {
+            "ticks_history": symbol,
+            "count": 1,
+            "end": "latest",
+            "style": "ticks",
+        }
+    )
+    if not isinstance(response, dict):
+        raise DerivError("Provider response could not be parsed.")
+    if response.get("error") or response.get("msg_type") == "error":
+        raise DerivError(_error_message(response))
+    ticks = response.get("history") or {}
+    prices = ticks.get("prices") if isinstance(ticks, dict) else None
+    times = ticks.get("times") if isinstance(ticks, dict) else None
+    if not isinstance(prices, list) or not isinstance(times, list) or not prices or not times:
+        raise DerivError("Provider returned no current quote.")
+    try:
+        epoch = int(times[-1])
+        quote = float(prices[-1])
+    except (TypeError, ValueError) as error:
+        raise DerivError("Provider returned an invalid quote.") from error
+    if epoch <= 0 or not math.isfinite(quote) or quote <= 0:
+        raise DerivError("Provider returned an invalid quote.")
+    return {
+        "symbol": symbol,
+        "epoch": epoch,
+        "quote": quote,
+        "age_seconds": max(0.0, time.time() - epoch),
+        "received_at": _timestamp(),
+    }
+
+
+def authorize_account(
+    api_token: str,
+    *,
+    request_fn: Any | None = None,
+    app_id: str | None = None,
+    opener: Any | None = None,
+) -> dict[str, Any]:
+    """Recognize a Deriv account using the current documented REST API.
+
+    ``GET /trading/v1/options/accounts`` replaces the retired public-WebSocket
+    ``authorize`` handshake. The token is used once, in memory only: it is never
+    logged, persisted or returned. Only masked-recognition fields (account ID,
+    currency, account type) are returned; balances are discarded in-process.
+    """
+    token = validate_deriv_token(api_token, app_id=app_id)
+    if request_fn is not None:
+        payload = request_fn(token)
     else:
-        is_virtual = None
+        payload = {"data": rest_get_accounts(token, app_id=app_id, opener=opener)}
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list) or not data:
+        raise DerivError("Provider did not return any recognized accounts.")
+    chosen = next((item for item in data if item.get("account_type") == "demo"), data[0])
+    loginid = str(chosen.get("account_id") or "").strip()
+    if not loginid or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", loginid):
+        raise DerivError("Provider rejected the request.")
+    account_type = str(chosen.get("account_type") or "").strip().lower()
     return {
         "loginid": loginid,
-        "currency": str(authorization.get("currency") or "").strip() or None,
-        "company": str(
-            authorization.get("landing_company_name")
-            or authorization.get("landing_company_fullname")
-            or ""
-        ).strip(),
-        "is_virtual": is_virtual,
+        "currency": str(chosen.get("currency") or "").strip() or None,
+        "company": str(chosen.get("group") or "Deriv"),
+        "is_virtual": True if account_type == "demo" else False if account_type == "real" else None,
     }
 
 

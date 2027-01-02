@@ -28,6 +28,7 @@ from app.api import bot as bot_api
 from app.api import chat as chat_api
 from app.api import comparison as comparison_api
 from app.api import demo as demo_api
+from app.api import deriv_trading as deriv_trading_api
 from app.api import health as health_api
 from app.api import integrations as integrations_api
 from app.api import live as live_api
@@ -40,6 +41,7 @@ from app.api import payment_profiles as payment_profiles_api
 from app.api import payments as payments_api
 from app.api import withdrawals as withdrawals_api
 from app.services.bot_trading import bot as legacy_bot
+from app.services.deriv_trading import shutdown_deriv_demo_services
 from app.services.database import using_postgres
 from app.services.demo_simulation import demo_simulation as legacy_demo_simulation
 from app.services.paper_storage import ensure_schema_initialized
@@ -73,6 +75,7 @@ async def lifespan(_app: FastAPI):
         failures: list[tuple[str, Exception]] = []
         shutdown_steps: list[tuple[str, object]] = [
             ("per-user workers", shutdown_user_services),
+            ("deriv demo workers", shutdown_deriv_demo_services),
         ]
         # The legacy singletons are SQLite-backed compatibility objects. When
         # PostgreSQL is active they were never used to serve requests, so shut
@@ -183,6 +186,7 @@ app.include_router(paper_api.router)
 app.include_router(bot_api.router)
 app.include_router(demo_api.router)
 app.include_router(mt5_trading_api.router)
+app.include_router(deriv_trading_api.router)
 app.include_router(mt5_agent_api.router)
 app.include_router(withdrawals_api.router)
 

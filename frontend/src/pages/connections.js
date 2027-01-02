@@ -12,6 +12,20 @@ import {
   disconnectProviderAccount,
   getAccountConnections,
   getDerivIntegrationStatus,
+  getDerivTradingStatus,
+  getDerivTradingInstruments,
+  getDerivTradingQuote,
+  connectDerivDemoTrading,
+  disconnectDerivDemoTrading,
+  updateDerivDemoSettings,
+  startDerivDemoTrading,
+  stopDerivDemoTrading,
+  emergencyStopDerivDemoTrading,
+  clearDerivDemoEmergencyStop,
+  syncDerivDemoTrading,
+  closeDerivDemoContract,
+  updateDerivDemoLimitOrders,
+  runDerivDemoCycle,
   cancelPaymentTransaction,
   checkPaymentTransactionStatus,
   createPaymentTransaction,
@@ -171,34 +185,34 @@ export const PLATFORMS = [
     category: "Forex & CFD",
     logo: "./assets/platforms/deriv.ico",
     logoSource: "https://deriv.com/",
-    description: "Online trading provider whose free public WebSocket market-data endpoint supplies read-only historical candles and public tick updates to Chattrader.",
+    description: "Online trading provider whose free public WebSocket market-data endpoint supplies read-only historical candles and public tick updates to Chattrader, with an optional DEMO-only automated trading engine.",
     markets: ["Synthetic indices", "Forex", "Indices", "Commodities", "Crypto"],
     website: "https://deriv.com/",
     docs: "https://developers.deriv.com/docs/data/ticks-history/",
     demoUrl: "https://developers.deriv.com/docs/intro/api-overview",
     demo: true,
-    demoNote: "Official documentation states users receive a default demo account and documents demo-balance reset workflows. Public market data uses no account; optional recognition below can recognize your Deriv login read-only.",
-    api: "Official public WebSocket ticks_history and ticks calls return validated historical OHLC candles and live quotes with no authentication, token, app registration, or brokerage account. Separately, the documented authorize call can recognize an existing account from a read-only-scope token.",
-    apiLabel: "Implemented public WebSocket (read-only)",
-    readOnly: "Yes — public market data uses only public calls, and optional account recognition uses only the documented authorize call. No order, balance, deposit, withdrawal, or leverage endpoint is used.",
-    compatibility: "High — implemented, rate-limit paced and verified against the free public market-data endpoint.",
+    demoNote: "Official documentation states users receive a default demo account and documents demo-balance reset workflows. Public market data uses no account; optional DEMO-only automated trading uses an encrypted trade-scoped token and refuses real accounts.",
+    api: "Official public WebSocket ticks_history and ticks calls return validated historical OHLC candles and live quotes with no authentication, token, app registration, or brokerage account. Separately, documented REST accounts/OTP calls and the demo WebSocket support DEMO-only proposal, buy, sell, balance, portfolio and history operations; optional account recognition uses a read-only-scope token.",
+    apiLabel: "Implemented public WebSocket + DEMO-only trading API",
+    readOnly: "Yes — public market data uses only public calls, and optional account recognition uses only the documented authorize call. Public market data path: No brokerage account, token, password, order, deposit or withdrawal is used. DEMO automated trading is separate, encrypted server-side and capped at $10 stake; paid-account execution is disabled.",
+    compatibility: "High — implemented, rate-limit paced and verified against the free public market-data endpoint; DEMO-only automated trading is isolated from Demo Simulation and Paper Trading.",
     status: "Supported",
     readiness: 5,
     integration: "deriv",
-    integrationNote: "Read-only market data implemented · optional read-only account recognition · no trading access",
-    integrationSummary: "Deriv public market data",
+    integrationNote: "Read-only market data implemented · optional read-only account recognition · DEMO-only automated trading (paid execution disabled)",
+    integrationSummary: "Deriv public market data + DEMO execution",
     timeframes: ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk", "1mo"],
-    overview: "Deriv publishes a free public WebSocket endpoint for market data. Chattrader uses it for a curated set of Deriv-facing symbols, with strict candle validation, source attribution, short-lived caching and Yahoo Finance or labelled demo fallback. Validated ticks update only the chart's current candle; indicators stay on completed historical candles. The connection badge reflects real requests only. No credential is needed for market data; optional account recognition below uses a read-only-scope token once to authorize and then discards it.",
-    methods: ["Public WebSocket ticks_history", "Public WebSocket tick subscription", "Historical OHLC and live tick validation", "Cached and paced requests", "Yahoo Finance / labelled demo fallback"],
+    overview: "Deriv publishes a free public WebSocket endpoint for market data. Chattrader uses it for a curated set of Deriv-facing symbols, with strict candle validation, source attribution, short-lived caching and Yahoo Finance or labelled demo fallback. Validated ticks update only the chart's current candle; indicators stay on completed historical candles. The connection badge reflects real requests only. No credential is needed for market data; optional account recognition below uses a read-only-scope token once to authorize and then discards it. A separate Deriv DEMO automated trading panel connects to an official demo account using REST/OTP and the demo WebSocket, with encrypted server-side credentials, duplicate-order protection, emergency stop and broker-confirmed balances.",
+    methods: ["Public WebSocket ticks_history", "Public WebSocket tick subscription", "Historical OHLC and live tick validation", "Cached and paced requests", "Yahoo Finance / labelled demo fallback", "Official REST accounts/OTP DEMO session", "DEMO-only proposal/buy/sell, sync and emergency stop"],
     limitations: [
       "Only approved Deriv-facing symbols are enabled; existing stocks and forex pairs keep their established behaviour.",
       "Deriv candles do not include volume, so volume indicators are unavailable for these feeds.",
       "Weekly and monthly candles are aggregated locally from complete daily Deriv candles and do not receive tick updates.",
       "Unauthenticated WebSocket calls are documented at 220 requests per minute; Chattrader caches, paces and reuses one stream per browser socket.",
-      "No brokerage account, token, password, order, deposit or withdrawal is used. Optional existing-account recognition below is separate: a read-only token is used once to authorize, then discarded.",
+      "Optional existing-account recognition below uses a read-only token once to authorize, then discards it. The separate DEMO trading panel stores an encrypted trade-scoped token server-side, refuses real accounts and never exposes the credential; paid-account execution is disabled.",
     ],
-    retrieve: ["Validated historical OHLC candles", "Native 1m to 1d candles", "Validated public live ticks for the current candle", "Locally aggregated weekly/monthly candles", "Last verified request status for this server process"],
-    development: ["Public endpoint request/response handling", "Strict OHLC and timestamp validation", "Rate-limit pacing and short-lived cache", "Provider attribution and honest fallback labelling", "Bounded live socket lifecycle and stale detection"],
+    retrieve: ["Validated historical OHLC candles", "Native 1m to 1d candles", "Validated public live ticks for the current candle", "Locally aggregated weekly/monthly candles", "Last verified request status for this server process", "Broker-confirmed DEMO balance, positions and history when connected"],
+    development: ["Public endpoint request/response handling", "Strict OHLC and timestamp validation", "Rate-limit pacing and short-lived cache", "Provider attribution and honest fallback labelling", "Bounded live socket lifecycle and stale detection", "Encrypted credentials, OTP demo sessions, deduplication, reconciliation and emergency stop"],
   },
   {
     id: "kraken",
@@ -2840,6 +2854,7 @@ function renderDetails(platform, container) {
 
   container.append(renderConnectionStatus(platform));
   container.append(renderAccountConnectionSection(platform));
+  if (platform.id === "deriv") container.append(renderDerivDemoTradingSection());
 
   const grid = make("div", "detail-grid");
   const methods = section("Integration methods");
@@ -2894,6 +2909,315 @@ function renderDetails(platform, container) {
   container.append(source);
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Deriv DEMO automated trading controls (official REST/OTP + demo WebSocket).
+// Real-money accounts and live execution are disabled server-side. Secrets are
+// typed into a password field, submitted once over the authenticated/CSRF
+// session, and cleared immediately from the DOM — never stored in the browser.
+// ─────────────────────────────────────────────────────────────────────────────
+
+let derivDemoStatus = null;
+let derivDemoBusy = false;
+let derivDemoFeedback = "";
+let derivDemoInstruments = [];
+
+function derivDemoMessage(error) {
+  const message = String(error?.message || "").trim();
+  return message || "Deriv demo request failed. Check your connection and try again.";
+}
+
+function derivDemoButton(label, action, className = "button button-ghost", disabled = false) {
+  const button = make("button", className, label);
+  button.type = "button";
+  button.dataset.derivDemoAction = action;
+  button.disabled = disabled || derivDemoBusy;
+  return button;
+}
+
+function derivDemoNumberField(labelText, id, value, step, min, max) {
+  const label = make("label", "account-secret-field");
+  label.append(make("span", "", labelText));
+  const input = make("input", "account-secret-input");
+  input.id = id;
+  input.type = "number";
+  input.step = String(step);
+  input.min = String(min);
+  input.max = String(max);
+  input.value = String(value);
+  input.autocomplete = "off";
+  label.append(input);
+  return { label, input };
+}
+
+function derivDemoFieldValue(id, fallback) {
+  const node = document.getElementById(id);
+  if (!node) return fallback;
+  const parsed = Number(node.value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function renderDerivDemoTradingSection() {
+  const wrap = make("section", "detail-section connection-status-section deriv-demo-trading-section");
+  wrap.id = "deriv-demo-trading-section";
+  wrap.append(make("h3", "", "Deriv DEMO automated trading"));
+
+  const banner = make("p", "fine-print");
+  banner.textContent =
+    "Official Deriv API · DEMO accounts only (real-money execution is disabled) · server-side $10 stake cap · Demo Simulation and Paper Trading stay separate. Your trade-scoped token is encrypted on the server and never returned to the browser.";
+  wrap.append(banner);
+
+  const status = derivDemoStatus || {
+    connected: false,
+    connection_state: "disconnected",
+    engine_state: "idle",
+    emergency_stop: false,
+    running: false,
+    demo_only: true,
+    live_trading_enabled: false,
+    last_error: null,
+    positions: [],
+    settings: {},
+    recent_events: [],
+  };
+  const badgeClass = status.emergency_stop
+    ? "connection-status-unavailable"
+    : status.connected
+      ? "connection-status-connected"
+      : "connection-status-not-tested";
+  const badgeLabel = status.emergency_stop
+    ? "Emergency stop"
+    : status.connected
+      ? status.engine_state === "running"
+        ? "Connected · running (DEMO)"
+        : "Connected · paused (DEMO)"
+      : "Not connected (DEMO)";
+  wrap.append(make("span", `connection-status-badge ${badgeClass}`, badgeLabel));
+
+  const facts = make("dl", "connection-facts");
+  addConnectionFact(facts, "Connection", status.connection_state || "disconnected", "deriv-demo-connection-state");
+  addConnectionFact(facts, "Engine", status.engine_state || "idle", "deriv-demo-engine-state");
+  addConnectionFact(facts, "Account", status.masked_identifier || "None", "deriv-demo-account");
+  addConnectionFact(
+    facts,
+    "Demo balance",
+    status.balance == null ? "Sync to load" : `${status.balance.toFixed(2)} ${status.currency || "USD"}`,
+    "deriv-demo-balance"
+  );
+  addConnectionFact(facts, "Last error", status.last_error || "None", "deriv-demo-last-error");
+  addConnectionFact(facts, "Real-money execution", "Disabled", "deriv-demo-real-policy");
+  wrap.append(facts);
+
+  const feedback = make("p", "account-connection-feedback", derivDemoFeedback);
+  feedback.id = "deriv-demo-feedback";
+  feedback.setAttribute("aria-live", "polite");
+  wrap.append(feedback);
+
+  const tokenLabel = make("label", "account-secret-field");
+  tokenLabel.append(make("span", "", "Deriv API token (trade scope, DEMO account only)"));
+  const tokenInput = make("input", "account-secret-input deriv-demo-token-input");
+  tokenInput.id = "deriv-demo-token-input";
+  tokenInput.type = "password";
+  tokenInput.autocomplete = "off";
+  tokenInput.spellcheck = false;
+  tokenInput.placeholder = "Paste your Deriv API token";
+  tokenLabel.append(tokenInput);
+  wrap.append(tokenLabel);
+
+  const appLabel = make("label", "account-secret-field");
+  appLabel.append(make("span", "", "Deriv App ID (required for PAT tokens)"));
+  const appInput = make("input", "account-secret-input");
+  appInput.id = "deriv-demo-app-id-input";
+  appInput.type = "text";
+  appInput.autocomplete = "off";
+  appInput.placeholder = "Optional for OAuth tokens";
+  appLabel.append(appInput);
+  wrap.append(appLabel);
+
+  const connectRow = make("div", "account-connection-actions");
+  connectRow.append(derivDemoButton("Connect DEMO account", "connect", "button button-primary"));
+  connectRow.append(derivDemoButton("Disconnect", "disconnect", "button button-ghost", !status.connected));
+  wrap.append(connectRow);
+
+  const settings = status.settings || {};
+  const settingsGrid = make("div", "detail-grid");
+  const symbolField = make("label", "account-secret-field");
+  symbolField.append(make("span", "", "Symbol"));
+  const symbolInput = make("input", "account-secret-input");
+  symbolInput.id = "deriv-demo-symbol-input";
+  symbolInput.type = "text";
+  symbolInput.value = String(settings.symbol || "R_50");
+  symbolInput.autocomplete = "off";
+  symbolField.append(symbolInput);
+
+  const stake = derivDemoNumberField("Stake (USD, max 10)", "deriv-demo-stake-input", settings.stake_usd ?? 1, 0.01, 0.01, 10);
+  const stop = derivDemoNumberField("Stop loss ratio", "deriv-demo-sl-input", settings.stop_loss_ratio ?? 0.5, 0.05, 0.01, 2);
+  const take = derivDemoNumberField("Take profit ratio", "deriv-demo-tp-input", settings.take_profit_ratio ?? 1, 0.05, 0.01, 2);
+  const cycle = derivDemoNumberField("Cycle seconds", "deriv-demo-cycle-input", settings.cycle_seconds ?? 20, 1, 10, 120);
+  settingsGrid.append(symbolField.label, stake.label, stop.label, take.label, cycle.label);
+  wrap.append(settingsGrid);
+
+  const controlRow = make("div", "account-connection-actions");
+  controlRow.append(derivDemoButton("Save settings", "settings", "button button-ghost", !status.connected));
+  controlRow.append(derivDemoButton(status.running ? "Stop automation" : "Start automation", status.running ? "stop" : "start", "button button-primary", !status.connected || status.emergency_stop));
+  controlRow.append(derivDemoButton("Sync account", "sync", "button button-ghost", !status.connected));
+  controlRow.append(derivDemoButton("Run one cycle", "cycle", "button button-ghost", !status.connected || status.emergency_stop));
+  controlRow.append(derivDemoButton("Refresh instruments", "instruments", "button button-ghost"));
+  controlRow.append(derivDemoButton("Latest quote", "quote", "button button-ghost"));
+  controlRow.append(derivDemoButton("Emergency stop", "emergency-stop", "button button-ghost", !status.connected || status.emergency_stop));
+  controlRow.append(derivDemoButton("Clear emergency stop", "clear-emergency-stop", "button button-ghost", !status.emergency_stop));
+  wrap.append(controlRow);
+
+  if (derivDemoInstruments.length) {
+    const instruments = section("Tradable Deriv instruments (live public list)");
+    instruments.append(
+      make("p", "fine-print", derivDemoInstruments.slice(0, 12).map((item) => `${item.symbol} (${item.name || item.market})`).join(" · "))
+    );
+    wrap.append(instruments);
+  }
+
+  const positions = section("Open DEMO contracts");
+  const items = Array.isArray(status.positions) ? status.positions : [];
+  if (!items.length) {
+    positions.append(make("p", "muted fine-print", "No open Deriv demo contracts."));
+  } else {
+    for (const position of items) {
+      const row = make("div", "account-connection-row");
+      row.append(
+        make(
+          "span",
+          "",
+          `#${position.contract_id ?? "—"} · ${position.underlying_symbol || position.shortcode || "Deriv"} · bid ${position.bid_price ?? "—"} · profit ${position.profit ?? "—"}`
+        )
+      );
+      const actions = make("div", "account-connection-actions");
+      actions.append(derivDemoButton("Close", "close", "button button-ghost"));
+      actions.lastChild.dataset.contractId = String(position.contract_id || "");
+      actions.append(derivDemoButton("Set SL/TP", "limit-orders", "button button-ghost"));
+      actions.lastChild.dataset.contractId = String(position.contract_id || "");
+      row.append(actions);
+      positions.append(row);
+    }
+  }
+  wrap.append(positions);
+
+  const events = section("Recent connection and execution events");
+  const recent = Array.isArray(status.recent_events) ? status.recent_events : [];
+  addList(
+    events,
+    recent.length ? recent.slice(0, 8).map((item) => `${formatConnectionTime(item.created_at)} · ${item.event_type}: ${item.message}`) : ["No events yet."]
+  );
+  wrap.append(events);
+
+  wrap.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-deriv-demo-action]");
+    if (!button || button.disabled) return;
+    runDerivDemoAction(button.dataset.derivDemoAction, button.dataset.contractId);
+  });
+  tokenInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      runDerivDemoAction("connect");
+    }
+  });
+  return wrap;
+}
+
+async function refreshDerivDemoStatus(message = "") {
+  try {
+    derivDemoStatus = await getDerivTradingStatus();
+  } catch (error) {
+    if (error?.status === 401) return;
+    derivDemoFeedback = derivDemoMessage(error);
+  }
+  if (message) derivDemoFeedback = message;
+  repaintDerivDemoSection();
+}
+
+function repaintDerivDemoSection() {
+  const existing = document.getElementById("deriv-demo-trading-section");
+  if (!existing) return;
+  existing.replaceWith(renderDerivDemoTradingSection());
+}
+
+async function runDerivDemoAction(action, contractId = "") {
+  if (derivDemoBusy) return;
+  derivDemoBusy = true;
+  repaintDerivDemoSection();
+  let message = "";
+  try {
+    if (action === "connect") {
+      const tokenInput = document.getElementById("deriv-demo-token-input");
+      const appInput = document.getElementById("deriv-demo-app-id-input");
+      const apiToken = String(tokenInput?.value || "").trim();
+      const appId = String(appInput?.value || "").trim();
+      if (tokenInput) tokenInput.value = ""; // clear immediately after reading
+      const payload = { api_token: apiToken };
+      if (appId) payload.app_id = appId;
+      derivDemoStatus = await connectDerivDemoTrading(payload);
+      message = "Deriv DEMO account connected with an encrypted credential. Real-money trading is disabled.";
+    } else if (action === "disconnect") {
+      derivDemoStatus = await disconnectDerivDemoTrading();
+      message = "Deriv DEMO connection and encrypted credential removed.";
+    } else if (action === "settings") {
+      derivDemoStatus = await updateDerivDemoSettings({
+        symbol: String(document.getElementById("deriv-demo-symbol-input")?.value || "R_50").trim(),
+        stake_usd: derivDemoFieldValue("deriv-demo-stake-input", 1),
+        stop_loss_ratio: derivDemoFieldValue("deriv-demo-sl-input", 0.5),
+        take_profit_ratio: derivDemoFieldValue("deriv-demo-tp-input", 1),
+        cycle_seconds: derivDemoFieldValue("deriv-demo-cycle-input", 20),
+      });
+      message = "DEMO trading settings saved within safety limits.";
+    } else if (action === "start") {
+      derivDemoStatus = await startDerivDemoTrading();
+      message = "Deriv DEMO automation started.";
+    } else if (action === "stop") {
+      derivDemoStatus = await stopDerivDemoTrading();
+      message = "Deriv DEMO automation paused.";
+    } else if (action === "sync") {
+      const snapshot = await syncDerivDemoTrading();
+      derivDemoStatus = await getDerivTradingStatus();
+      message = `Synced broker-confirmed DEMO balance (${snapshot.balance ?? "—"}) and ${(snapshot.positions || []).length} open contract(s).`;
+    } else if (action === "cycle") {
+      const outcome = await runDerivDemoCycle();
+      derivDemoStatus = await getDerivTradingStatus();
+      message = `DEMO cycle: ${outcome.status}${outcome.contract_id ? ` (contract ${outcome.contract_id})` : ""}.`;
+    } else if (action === "instruments") {
+      const result = await getDerivTradingInstruments(100);
+      derivDemoInstruments = Array.isArray(result.instruments) ? result.instruments : [];
+      message = `Loaded ${derivDemoInstruments.length} live Deriv instruments.`;
+    } else if (action === "quote") {
+      const symbol = String(document.getElementById("deriv-demo-symbol-input")?.value || "R_50").trim();
+      const quote = await getDerivTradingQuote(symbol);
+      message = `Fresh ${quote.symbol || symbol} spot ${quote.quote ?? "—"} (${quote.age_seconds ?? "?"}s old).`;
+    } else if (action === "emergency-stop") {
+      const result = await emergencyStopDerivDemoTrading({ close_positions: false });
+      derivDemoStatus = result;
+      message = "Emergency stop engaged. No new Deriv demo orders can be placed.";
+    } else if (action === "clear-emergency-stop") {
+      derivDemoStatus = await clearDerivDemoEmergencyStop();
+      message = "Emergency stop cleared. Automation stays paused until started.";
+    } else if (action === "close") {
+      const contractIdNum = Number(contractId);
+      const result = await closeDerivDemoContract(contractIdNum);
+      derivDemoStatus = await getDerivTradingStatus();
+      message = `Contract ${contractIdNum} closed via ${result.action || "sell"}.`;
+    } else if (action === "limit-orders") {
+      const contractIdNum = Number(contractId);
+      const stopLoss = derivDemoFieldValue("deriv-demo-sl-input", 0.5);
+      const takeProfit = derivDemoFieldValue("deriv-demo-tp-input", 1);
+      await updateDerivDemoLimitOrders({ contract_id: contractIdNum, stop_loss: stopLoss, take_profit: takeProfit });
+      derivDemoStatus = await getDerivTradingStatus();
+      message = `Stop loss / take profit requested for contract ${contractIdNum}.`;
+    }
+  } catch (error) {
+    if (error?.status !== 401) message = derivDemoMessage(error);
+  } finally {
+    derivDemoBusy = false;
+    derivDemoFeedback = message;
+    repaintDerivDemoSection();
+  }
+}
+
 let dialog = null;
 let detailsContainer = null;
 let providerDirectory = new Map();
@@ -2920,6 +3244,7 @@ function openDetails(id) {
   renderDetails(platform, detailsContainer);
   refreshProviderStatus(platform);
   refreshAccountConnections();
+  if (id === "deriv") refreshDerivDemoStatus();
   if (typeof dialog.showModal === "function") dialog.showModal();
   else dialog.setAttribute("open", "");
 }

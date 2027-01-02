@@ -6,9 +6,11 @@ deposits, withdraws or reads balances:
 * ``metatrader-5`` - the locally running terminal's logged-in account is
   recognized through the official ``MetaTrader5`` package. Chattrader never
   asks for or stores an MT5 password; the user logs in inside the terminal.
-* ``deriv`` - the documented ``authorize`` call with a user-supplied token
-  that must be scoped read-only. The token is used once in memory, never
-  stored or returned.
+* ``deriv`` - the current documented REST ``GET /trading/v1/options/accounts``
+  call with a user-supplied Deriv API token (trade scope). Only DEMO accounts
+  are recognized here; the token is used once in memory, never stored or
+  returned. Automated demo trading uses the separate encrypted Deriv DEMO
+  trading endpoints.
 * ``kraken`` - Kraken's signed private ``Balance`` call with a user-supplied
   read/query-only API key. Balances are discarded in-process; the secret is
   never stored or returned.
@@ -128,12 +130,15 @@ def list_account_capabilities() -> list[dict[str, Any]]:
                     provider_id=provider_id,
                     name="Deriv",
                     supported=True,
-                    auth_method="api_token_readonly",
+                    auth_method="api_token_demo_recognition",
                     detail=(
-                        "Paste a Deriv API token created with the read-only "
-                        "scope only (no trading, payments or admin scopes). It "
-                        "is used once to authorize and recognize your account, "
-                        "then discarded — never stored or shown again."
+                        "Paste a Deriv API token (trade scope required by "
+                        "Deriv's current REST accounts API; no payments or "
+                        "admin scopes). Only active DEMO accounts are "
+                        "recognized, and the token is used once in memory and "
+                        "discarded — never stored or shown again. For "
+                        "automated demo trading, use the encrypted Deriv DEMO "
+                        "trading connection; real-money trading is disabled."
                     ),
                     secret_fields=("api_token",),
                     capabilities=capabilities,
@@ -255,15 +260,16 @@ def _verify_metatrader5() -> VerifiedAccount:
 
 def _verify_deriv(payload: dict[str, Any]) -> VerifiedAccount:
     token = str(payload.get("api_token") or "").strip()
+    app_id = str(payload.get("app_id") or "").strip() or None
     if not token:
         raise AccountConnectionError(
-            "Enter your Deriv API token with read-only scope. Chattrader uses "
-            "it once to recognize your account and never stores it.",
+            "Enter your Deriv API token (trade scope). Chattrader uses "
+            "it once to recognize your DEMO account and never stores it.",
             state="missing_secret",
             status_code=400,
         )
     try:
-        info = deriv_client.authorize_account(token)
+        info = deriv_client.authorize_account(token, app_id=app_id)
     except DerivError as error:
         # 400, not 401: the Chattrader session is valid — the supplied
         # provider credential was rejected. Reserving 401 for session
@@ -271,27 +277,30 @@ def _verify_deriv(payload: dict[str, Any]) -> VerifiedAccount:
         # it as a sign-out.
         raise AccountConnectionError(
             "Deriv rejected that token. Create a new API token with the "
-            "read-only scope only (no trading, payments or admin access) "
-            "and try again.",
+            "trade scope (no payments or admin scopes) and try again.",
             state="authorize_failed",
             status_code=400,
         ) from error
-    is_virtual = info.get("is_virtual")
-    account_type = "demo" if is_virtual is True else "real" if is_virtual is False else "unknown"
+    if info.get("is_virtual") is not True:
+        raise AccountConnectionError(
+            "Only Deriv DEMO accounts may be recognized here. "
+            "Real-money accounts are disabled.",
+            state="real_account_rejected",
+            status_code=403,
+        )
     company = str(info.get("company") or "")
-    display = company or (
-        "Deriv demo account" if account_type == "demo" else "Deriv account"
-    )
+    display = company or "Deriv demo account"
     return VerifiedAccount(
         raw_identifier=str(info["loginid"]),
         masked_identifier=mask_account_identifier(str(info["loginid"])),
         display_name=display,
-        account_type=account_type,
+        account_type="demo",
         currency=info.get("currency"),
         detail=(
-            "Deriv authorized the read-only token and recognized this account. "
+            "Deriv's REST accounts API recognized this DEMO account. "
             "The token was used once and discarded; no balance, payment or "
-            "trading call was made, and Chattrader trading stays simulated."
+            "trading call was made, and no token is stored. Real-money "
+            "trading stays disabled."
         ),
         symbols=_provider_symbols("deriv"),
     )

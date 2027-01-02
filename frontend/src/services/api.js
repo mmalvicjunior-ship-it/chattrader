@@ -259,6 +259,91 @@ export function testDerivIntegration(options = {}) {
   });
 }
 
+// Official Deriv API DEMO-only automated trading controls. The server stores
+// the credential encrypted, never returns it, and refuses real-money accounts.
+// Trading calls use a longer budget for Render cold starts and OTP round-trips.
+export const DERIV_TRADING_TIMEOUT_MS = 60000;
+
+function derivTradingOptions(options = {}) {
+  return { timeoutMs: DERIV_TRADING_TIMEOUT_MS, ...options };
+}
+
+export function getDerivTradingStatus(options = {}) {
+  return requestJson("/api/deriv-trading/status", derivTradingOptions(options));
+}
+
+export function getDerivTradingInstruments(limit = 100, options = {}) {
+  return requestJson(`/api/deriv-trading/instruments?limit=${encodeURIComponent(limit)}`, derivTradingOptions(options));
+}
+
+export function getDerivTradingContracts(symbol = "R_50", options = {}) {
+  return requestJson(`/api/deriv-trading/contracts?symbol=${encodeURIComponent(symbol)}`, derivTradingOptions(options));
+}
+
+export function getDerivTradingQuote(symbol = "R_50", options = {}) {
+  return requestJson(`/api/deriv-trading/quote?symbol=${encodeURIComponent(symbol)}`, derivTradingOptions(options));
+}
+
+export function connectDerivDemoTrading(payload, options = {}) {
+  return requestJson("/api/deriv-trading/connect", derivTradingOptions({ ...options, method: "POST", body: payload }));
+}
+
+export function disconnectDerivDemoTrading(options = {}) {
+  return requestJson("/api/deriv-trading/disconnect", derivTradingOptions({ ...options, method: "POST" }));
+}
+
+export function updateDerivDemoSettings(payload, options = {}) {
+  return requestJson("/api/deriv-trading/settings", derivTradingOptions({ ...options, method: "PUT", body: payload }));
+}
+
+export function startDerivDemoTrading(options = {}) {
+  return requestJson("/api/deriv-trading/start", derivTradingOptions({ ...options, method: "POST" }));
+}
+
+export function stopDerivDemoTrading(options = {}) {
+  return requestJson("/api/deriv-trading/stop", derivTradingOptions({ ...options, method: "POST" }));
+}
+
+export function emergencyStopDerivDemoTrading(payload = {}, options = {}) {
+  return requestJson("/api/deriv-trading/emergency-stop", derivTradingOptions({ ...options, method: "POST", body: payload }));
+}
+
+export function clearDerivDemoEmergencyStop(options = {}) {
+  return requestJson("/api/deriv-trading/clear-emergency-stop", derivTradingOptions({ ...options, method: "POST" }));
+}
+
+export function syncDerivDemoTrading(options = {}) {
+  return requestJson("/api/deriv-trading/sync", derivTradingOptions({ ...options, method: "POST" }));
+}
+
+export function getDerivDemoPositions(options = {}) {
+  return requestJson("/api/deriv-trading/positions", derivTradingOptions(options));
+}
+
+export function getDerivDemoHistory(limit = 50, options = {}) {
+  return requestJson(`/api/deriv-trading/history?limit=${encodeURIComponent(limit)}`, derivTradingOptions(options));
+}
+
+export function getDerivDemoOrders(limit = 50, options = {}) {
+  return requestJson(`/api/deriv-trading/orders?limit=${encodeURIComponent(limit)}`, derivTradingOptions(options));
+}
+
+export function getDerivDemoEvents(limit = 50, options = {}) {
+  return requestJson(`/api/deriv-trading/events?limit=${encodeURIComponent(limit)}`, derivTradingOptions(options));
+}
+
+export function closeDerivDemoContract(contractId, options = {}) {
+  return requestJson("/api/deriv-trading/close", derivTradingOptions({ ...options, method: "POST", body: { contract_id: contractId } }));
+}
+
+export function updateDerivDemoLimitOrders(payload, options = {}) {
+  return requestJson("/api/deriv-trading/limit-orders", derivTradingOptions({ ...options, method: "POST", body: payload }));
+}
+
+export function runDerivDemoCycle(options = {}) {
+  return requestJson("/api/deriv-trading/cycle", derivTradingOptions({ ...options, method: "POST" }));
+}
+
 export function getProviderDirectory(options = {}) {
   return requestJson("/api/providers", options);
 }

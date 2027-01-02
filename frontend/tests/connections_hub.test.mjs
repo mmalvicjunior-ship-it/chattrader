@@ -65,7 +65,7 @@ test("only implemented read-only providers are marked supported", () => {
   assert.deepEqual(supported.map((platform) => platform.integrationSummary), [
     "MetaTrader 5 local terminal market data",
     "MetaTrader 4 local terminal bridge market data",
-    "Deriv public market data",
+    "Deriv public market data + DEMO execution",
     "Kraken public market data",
     "delayed Yahoo Finance historical charts",
   ]);
@@ -286,7 +286,7 @@ test("Yahoo Finance is an honest delayed historical-only integration", () => {
   assert.ok(!/Connect broker|You are connected|live tick stream is enabled/i.test(JSON.stringify(yahoo)));
 });
 
-test("Deriv integration copy never promises brokerage or trading access", () => {
+test("Deriv integration copy is honest about public data and DEMO-only execution", () => {
   const deriv = PLATFORMS.find((platform) => platform.id === "deriv");
   const text = JSON.stringify(deriv) + connections;
   assert.match(deriv.readOnly, /^Yes/);
@@ -294,6 +294,8 @@ test("Deriv integration copy never promises brokerage or trading access", () => 
   assert.ok(!/Connect broker|Real money|live trading|place an order/i.test(JSON.stringify(deriv)));
   assert.ok(text.includes("No brokerage account, token, password, order, deposit or withdrawal is used."));
   assert.ok(text.includes("Validated public live ticks"));
+  assert.ok(deriv.integrationNote.includes("DEMO-only automated trading"));
+  assert.ok(deriv.readOnly.includes("paid-account execution is disabled"));
 });
 
 test("broker platforms remain planned/not implemented with no connection claim", () => {

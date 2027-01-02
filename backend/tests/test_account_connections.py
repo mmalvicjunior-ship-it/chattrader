@@ -30,9 +30,10 @@ pytestmark = pytest.mark.real_auth
 STRONG_SECRET = "account-connections-test-secret-0123456789abcdef"
 PASSWORD = "correct-horse-battery"
 
-ALICE_TOKEN_1 = "alice-deriv-token-1111"
-ALICE_TOKEN_2 = "alice-deriv-token-2222"
+ALICE_TOKEN_1 = "alice-deriv-demo-token-1111"
+ALICE_TOKEN_2 = "alice-deriv-demo-token-2222"
 ALICE_DEMO_TOKEN = "alice-deriv-demo-token-3333"
+ALICE_REAL_TOKEN = "alice-deriv-real-token-4444"
 ALICE_KRAKEN_KEY = "alice-kraken-key-1111"
 ALICE_KRAKEN_SECRET = base64.b64encode(b"alice-kraken-secret").decode("ascii")
 
@@ -102,30 +103,60 @@ def fake_providers(monkeypatch):
     }
 
     deriv_accounts = {
-        ALICE_TOKEN_1: {
-            "loginid": "CR11112222",
-            "currency": "USD",
-            "company": "Deriv (BVI) Ltd",
-            "is_virtual": False,
-        },
-        ALICE_TOKEN_2: {
-            "loginid": "CR33334444",
-            "currency": "EUR",
-            "company": "Deriv EU",
-            "is_virtual": False,
-        },
-        ALICE_DEMO_TOKEN: {
-            "loginid": "VRTC55556666",
-            "currency": "USD",
-            "company": "Deriv (BVI) Ltd",
-            "is_virtual": True,
-        },
+        ALICE_TOKEN_1: [
+            {
+                "account_id": "VRTC11112222",
+                "account_type": "demo",
+                "status": "active",
+                "currency": "USD",
+                "group": "Deriv (BVI) Ltd",
+                "balance": 10000,
+            }
+        ],
+        ALICE_TOKEN_2: [
+            {
+                "account_id": "VRTC33334444",
+                "account_type": "demo",
+                "status": "active",
+                "currency": "EUR",
+                "group": "Deriv EU",
+                "balance": 5000,
+            }
+        ],
+        ALICE_DEMO_TOKEN: [
+            {
+                "account_id": "VRTC55556666",
+                "account_type": "demo",
+                "status": "active",
+                "currency": "USD",
+                "group": "Deriv (BVI) Ltd",
+                "balance": 1000,
+            },
+            {
+                "account_id": "CR99990000",
+                "account_type": "real",
+                "status": "active",
+                "currency": "USD",
+                "group": "Deriv (BVI) Ltd",
+                "balance": 424242,
+            },
+        ],
+        ALICE_REAL_TOKEN: [
+            {
+                "account_id": "CR88887777",
+                "account_type": "real",
+                "status": "active",
+                "currency": "USD",
+                "group": "Deriv (BVI) Ltd",
+                "balance": 424242,
+            }
+        ],
     }
 
-    def fake_authorize(api_token, request_fn=None):
+    def fake_rest_accounts(api_token, *, app_id=None, **_kwargs):
         control["deriv_calls"].append(api_token)
         if api_token in deriv_accounts:
-            return dict(deriv_accounts[api_token])
+            return [dict(item) for item in deriv_accounts[api_token]]
         raise DerivError("Invalid token for secret-owner@example.com")
 
     def fake_verify_key(api_key, api_secret, **kwargs):
@@ -134,7 +165,7 @@ def fake_providers(monkeypatch):
             return {"asset_codes": ["XXBT", "ZUSD"], "asset_count": 2}
         raise KrakenError("Kraken rejected this API key.")
 
-    monkeypatch.setattr(deriv_client, "authorize_account", fake_authorize)
+    monkeypatch.setattr(deriv_client, "rest_get_accounts", fake_rest_accounts)
     monkeypatch.setattr(kraken_client, "verify_readonly_key", fake_verify_key)
     monkeypatch.setattr(
         mt5_client, "account_snapshot", lambda mt5=None: dict(control["mt5_snapshot"])
@@ -252,20 +283,22 @@ def test_capabilities_report_genuine_support_only(two_users, fake_providers):
 def test_deriv_connect_masks_identity_and_never_stores_token(two_users, fake_providers):
     alice, bob, alice_id, _bob_id, tmp_path = two_users
 
-    response = _connect(alice, "deriv", {"api_token": ALICE_TOKEN_1})
+    response = _connect(alice, "deriv", {"api_token": ALICE_DEMO_TOKEN})
     assert response.status_code == 200
     body = response.json()
     connection = body["connection"]
     assert connection["provider_id"] == "deriv"
-    assert connection["masked_identifier"] == "CR••••2222"
-    assert connection["account_type"] == "real"
+    assert connection["masked_identifier"] == "VRTC••••6666"
+    assert connection["account_type"] == "demo"
     assert connection["currency"] == "USD"
     assert connection["is_active"] is True
     assert body["symbols"]
 
     text = response.text
-    assert ALICE_TOKEN_1 not in text
-    assert "CR11112222" not in text
+    assert ALICE_DEMO_TOKEN not in text
+    assert "VRTC55556666" not in text
+    assert "424242" not in text  # balances discarded in-process
+    assert "CR99990000" not in text  # real account ignored
 
     alice_list = _list(alice)["connections"]
     assert [item["id"] for item in alice_list] == [connection["id"]]
@@ -275,9 +308,9 @@ def test_deriv_connect_masks_identity_and_never_stores_token(two_users, fake_pro
     assert len(rows) == 1
     assert rows[0]["user_id"] == alice_id
     stored = " ".join(str(value) for value in rows[0].values())
-    assert ALICE_TOKEN_1 not in stored
-    assert "CR11112222" not in stored
-    assert rows[0]["masked_identifier"] == "CR••••2222"
+    assert ALICE_DEMO_TOKEN not in stored
+    assert "VRTC55556666" not in stored
+    assert rows[0]["masked_identifier"] == "VRTC••••6666"
     assert rows[0]["account_key_hash"]
 
 
@@ -307,6 +340,11 @@ def test_deriv_reconnect_reuses_row_and_switching_changes_active(two_users, fake
     assert demo["account_type"] == "demo"
     assert demo["masked_identifier"] == "VRTC••••6666"
 
+    real_only = _connect(alice, "deriv", {"api_token": ALICE_REAL_TOKEN})
+    assert real_only.status_code == 403
+    assert real_only.json()["detail"]["state"] == "real_account_rejected"
+    assert ALICE_REAL_TOKEN not in real_only.text
+
 
 def test_deriv_rejected_and_missing_tokens_are_safe(two_users, fake_providers):
     alice, *_ = two_users
@@ -325,32 +363,48 @@ def test_deriv_rejected_and_missing_tokens_are_safe(two_users, fake_providers):
     assert _list(alice)["connections"] == []
 
 
-def test_deriv_authorize_account_parsing_discards_email_and_balance():
+def test_deriv_authorize_account_uses_rest_and_discards_balance():
     seen = {}
 
-    def fake_request(payload):
-        seen["payload"] = payload
-        return {
-            "authorize": {
-                "loginid": "CR99998888",
-                "currency": "USD",
-                "landing_company_name": "Deriv (BVI) Ltd",
-                "is_virtual": 0,
-                "email": "private@example.com",
-                "balance": 424242,
-            }
-        }
+    class FakeResponse:
+        def read(self):
+            return json.dumps(
+                {
+                    "data": [
+                        {
+                            "account_id": "VRTC99998888",
+                            "account_type": "demo",
+                            "currency": "USD",
+                            "group": "Deriv (BVI) Ltd",
+                            "balance": 424242,
+                        },
+                        {
+                            "account_id": "CR77778888",
+                            "account_type": "real",
+                            "currency": "EUR",
+                            "balance": 999999,
+                        },
+                    ]
+                }
+            ).encode()
 
-    result = deriv_client.authorize_account("tok-abc", request_fn=fake_request)
-    assert seen["payload"] == {"authorize": "tok-abc"}
+    def fake_opener(request, timeout=None):
+        seen["url"] = request.full_url
+        seen["headers"] = {key.lower(): value for key, value in request.header_items()}
+        return FakeResponse()
+
+    result = deriv_client.authorize_account("tok-abc", app_id="12345", opener=fake_opener)
+    assert seen["url"] == deriv_client.DERIV_ACCOUNTS_URL
+    assert seen["headers"]["authorization"] == "Bearer tok-abc"
+    assert seen["headers"]["deriv-app-id"] == "12345"
     assert result == {
-        "loginid": "CR99998888",
+        "loginid": "VRTC99998888",
         "currency": "USD",
         "company": "Deriv (BVI) Ltd",
-        "is_virtual": False,
+        "is_virtual": True,
     }
-    assert "private@example.com" not in str(result)
     assert "424242" not in str(result)
+    assert "999999" not in str(result)
     assert "tok-abc" not in str(result)
 
 

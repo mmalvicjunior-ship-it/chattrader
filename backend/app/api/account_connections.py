@@ -4,9 +4,13 @@ Every connection belongs to the signed-in user and is recognized read-only:
 
 * ``metatrader-5`` - the account already logged in inside a locally running
   terminal is recognized; no MT5 password is ever requested.
-* ``deriv`` / ``kraken`` - a user-supplied read-only-scoped credential is
-  verified once in memory and then discarded. It is never stored, logged or
-  returned, and no balance is ever exposed.
+* ``deriv`` - a trade-scoped Deriv API token (plus optional ``app_id`` for
+  PATs) is verified once against Deriv's REST accounts API for DEMO accounts
+  only, then discarded. It is never stored, logged or returned, and no
+  balance is ever exposed. Automated demo trading uses the separate encrypted
+  ``/api/deriv-trading`` endpoints.
+* ``kraken`` - a user-supplied read/query-only credential is verified once in
+  memory and then discarded.
 * ``metatrader-4`` / ``yahoo-finance`` (and planned providers) - account
   connection is genuinely unsupported, so no connect action is offered.
 
@@ -90,14 +94,15 @@ def connect_provider_account(
 ) -> ProviderAccountConnectResponse:
     """Verify an existing account once and store only its masked identity.
 
-    The request body may carry ``api_token`` (Deriv) or ``api_key`` +
-    ``api_secret`` (Kraken); MT5 needs no secret because the user logs in
-    inside the local terminal. Secrets are used in memory for this single
-    verification and are discarded — never persisted or echoed in errors.
+    The request body may carry ``api_token`` and optional ``app_id`` (Deriv)
+    or ``api_key`` + ``api_secret`` (Kraken); MT5 needs no secret because the
+    user logs in inside the local terminal. Secrets are used in memory for
+    this single verification and are discarded — never persisted or echoed
+    in errors.
     """
     safe_payload: dict[str, Any] = {}
     if isinstance(payload, dict):
-        for field in ("api_token", "api_key", "api_secret"):
+        for field in ("api_token", "app_id", "api_key", "api_secret"):
             value = payload.get(field)
             if isinstance(value, str):
                 safe_payload[field] = value
